@@ -30,7 +30,7 @@ SESSION_NAME = "PTY saved session"
 SCRIPT_DETAIL = "pty-script-detail"
 REASONING_PROMPT = "PTY exercise reasoning"
 LIVE_THOUGHT = "◆ Thinking…"
-THOUGHT_DURATION = re.compile(r"◆ Thought for (?:\d+\.\d+s|\d+m\d+s)")
+THOUGHT_DURATION = re.compile(r"◆ Thought for \d+\.\ds")
 ANSWER_START = "reasoning-answer-start"
 ANSWER_TAIL = "reasoning-answer-tail"
 ANSWER_FINISHED = "reasoning-answer-finished"
@@ -501,7 +501,7 @@ def live_preview(screen):
     return body[1:]
 
 
-def assert_reasoning_backgrounds(styled, palette):
+def assert_backgrounds(styled, expected_colors):
     # tmux uses incremental SGR, so a row can inherit the previous row's background.
     parts = re.split(r"\x1b\[([0-9;]*)m", styled)
     text = parts[0]
@@ -516,15 +516,21 @@ def assert_reasoning_backgrounds(styled, palette):
         text += chunk
         backgrounds.extend([background] * len(chunk))
 
-    for marker, color in (
-        ("reasoning-begin", "customMessageBg"),
-        (ANSWER_START + " bold " + ANSWER_TAIL, "customMessageBg"),
-        ("Ran Print reasoning fixture output", "customMessageBg"),
-        (REASONING_TOOL_OUTPUT, "toolPendingBg"),
-    ):
+    for marker, expected in expected_colors.items():
         start = text.index(marker)
-        expected = theme_color(palette, color, background=True)
-        assert set(backgrounds[start:start + len(marker)]) == {expected}, (palette, marker, styled)
+        assert set(backgrounds[start:start + len(marker)]) == {expected}, (marker, expected, styled)
+
+
+def assert_reasoning_backgrounds(styled, palette):
+    assert_backgrounds(styled, {
+        "◆ Thought for": None,
+        "reasoning-begin": None,
+        ANSWER_START + " bold " + ANSWER_TAIL: None,
+        "Ran Print reasoning fixture output": None,
+        "│ $ printf": None,
+        "Worked for": None,
+        REASONING_TOOL_OUTPUT: theme_color(palette, "toolPendingBg", background=True),
+    })
 
 
 def new_then_resume(term, *, before_resume=None):
@@ -563,6 +569,7 @@ def verify_reasoning(term):
 
     screen = term.wait("gated live thinking preview", live)
     wide_preview = live_preview(screen)
+    assert_backgrounds(term.screen(styled=True), {LIVE_THOUGHT: None, "reasoning-tail": None})
 
     def animated_header():
         return next(row for row in term.screen(styled=True).splitlines() if "◆" in row and "Thinking…" in row)
@@ -632,7 +639,7 @@ def verify_reasoning(term):
         empty_composer(screen, WIDE) and day in term.screen(styled=True)
     ))
     assert_reasoning_backgrounds(term.screen(styled=True), "day")
-    print("PASS day and night RGB backgrounds on thought, assistant and tool content", flush=True)
+    print("PASS only tool output has a panel background in both palettes", flush=True)
 
     term.type("/reload")
     term.key("Enter")
@@ -646,8 +653,24 @@ def verify_reasoning(term):
 
     saved_session, = (term.root / "sessions").glob("*.jsonl")
 
+    original_entries = saved_session.read_text(encoding="utf-8").splitlines()
+
+    def set_fixture_durations():
+        entries = [json.loads(line) for line in original_entries]
+        timings = [entry["data"] for entry in entries if entry.get("customType") == "pi-grok-ui:thinking-duration"]
+        for timing, ms in zip(timings, [100, 61234], strict=True):
+            timing["ms"]["0"] = ms
+        # Pi omits the native thinking region when a provider returned only a signature.
+        first = next(entry["message"] for entry in entries if entry.get("id") == timings[0]["id"])
+        first["content"][0]["thinking"] = ""
+        saved_session.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+
+    screen = new_then_resume(term, before_resume=set_fixture_durations)
+    assert THOUGHT_DURATION.findall(screen) == ["◆ Thought for 0.1s", "◆ Thought for 61.2s"], screen
+    assert screen.index("Thought for 0.1s") < screen.index(ANSWER_START), screen
+
     def remove_thought_timing():
-        entries = [json.loads(line) for line in saved_session.read_text(encoding="utf-8").splitlines()]
+        entries = [json.loads(line) for line in original_entries]
         timing_parents = {
             entry["id"]: entry["parentId"] for entry in entries
             if entry.get("customType") == "pi-grok-ui:thinking-duration"
@@ -683,6 +706,18 @@ def verify_reasoning(term):
     term.key("C-e")
     term.wait("Ctrl+E expands the cancelled thought", lambda screen: "reasoning-cancelled" in screen)
     print("PASS Escape cancels gated thinking and the thought remains expandable", flush=True)
+
+    term.type("PTY silent reasoning")
+    term.key("Enter")
+    term.wait("thinking starts without a text delta", lambda screen: LIVE_THOUGHT in screen)
+    (term.root / "workspace" / "finish-silent-thinking").touch()
+    screen = term.wait("silent thinking completes", lambda screen: (
+        "Worked for" in screen.partition("PTY silent reasoning")[2] and empty_composer(screen, WIDE)
+    ))
+    turn = screen.partition("PTY silent reasoning")[2]
+    label = THOUGHT_DURATION.search(turn)
+    assert label and label.end() < turn.index(ANSWER_FINISHED), turn
+    print("PASS measured duration survives a thinking run without any visible text", flush=True)
 
 
 def verify_regular_reasoning(term):

@@ -65,8 +65,7 @@ export default function grokUI(pi: ExtensionAPI): void {
 		const data = entry.data;
 		if (!data || !Number.isFinite(data.ms) || data.ms < 0) return new Text("", 0, 0);
 		const text = `${data.aborted ? "Interrupted after" : "Worked for"} ${duration(data.ms)}`;
-		return new Text(theme.fg("dim", text), tui?.mode === "regular" ? 0 : 5, 0,
-			tui?.mode === "regular" ? undefined : row => theme.bg("customMessageBg", row));
+		return new Text(theme.fg("dim", text), 2, 0);
 	});
 
 	pi.on("session_start", (event, ctx) => {

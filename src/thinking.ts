@@ -1,46 +1,22 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, MouseRegion, Spacer, matchesKey, mixColors, sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, Markdown, MouseRegion, Spacer, matchesKey, mixColors, sliceByColumn, truncateToWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
 const TIMING_ENTRY = "pi-grok-ui:thinking-duration";
 type Durations = Record<number, number>;
 
-function elapsed(ms: number): string {
-	if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-	const seconds = Math.round(ms / 1000);
-	return `${Math.floor(seconds / 60)}m${seconds % 60}s`;
-}
-
-/** Preserve the background after an inline Markdown style resets its SGR attributes. */
-function paint(theme: Theme, line: string, width: number): string {
-	const bg = theme.getBgAnsi("customMessageBg");
-	return theme.bg("customMessageBg", line.replace(/\x1b\[(?:0|49)?m/g, reset => reset + bg) + " ".repeat(Math.max(0, width - visibleWidth(line))));
-}
-
-function answerSurface(markdown: Markdown, theme: Theme, tui: TUI, pad: number): Component {
-	let source: readonly string[] | undefined;
-	let rows: string[] = [];
-	return {
-		invalidate() { source = undefined; markdown.invalidate(); },
-		render(width) {
-			if (tui.mode === "regular") return markdown.render(width);
-			const inset = width >= 20 ? Math.max(0, 5 - pad) : 0;
-			const lines = markdown.render(Math.max(1, width - 2 * inset));
-			if (source !== lines) {
-				source = lines;
-				rows = lines.map(line => paint(theme, " ".repeat(inset) + theme.fg("toolOutput", line), width));
-			}
-			return rows;
-		},
-	};
-}
-
 // Pi groups consecutive thinking chunks into a single interactive region.
 function* thinkingRuns(message: AssistantMessage, times?: Durations) {
+	let visibleBlocks = 0;
 	for (let i = 0; i < message.content.length;) {
-		if (message.content[i].type !== "thinking") { i++; continue; }
+		const content = message.content[i];
+		if (content.type !== "thinking") {
+			if (content.type === "text" && content.text.trim()) visibleBlocks++;
+			i++;
+			continue;
+		}
 		const start = i;
 		let ms: number | undefined;
 		let hasText = false;
@@ -51,7 +27,8 @@ function* thinkingRuns(message: AssistantMessage, times?: Durations) {
 			const time = times?.[i];
 			if (typeof time === "number" && Number.isFinite(time) && time >= 0) ms = (ms ?? 0) + time;
 		}
-		yield { start, end: i, hasText, ms };
+		yield { start, end: i, hasText, ms, visibleBlocks };
+		if (hasText) visibleBlocks++;
 	}
 }
 
@@ -114,7 +91,7 @@ class ThinkingBlock implements Component {
 		const room = width - margin.length - railWidth;
 		const bright = open && !this.active;
 		const label = theme.bold(theme.fg(bright ? "text" : "dim", this.active ? "Thinking…" : "Thought"));
-		const detail = !this.active && this.ms !== undefined ? ` for ${elapsed(this.ms)}` : "";
+		const detail = !this.active && this.ms !== undefined ? ` for ${(this.ms / 1000).toFixed(1)}s` : "";
 		const header = this.accent("◆", phase) + " " + label + theme.fg("dim", detail);
 		let lines = [header];
 		if (open) {
@@ -136,7 +113,7 @@ class ThinkingBlock implements Component {
 				return (railWidth ? theme.fg("dim", "┃ ") : "") + theme.italic(truncateToWidth(line, room));
 			}
 			const rail = open ? this.accent("┃", phase, index) + "  " : "   ";
-			return paint(theme, margin + (railWidth ? rail : "") + truncateToWidth(line, room), width);
+			return margin + (railWidth ? rail : "") + truncateToWidth(line, room);
 		});
 		this.cache = { width, phase, minimal, rows };
 		return rows;
@@ -260,32 +237,35 @@ export class ThinkingTranscript {
 		const decorateContent: typeof update = (message, streaming) => {
 			update.call(component, message, streaming);
 			if (!this.enabled) return;
-			const regions = content.children.flatMap((child, index) => child instanceof MouseRegion ? [index] : []);
+			const slots = content.children.flatMap((child, index) => child instanceof MouseRegion || child instanceof Markdown ? [index] : []);
 			const activeIndex = message === this.currentMessage ? this.timer?.index : undefined;
-			let region = 0;
+			let inserted = 0;
 			for (const run of thinkingRuns(message, this.durations.get(message))) {
 				const active = activeIndex !== undefined && activeIndex >= run.start && activeIndex < run.end;
-				let slot = run.hasText ? regions[region++] : undefined;
-				if (slot === undefined && active && !run.hasText && run.end === message.content.length) {
-					// Pi creates the mouse region only after the first non-empty delta.
-					content.addChild(new Spacer(1));
-					slot = content.children.length;
-				}
-				if (slot === undefined) continue;
+				if (!run.hasText && !active && run.ms === undefined) continue;
+				const nativeSlot = slots[run.visibleBlocks];
+				if (run.hasText && nativeSlot === undefined) continue;
+				const body = run.hasText ? content.children[nativeSlot + inserted] : undefined;
 				const block = blocks.get(run.start) ?? new ThinkingBlock(this.theme, this.tui, () => hidden);
 				blocks.set(run.start, block);
-				block.update(content.children[slot], pad, active, run.ms);
+				block.update(body, pad, active, run.ms);
+				if (!body) {
+					// Pi omits empty thinking runs. Keep their measured duration in transcript order.
+					const afterPrevious = (slots[run.visibleBlocks - 1] ?? -1) + 1 + inserted;
+					const next = content.children[afterPrevious];
+					const rows = [new Spacer(1), block];
+					if (next && !(next instanceof Spacer)) rows.push(new Spacer(1));
+					content.children.splice(afterPrevious, 0, ...rows);
+					inserted += rows.length;
+					continue;
+				}
 				this.latest = block;
-				content.children[slot] = new MouseRegion(block, event => {
+				content.children[nativeSlot + inserted] = new MouseRegion(block, event => {
 					if (event.type !== "click" || event.button !== "left") return undefined;
 					this.selected = block;
 					block.setExpanded();
 					return { handled: true };
 				});
-			}
-			for (const [index, child] of content.children.entries()) {
-				if (!(child instanceof Markdown)) continue;
-				content.children[index] = answerSurface(child, this.theme, this.tui, pad);
 			}
 		};
 		const setHidden = component.setHideThinkingBlock;

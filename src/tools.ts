@@ -23,6 +23,7 @@ type Block = {
 	color: ThemeColor;
 	lines?: number;
 	rail?: ThemeColor;
+	background?: ThemeBg;
 	diff?: boolean;
 	bold?: boolean;
 	clipped?: boolean;
@@ -66,7 +67,7 @@ function block(text: string, color: ThemeColor = "toolOutput", options: Omit<Blo
 }
 
 function preview(
-	raw: string, color: ThemeColor, lines?: number, style: Pick<Block, "rail" | "diff"> = {},
+	raw: string, color: ThemeColor, lines?: number, style: Pick<Block, "rail" | "background" | "diff"> = {},
 ): Block {
 	const clipped = lines !== undefined && raw.length > PREVIEW_CHARS;
 	const text = terminalText(clipped ? raw.slice(0, PREVIEW_CHARS).toWellFormed() : raw);
@@ -80,17 +81,17 @@ function diffColor(line: string, fallback: ThemeColor): ThemeColor {
 	return fallback;
 }
 
-function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: string, surface?: ThemeBg): string[] {
+function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: string): string[] {
 	const rendered: string[] = [];
 	const room = width - visibleWidth(rail);
 	const limit = row.lines ?? Infinity;
-	// Diff additions and removals override the enclosing surface.
-	function formatLine(text: string, color: ThemeColor, background: ThemeBg | undefined = surface): string {
+	function formatLine(text: string, color: ThemeColor, background?: ThemeBg): string {
 		// Pi's truncation ellipsis adds a reset. Strip it before styling the whole row.
 		const fit = stripTerminalSequences(truncateToWidth(text, room));
-		const fill = " ".repeat(room - visibleWidth(fit));
 		const styled = rail + theme.style(fit, { fg: color, bold: row.bold });
-		return background ? theme.bg(background, styled + fill) : styled;
+		if (!background) return styled;
+		const fill = " ".repeat(room - visibleWidth(fit));
+		return theme.bg(background, styled + fill);
 	}
 	let hidden = row.clipped ?? false;
 	const sourceLines = row.text.split("\n");
@@ -101,7 +102,7 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 			break;
 		}
 		const color = row.diff ? diffColor(line, row.color) : row.color;
-		let background: ThemeBg | undefined;
+		let background = row.background;
 		if (color === "toolDiffAdded") background = "toolSuccessBg";
 		if (color === "toolDiffRemoved") background = "toolErrorBg";
 		// Oversample enough for wide graphemes and wrapping at word boundaries.
@@ -133,17 +134,15 @@ class ToolRows implements Component {
 	private blocks: Block[] = [];
 	private pad = 0;
 	private hint = "";
-	private surface?: ThemeBg;
 
-	update(theme: Theme, blocks: Block[], pad: number, hint: string, surface?: ThemeBg): this {
+	update(theme: Theme, blocks: Block[], pad: number, hint: string): this {
 		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
 			const old = this.blocks[index];
 			return value.text === old.text && value.lines === old.lines && value.color === old.color &&
-				value.rail === old.rail && value.diff === old.diff && value.bold === old.bold &&
-				value.clipped === old.clipped && value.keepEnd === old.keepEnd;
+				value.rail === old.rail && value.background === old.background && value.diff === old.diff &&
+				value.bold === old.bold && value.clipped === old.clipped && value.keepEnd === old.keepEnd;
 		});
-		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || this.surface !== surface || !sameBlocks) this.invalidate();
-		this.surface = surface;
+		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || !sameBlocks) this.invalidate();
 		this.theme = theme;
 		this.blocks = blocks;
 		this.pad = pad;
@@ -164,7 +163,7 @@ class ToolRows implements Component {
 		const panelWidth = width - padding.length;
 		for (const row of this.blocks) {
 			const rail = row.rail && panelWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
-			for (const line of drawBlock(row, theme, panelWidth, rail, this.hint, this.surface)) rendered.push(padding + line);
+			for (const line of drawBlock(row, theme, panelWidth, rail, this.hint)) rendered.push(padding + line);
 		}
 		this.width = width;
 		this.rendered = rendered;
@@ -172,10 +171,10 @@ class ToolRows implements Component {
 	}
 }
 
-function rows(theme: Theme, context: Context, blocks: Block[], surface?: ThemeBg): Component {
+function rows(theme: Theme, context: Context, blocks: Block[]): Component {
 	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
 	const key = context.keyText("app.tools.expand");
-	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", surface);
+	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more");
 }
 
 const fileActions = new Map([
@@ -272,15 +271,15 @@ function getText(content: AgentToolResult<unknown>["content"], name: string, max
 	return { text: chunks.join("\n"), images, clipped };
 }
 
-function readOutput(raw: string, args: Fields, details: Fields): Block {
+function readOutput(raw: string, args: Fields, details: Fields, background?: ThemeBg): Block[] {
 	// Pi numbers physical lines by LF. Normalize CRLF before numbering and sanitize display controls afterward.
 	const text = raw.replace(/\r\n/g, "\n");
 	const truncation = fields(details.truncation);
 	const start = Math.max(1, Math.trunc(number(args.offset) ?? 1));
-	if (!Number.isSafeInteger(start) || details.imageUnsupportedByModel || truncation.firstLineExceedsLimit ||
-		text.startsWith("Read image file [image/")) {
-		return preview(text, "toolOutput");
+	if (details.imageUnsupportedByModel || truncation.firstLineExceedsLimit || text.startsWith("Read image file [image/")) {
+		return [preview(text, "toolOutput")];
 	}
+	if (!Number.isSafeInteger(start)) return [preview(text, "toolOutput", undefined, { background })];
 	const count = number(truncation.outputLines) ?? number(args.limit);
 	const notice = count === undefined ? null : READ_CONTINUATION.exec(text);
 	const lines = text.split("\n");
@@ -289,9 +288,10 @@ function readOutput(raw: string, args: Fields, details: Fields): Block {
 	if (count !== undefined && notice && Number(notice[1]) === start + count) {
 		if (lines.length === count + 2) {
 			lines.length -= 2;
-			footer = notice[0];
+			// Rendering the footer as a separate block supplies the first newline.
+			footer = notice[0].slice(1);
 		} else if (count === 0 && notice.index === 0) {
-			return preview(text.slice(2), "toolOutput");
+			return [preview(text.slice(2), "toolOutput")];
 		}
 	}
 	// A final newline terminates the last physical line. Any earlier blank lines are file contents.
@@ -300,7 +300,9 @@ function readOutput(raw: string, args: Fields, details: Fields): Block {
 	for (let i = 0; i < lines.length; i++) {
 		lines[i] = `${String(start + i).padStart(digits)}  ${lines[i]}`;
 	}
-	return preview(lines.join("\n") + footer, "toolOutput");
+	const blocks = [preview(lines.join("\n"), "toolOutput", undefined, { background })];
+	if (footer) blocks.push(preview(footer, "toolOutput"));
+	return blocks;
 }
 
 const CALL_STATUS: ReadonlyMap<string, readonly [string, ThemeColor]> = new Map([
@@ -319,7 +321,7 @@ function childHeadline(name: string, raw: unknown, cwd: string): string {
 	return shellTools.has(name) ? `Shell · ${summary}` : summary;
 }
 
-function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, cwd: string): Block[] {
+function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, cwd: string, background?: ThemeBg): Block[] {
 	if (!Array.isArray(details.calls)) return [];
 	const calls: unknown[] = details.calls;
 	// A live script can add hundreds of calls. Lay out a rolling window until it settles.
@@ -345,7 +347,11 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, c
 			const args = typeof call.args === "string" ? call.args : JSON.stringify(call.args);
 			blocks.push(preview(args, "muted"));
 		}
-		if (expanded && call.error) blocks.push(preview(string(call.error), "error"));
+		const error = string(call.error);
+		if (expanded && error) {
+			const body = preview(error, "error", undefined, { background });
+			if (body.text.trim()) blocks.push(body);
+		}
 	}
 	return blocks;
 }
@@ -382,12 +388,13 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 					blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
 				}
 			}
-			return rows(theme, context, blocks, fullscreen() ? "customMessageBg" : undefined);
+			return rows(theme, context, blocks);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
 			const color = context.isError ? "error" : "toolOutput";
-			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd) : [];
+			const background = fullscreen() ? "toolPendingBg" : undefined;
+			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background) : [];
 			const hiddenRead = name === "read" && !context.isError && !expanded;
 			const hideOutput = hiddenRead || (name === "codemode" && isPartial);
 			const keepEnd = !expanded && (shellTools.has(name) || context.isError);
@@ -396,15 +403,19 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			const output = getText(result.content, name, maxChars, keepEnd);
 			const diff = name === "edit" ? string(details.diff) : "";
 			if (diff && !context.isError) {
-				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, { diff: true }));
-				if (expanded && output.text && output.text !== diff) blocks.push(preview(output.text, color));
+				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, { diff: true, background }));
+				if (expanded && output.text && output.text !== diff) blocks.push(preview(output.text, color, undefined, { background }));
 			} else if (name === "read" && expanded && !context.isError && !output.images && output.text) {
-				blocks.push(readOutput(output.text, fields(context.args), details));
+				blocks.push(...readOutput(output.text, fields(context.args), details, background));
 			} else if (output.text.trimEnd()) {
 				const lines = context.isError ? 4 : 5;
-				const style = shellTools.has(name) ? { rail: shellRail(context) } : undefined;
+				const style: Pick<Block, "rail" | "background"> = { background };
+				if (shellTools.has(name)) style.rail = shellRail(context);
+				if (name === "read" && !context.isError && output.images && output.text.startsWith("Read image file [image/")) {
+					style.background = undefined;
+				}
 				const body = preview(output.text.trimEnd(), color, expanded ? undefined : lines, style);
-				blocks.push({ ...body, clipped: body.clipped || output.clipped, keepEnd });
+				if (body.text.trimEnd()) blocks.push({ ...body, clipped: body.clipped || output.clipped, keepEnd });
 			}
 			if (output.images) {
 				blocks.push(block(`${output.images} ${output.images === 1 ? "image" : "images"}`, "dim"));
@@ -418,7 +429,7 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			if (fields(details.truncation).truncated) {
 				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
-			return rows(theme, context, blocks, fullscreen() ? "toolPendingBg" : undefined);
+			return rows(theme, context, blocks);
 		},
 	};
 }

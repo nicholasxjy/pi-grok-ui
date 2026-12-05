@@ -49,6 +49,7 @@ async function waitForGate(path, signal) {
 async function streamReasoning(stream, message, last, userText, signal) {
   const first = last?.role === "user" && userText === reasoningPrompt;
   const second = last?.role === "toolResult" && last.toolCallId === reasoningCall.id && !last.isError;
+  const silent = last?.role === "user" && userText === "PTY silent reasoning";
   const cancelled = last?.role === "user" && userText === "PTY cancel reasoning";
 
   function push(type, contentIndex, fields = {}) {
@@ -56,14 +57,18 @@ async function streamReasoning(stream, message, last, userText, signal) {
   }
 
   try {
-    if (!first && !second && !cancelled) throw new Error(`Unexpected fixture input: ${userText}`);
+    if (!first && !second && !cancelled && !silent) throw new Error(`Unexpected fixture input: ${userText}`);
     stream.push({ type: "start", partial: message });
     const thinking = { type: "thinking", thinking: "" };
     message.content.push(thinking);
     push("thinking_start", 0);
     if (first) await waitForGate("start-preview", signal);
-    thinking.thinking = first ? reasoningText : second ? "reasoning-second" : "reasoning-cancelled";
-    push("thinking_delta", 0, { delta: thinking.thinking });
+    if (silent) {
+      await waitForGate("finish-silent-thinking", signal);
+    } else {
+      thinking.thinking = first ? reasoningText : second ? "reasoning-second" : "reasoning-cancelled";
+      push("thinking_delta", 0, { delta: thinking.thinking });
+    }
     if (first || cancelled) await waitForGate(first ? "finish-thinking" : "finish-cancelled-thinking", signal);
     push("thinking_end", 0, { content: thinking.thinking });
 
