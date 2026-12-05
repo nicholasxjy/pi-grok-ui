@@ -4,13 +4,12 @@
 import contextlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import time
-
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 EXTENSION = HERE.parents[1] / "src" / "index.ts"
@@ -157,7 +156,8 @@ def verify(term):
     frame = composer(screen, WIDE)
     assert frame is not None, screen
     _, lower_border = frame
-    assert re.search(r"pty[ -]model[^\w]*╯", lower_border, re.IGNORECASE), screen
+    assert " pty-fixture/PTY Model " in lower_border, screen
+    assert re.search(r"(?m)^.*ctrl\+o tools.*0 / 16\.4k$", screen), screen
 
     term.type("/re")
     term.wait("native slash completion choices", lambda screen: (
@@ -185,7 +185,8 @@ def verify(term):
     print("PASS startup and native slash completion")
 
     term.resize(NARROW)
-    term.wait("38-column prompt frame", lambda screen: composer(screen, NARROW))
+    screen = term.wait("38-column prompt frame", lambda screen: composer(screen, NARROW))
+    assert "ctrl+o tools" in screen, screen
     term.type("PTY exercise 界語")
     term.wait("CJK input at 38 columns", lambda screen: has_prompt(screen, NARROW, "PTY exercise 界語"))
     term.key("Left")
@@ -204,7 +205,7 @@ def verify(term):
     assert read and bash and code and read.start() < bash.start() < code.start(), screen
     assert "sample.txt" in screen[read.start():bash.start()], screen
     bash_preview = screen[bash.start():code.start()]
-    assert "$ printf" in bash_preview and "pty-bash-output" in bash_preview, screen
+    assert "│ $ printf" in bash_preview and "│ pty-bash-output" in bash_preview, screen
     code_preview = screen[code.start():]
     nested = next((line for line in code_preview.splitlines() if "nested.txt" in line), "")
     assert re.search(r"✓\s+read\b", nested) and "pty-code-output" in code_preview, screen
@@ -246,7 +247,8 @@ def verify_clipped_editor(term):
     def visible_tree(row):
         return re.search(r"^\s*(?:→\s+)?tree\s{2,}", row)
 
-    term.wait("composer before clipped menu test", lambda screen: composer(screen, WIDE))
+    screen = term.wait("composer before clipped menu test", lambda screen: composer(screen, WIDE))
+    assert screen.splitlines()[0].strip() == str(term.root.resolve() / "workspace"), screen
     term.type("/")
     term.wait("wide tree completion", lambda screen: any(visible_tree(row) for row in screen.splitlines()))
     term.resize(WIDE, 8)
@@ -270,8 +272,8 @@ def verify_clipped_editor(term):
 
 
 def verify_palette(term):
-    night = "38;2;115;218;202m"
-    day = "38;2;18;117;105m"
+    night = "38;2;160;160;160m"
+    day = "38;2;84;84;94m"
     term.wait("default night palette", lambda _screen: night in term.screen(styled=True))
     (term.root / "agent" / "keybindings.json").write_text(
         json.dumps({"app.tools.expand": ["ctrl+e"]}), encoding="utf-8",

@@ -1,8 +1,8 @@
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionContext, KeybindingsManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, KeybindingsManager, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { TUI } from "@earendil-works/pi-tui";
-import { footer, formatUsage, grokTheme, GrokEditor, themeNames, welcome } from "./appearance.ts";
+import { footer, formatUsage, grokTheme, GrokEditor, sessionHeader, themeNames } from "./appearance.ts";
 import { duration, resolveToolRenderer, singleLine } from "./tools.ts";
 
 const WORK_ENTRY = "pi-grok-ui:work-duration";
@@ -29,7 +29,7 @@ export default function grokUI(pi: ExtensionAPI): void {
 
 	function shortcutHints(): string {
 		const expand = editorKeys?.getKeys("app.tools.expand")[0];
-		return expand ? `/settings  │  ${expand} tools  │  /hotkeys` : "/settings  │  /hotkeys";
+		return expand ? `${expand} tools  │  /hotkeys  │  /settings` : "/hotkeys  │  /settings";
 	}
 
 	function refreshContext(ctx: ExtensionContext): void {
@@ -61,7 +61,10 @@ export default function grokUI(pi: ExtensionAPI): void {
 		ctx.ui.setWorkingIndicator({ frames: ["◐", "◓", "◑", "◒"], intervalMs: 100 });
 		ctx.ui.setWorkingMessage("Working");
 		ctx.ui.setHiddenThinkingLabel("Thought");
-		ctx.ui.setHeader((_tui, theme) => welcome(theme, () => !hasPrompt));
+		let footerData: ReadonlyFooterDataProvider | undefined;
+		ctx.ui.setHeader((instance, theme) => sessionHeader(
+			instance, theme, ctx.cwd, () => footerData?.getGitBranch(), () => !hasPrompt,
+		));
 		ctx.ui.setEditorComponent((instance, editorTheme, keybindings) => {
 			tui = instance;
 			editorKeys = keybindings;
@@ -69,11 +72,12 @@ export default function grokUI(pi: ExtensionAPI): void {
 				const model = ctx.model;
 				if (!model) return "No model";
 				const thinking = pi.getThinkingLevel();
-				const label = singleLine(model.name || model.id);
+				const label = singleLine(`${model.provider}/${model.name || model.id}`);
 				return thinking === "off" ? label : `${label} (${thinking})`;
 			});
 		});
 		ctx.ui.setFooter((instance, theme, data) => {
+			footerData = data;
 			let lastName: string | undefined;
 			let queued = false;
 			function restorePaletteAfterHostReload() {

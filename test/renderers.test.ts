@@ -37,7 +37,7 @@ test("read is compact, retains out-of-workspace paths and expands the captured c
 	assert.equal(plain(outside.render(100)).trim(), "◆ Read /workspace-other/src/main.ts");
 	const value = { content: [text("file contents")], details: { truncation: { truncated: true } } };
 	const collapsed = read.result(value, { expanded: false, isPartial: false }, testTheme, context());
-	assert.equal(plain(collapsed.render(80)).trim(), "┃ Output truncated by tool");
+	assert.equal(plain(collapsed.render(80)).trim(), "│ Output truncated by tool");
 	const expanded = read.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
 	assert.match(plain(expanded.render(80)), /file contents/);
 });
@@ -99,13 +99,19 @@ test("shell summaries keep word boundaries and previews keep the latest progress
 	const bash = renderer("bash");
 	const call = bash.call({ command: "ls -la" }, testTheme, context());
 	assert.match(plain(call.render(80)), /◆ Ran ls\n/);
+	const command = call.render(80)[1];
+	assert.ok(command.includes(testTheme.fg("success", "│")));
+	assert.ok(command.includes(testTheme.fg("mdCode", "$ ls -la")));
 	const value = { content: [text("setup\n".repeat(1500)), text("FAILED: deadline exceeded\nCommand exited with code 1\n")], details: {} };
 	const shown = bash.result(value, { expanded: false, isPartial: false }, testTheme, context({ isError: true }));
 	assert.match(plain(shown.render(70)), /FAILED: deadline exceeded/);
+	assert.ok(shown.render(70).every((line) => visibleWidth(line) === 70
+		&& line.includes(testTheme.getBgAnsi("toolErrorBg"))));
 	assert.match(plain(shown.render(70)), /Command exited with code 1/);
 	const progress = bash.result({ content: [text(`${"setup\n".repeat(1500)}Progress at 98%`)], details: {} },
 		{ expanded: false, isPartial: true }, testTheme, context({ isPartial: true }));
 	assert.match(plain(progress.render(70)), /Progress at 98%/);
+	assert.ok(progress.render(70).every((line) => line.includes(testTheme.getBgAnsi("toolPendingBg"))));
 });
 
 test("image placeholder warnings survive the collapsed read view", () => {

@@ -2,6 +2,7 @@ import { isAbsolute, relative, sep } from "node:path";
 import type {
 	AgentToolResult,
 	Theme,
+	ThemeBg,
 	ThemeColor,
 	ToolRendererResolver,
 	ToolRenderers,
@@ -19,7 +20,8 @@ type Block = {
 	text: string;
 	color: ThemeColor;
 	lines?: number;
-	rail?: boolean;
+	rail?: ThemeColor;
+	background?: ThemeBg;
 	diff?: boolean;
 	bold?: boolean;
 	clipped?: boolean;
@@ -62,10 +64,12 @@ function block(text: string, color: ThemeColor = "toolOutput", options: Omit<Blo
 	return { text, color, ...options };
 }
 
-function preview(raw: string, color: ThemeColor, lines?: number, diff = false): Block {
+function preview(
+	raw: string, color: ThemeColor, lines?: number, style: Pick<Block, "rail" | "background" | "diff"> = {},
+): Block {
 	const clipped = lines !== undefined && raw.length > PREVIEW_CHARS;
 	const text = terminalText(clipped ? raw.slice(0, PREVIEW_CHARS).toWellFormed() : raw);
-	return block(text, color, { rail: true, lines, diff, clipped });
+	return block(text, color, { rail: "borderMuted", lines, clipped, ...style });
 }
 
 function diffColor(line: string, fallback: ThemeColor): ThemeColor {
@@ -79,6 +83,10 @@ function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint
 	const rendered: string[] = [];
 	const room = width - visibleWidth(prefix);
 	const limit = row.lines ?? Infinity;
+	function formatLine(text: string, color: ThemeColor): string {
+		const fit = truncateToWidth(text, room, "...", row.background !== undefined);
+		return prefix + theme.style(fit, { fg: color, bg: row.background, bold: row.bold });
+	}
 	let hidden = row.clipped ?? false;
 	const sourceLines = row.text.split("\n");
 	if (row.keepEnd) sourceLines.reverse();
@@ -90,7 +98,7 @@ function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint
 		const color = row.diff ? diffColor(line, row.color) : row.color;
 		// Oversample enough for wide graphemes and wrapping at word boundaries.
 		const budget = Math.max(64, room * (limit - rendered.length) * 4);
-		const bounded = row.rail === true && line.length > budget;
+		const bounded = row.rail !== undefined && line.length > budget;
 		hidden ||= bounded;
 		let source = line;
 		if (bounded) source = (row.keepEnd ? line.slice(-budget) : line.slice(0, budget)).toWellFormed();
@@ -102,11 +110,10 @@ function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint
 				break;
 			}
 			// A wide grapheme cannot fit a one-column viewport.
-			const fit = truncateToWidth(part, room);
-			rendered.push(prefix + theme.style(fit, { fg: color, bold: row.bold }));
+			rendered.push(formatLine(part, color));
 		}
 	}
-	if (hidden) rendered.push(prefix + theme.fg("dim", truncateToWidth(hint, room)));
+	if (hidden) rendered.push(formatLine(hint, "dim"));
 	if (row.keepEnd) rendered.reverse();
 	return rendered;
 }
@@ -123,7 +130,8 @@ class ToolRows implements Component {
 		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
 			const old = this.blocks[index];
 			return value.text === old.text && value.lines === old.lines && value.color === old.color &&
-				value.rail === old.rail && value.diff === old.diff && value.bold === old.bold &&
+				value.rail === old.rail && value.background === old.background && value.diff === old.diff &&
+				value.bold === old.bold &&
 				value.clipped === old.clipped && value.keepEnd === old.keepEnd;
 		});
 		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || !sameBlocks) this.invalidate();
@@ -145,7 +153,7 @@ class ToolRows implements Component {
 		const rendered: string[] = [];
 		const padding = " ".repeat(Math.min(this.pad, Math.max(0, width - 4)));
 		for (const row of this.blocks) {
-			const prefix = row.rail && width - padding.length > 2 ? `${padding}${theme.fg("borderMuted", "┃")} ` : padding;
+			const prefix = row.rail && width - padding.length > 2 ? `${padding}${theme.fg(row.rail, "│")} ` : padding;
 			for (const line of drawBlock(row, theme, width, prefix, this.hint)) rendered.push(line);
 		}
 		this.width = width;
@@ -168,6 +176,12 @@ const queryActions = new Map([
 	["fetch_content", "Fetch"], ["tool_search", "Find tools"],
 ]);
 const shellTools = new Set(["bash", "powershell"]);
+
+function shellStyle({ isError, isPartial }: Context): Pick<Block, "rail" | "background"> {
+	if (isError) return { rail: "error", background: "toolErrorBg" };
+	if (isPartial) return { rail: "accent", background: "toolPendingBg" };
+	return { rail: "success", background: "toolSuccessBg" };
+}
 
 function headline(name: string, args: Fields, context: Context): string {
 	const path = pathLabel(string(args.path) || string(args.file_path), context.cwd);
@@ -242,7 +256,7 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean): 
 	const blocks: Block[] = [];
 	if (first) {
 		const suffix = expanded ? " · shown on completion" : "";
-		blocks.push(block(`… ${first} earlier ${first === 1 ? "call" : "calls"}${suffix}`, "dim", { rail: true }));
+		blocks.push(block(`… ${first} earlier ${first === 1 ? "call" : "calls"}${suffix}`, "dim", { rail: "borderMuted" }));
 	}
 	for (let index = first; index < calls.length; index++) {
 		const call = fields(calls[index]);
@@ -254,7 +268,7 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean): 
 		const suffix = [time === undefined ? "" : duration(time), cost ? `$${cost.toPrecision(2)}` : ""].filter(Boolean).join(" · ");
 		const args = expanded ? terminalText(string(call.args)) : singleLine(string(call.args)).slice(0, 64);
 		const display = [`${marker} ${name}`, args, suffix].filter(Boolean).join("  ");
-		blocks.push(block(display, color, { rail: true, lines: expanded ? undefined : 1 }));
+		blocks.push(block(display, color, { rail: "borderMuted", lines: expanded ? undefined : 1 }));
 		if (expanded && call.error) blocks.push(preview(string(call.error), "error"));
 	}
 	return blocks;
@@ -279,7 +293,9 @@ function renderers(name: string): ToolRenderers {
 			const title = singleLine(headline(name, args, context));
 			const blocks = [block(`${symbol} ${title}${suffix}`, color, { bold: true })];
 			if (shellTools.has(name) && args.command) {
-				blocks.push(preview(`$ ${string(args.command)}`, "warning", context.expanded ? undefined : 2));
+				blocks.push(preview(`$ ${string(args.command)}`, "mdCode", context.expanded ? undefined : 2, {
+					rail: shellStyle(context).rail,
+				}));
 			} else if (context.expanded) {
 				const code = name === "codemode" ? string(args.code) : string(args.content);
 				if ((name === "codemode" || name === "write") && code) {
@@ -302,11 +318,12 @@ function renderers(name: string): ToolRenderers {
 			const output = getText(result.content, name, maxChars, keepEnd);
 			const diff = name === "edit" ? string(details.diff) : "";
 			if (diff && !context.isError) {
-				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, true));
+				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, { diff: true }));
 				if (expanded && output.text && output.text !== diff) blocks.push(preview(output.text, color));
 			} else if (output.text.trimEnd()) {
 				const lines = context.isError ? 4 : 5;
-				const body = preview(output.text.trimEnd(), color, expanded ? undefined : lines);
+				const style = shellTools.has(name) ? shellStyle(context) : undefined;
+				const body = preview(output.text.trimEnd(), color, expanded ? undefined : lines, style);
 				blocks.push({ ...body, clipped: body.clipped || output.clipped, keepEnd });
 			}
 			if (output.images) {
@@ -319,7 +336,7 @@ function renderers(name: string): ToolRenderers {
 			if (full) blocks.push(preview(`Full output · ${full}`, "warning"));
 			if (saveError) blocks.push(preview(`Could not save full output · ${saveError}`, "error", expanded ? undefined : 2));
 			if (fields(details.truncation).truncated) {
-				blocks.push(block("Output truncated by tool", "warning", { rail: true }));
+				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
 			return rows(theme, context, blocks);
 		},

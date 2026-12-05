@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { sep } from "node:path";
+import { basename, sep } from "node:path";
 import { CustomEditor, Theme } from "@earendil-works/pi-coding-agent";
 import type { ContextUsage, KeybindingsManager, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -68,7 +68,7 @@ export class GrokEditor extends CustomEditor {
 			const label = truncateToWidth(this.modelStatus(), width - 2);
 			if (label) {
 				const fill = "─".repeat(width - visibleWidth(label) - 2);
-				line = `${this.borderColor(fill)} ${this.activeTheme().fg("mdHeading", label)} `;
+				line = `${this.borderColor(fill)} ${this.activeTheme().fg("muted", label)} `;
 			}
 		}
 		this.bottomBorder = this.framed ? ` ${this.borderColor("╰─")}${line}${this.borderColor("─╯")} ` : line;
@@ -140,7 +140,7 @@ export class GrokEditor extends CustomEditor {
 	}
 }
 
-export function welcome(theme: Theme, visible: () => boolean): Component {
+function welcome(theme: Theme, visible: () => boolean): Component {
 	let lastWidth: number | undefined;
 	let lines: string[] = [];
 	return {
@@ -168,6 +168,33 @@ export function welcome(theme: Theme, visible: () => boolean): Component {
 	};
 }
 
+function workspacePath(cwd: string): string {
+	const home = homedir();
+	return cwd === home || cwd.startsWith(home + sep) ? `~${cwd.slice(home.length)}` : cwd;
+}
+
+export function sessionHeader(
+	tui: TUI, theme: Theme, cwd: string, getBranch: () => string | undefined | null, showWelcome: () => boolean,
+): Component {
+	const card = welcome(theme, showWelcome);
+	const directory = singleLine(workspacePath(cwd));
+	const folder = singleLine(basename(cwd));
+	return {
+		invalidate() { card.invalidate(); },
+		render(width) {
+			const rows = card.render(width);
+			if (tui.mode !== "fullscreen" || width < 1) return rows;
+			const branch = singleLine(getBranch() ?? "");
+			const prefix = branch ? `${branch} · ` : "";
+			const pad = width >= 20 ? " " : "";
+			const room = width - pad.length * 2;
+			const location = prefix + directory;
+			const label = visibleWidth(location) <= room ? location : prefix + (folder || directory);
+			return [pad + theme.fg("muted", truncateToWidth(label, room)), ...rows];
+		},
+	};
+}
+
 function formatTokens(tokens: number): string {
 	return tokens < 1000 ? String(tokens) : `${Number((tokens / 1000).toFixed(1))}k`;
 }
@@ -182,8 +209,7 @@ export function footer(
 	tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider, cwd: string,
 	usage: () => string, hints: () => string, syncPalette: () => void,
 ): Component & { dispose(): void } {
-	const home = homedir();
-	const directory = cwd === home || cwd.startsWith(home + sep) ? `~${cwd.slice(home.length)}` : cwd;
+	const directory = workspacePath(cwd);
 	const dispose = data.onBranchChange(() => tui.requestRender());
 	let lastKey = "";
 	let lines: string[] = [];
@@ -197,16 +223,22 @@ export function footer(
 			const context = usage();
 			const keys = hints();
 			const statuses = Array.from(data.getExtensionStatuses().values(), singleLine).filter(Boolean).join("  ·  ");
-			const key = `${width}\0${branch}\0${context}\0${keys}\0${statuses}`;
+			const mode = tui.mode;
+			const key = `${mode}\0${width}\0${branch}\0${context}\0${keys}\0${statuses}`;
 			if (key === lastKey) return lines;
 			lastKey = key;
 			const pad = width >= 20 ? " " : "";
 			const room = width - pad.length * 2;
+			const shortcuts = theme.fg("dim", width >= 32 ? keys : "");
+			if (mode === "fullscreen") {
+				const details = [context, statuses].filter(Boolean).join("  ·  ");
+				lines = [pad + rightAligned(shortcuts, theme.fg("muted", details), room)];
+				return lines;
+			}
 			const location = singleLine(branch ? `${directory} · ${branch}` : directory);
 			lines = [pad + rightAligned(theme.fg("muted", location), theme.fg("muted", context), room)];
 			if (width >= 32 || statuses) {
-				const shortcuts = width >= 32 ? keys : "";
-				lines.push(pad + rightAligned(theme.fg("dim", shortcuts), theme.fg("muted", statuses), room));
+				lines.push(pad + rightAligned(shortcuts, theme.fg("muted", statuses), room));
 			}
 			return lines;
 		},
