@@ -28,6 +28,13 @@ PROMPT = "PTY exercise 界中語"
 FINISHED = "PTY fixture finished"
 SESSION_NAME = "PTY saved session"
 SCRIPT_DETAIL = "pty-script-detail"
+REASONING_PROMPT = "PTY exercise reasoning"
+LIVE_THOUGHT = "◆ Thinking…"
+THOUGHT_DURATION = re.compile(r"◆ Thought for (?:\d+\.\d+s|\d+m\d+s)")
+ANSWER_START = "reasoning-answer-start"
+ANSWER_TAIL = "reasoning-answer-tail"
+ANSWER_FINISHED = "reasoning-answer-finished"
+REASONING_TOOL_OUTPUT = "│ reasoning-tool-output"
 STARTUP_ERROR = re.compile(
     r"failed to load extension|error loading extension|extension (?:issues|errors?)\b"
     r"|unexpected fixture input|rendered line exceeds terminal width|max(?:imum)? call stack size",
@@ -36,7 +43,7 @@ STARTUP_ERROR = re.compile(
 
 
 class PiTerminal:
-    def __init__(self, root, pi, tmux, extension, *, mode="fullscreen", package=None):
+    def __init__(self, root, pi, tmux, extension, *, mode="fullscreen", package=None, reasoning=False):
         self.root = root
         self.pi = pi
         self.tmux = [tmux, "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
@@ -44,6 +51,7 @@ class PiTerminal:
         self.extension = extension
         self.mode = mode
         self.package = package
+        self.reasoning = reasoning
         self.env = {
             "PATH": os.environ["PATH"],
             "HOME": str(root / "home"),
@@ -91,7 +99,8 @@ class PiTerminal:
             "respawn-pane", "-k", "-t", self.target, "--",
             self.pi, *extensions, "-e", str(HERE / "provider.mjs"),
             "-e", "builtin:codemode", "--tools", "read,bash,codemode",
-            "--model", "pty-fixture/pty-model", "--thinking", "off",
+            "--model", "pty-fixture/pty-reasoning" if self.reasoning else "pty-fixture/pty-model",
+            "--thinking", "low" if self.reasoning else "off",
             "--agent-dir", str(self.root / "agent"), "--session-dir", str(self.root / "sessions"),
             "--name", SESSION_NAME, "--offline", "--no-approve", "--no-mcp", "--no-skills",
             "--no-prompt-templates", "--no-context-files", "--tui-mode", self.mode,
@@ -176,11 +185,11 @@ def welcome_menu(screen):
     )
 
 
-def theme_color(palette, color):
+def theme_color(palette, color, *, background=False):
     path = PROJECT / "themes" / f"grok-ui-{palette}.json"
     value = json.loads(path.read_text(encoding="utf-8"))["colors"][color]
     red, green, blue = bytes.fromhex(value.removeprefix("#"))
-    return f"38;2;{red};{green};{blue}m"
+    return f"{48 if background else 38};2;{red};{green};{blue}m"
 
 
 def empty_composer(screen, width):
@@ -474,6 +483,227 @@ def verify_palette(term):
     print("PASS palettes and the reloaded Ctrl+E binding")
 
 
+def live_preview(screen):
+    rows = screen.splitlines()
+    header = next((index for index, line in enumerate(rows) if LIVE_THOUGHT in line), None)
+    assert header is not None and re.fullmatch(r"\s*┃\s+◆ Thinking…\s*", rows[header]), screen
+    body = []
+    for row in rows[header + 1:]:
+        rail = re.fullmatch(r"\s*┃\s*(.*?)\s*", row)
+        if not rail:
+            break
+        if rail[1]:
+            body.append(rail[1])
+    assert len(body) == 4 and body[0] == "…", screen
+    assert all(row.startswith("reasoning-") for row in body[1:]), screen
+    assert body[-1].endswith("reasoning-tail") and "reasoning-begin" not in screen, screen
+    assert ANSWER_START not in screen, screen
+    return body[1:]
+
+
+def assert_reasoning_backgrounds(styled, palette):
+    # tmux uses incremental SGR, so a row can inherit the previous row's background.
+    parts = re.split(r"\x1b\[([0-9;]*)m", styled)
+    text = parts[0]
+    backgrounds = [None] * len(text)
+    background = None
+    for codes, chunk in zip(parts[1::2], parts[2::2], strict=True):
+        for code in re.findall(r"(?:38|48);(?:2;\d+;\d+;\d+|5;\d+)|\d+", codes or "0"):
+            if code in ("0", "49"):
+                background = None
+            elif code.startswith("48;"):
+                background = code + "m"
+        text += chunk
+        backgrounds.extend([background] * len(chunk))
+
+    for marker, color in (
+        ("reasoning-begin", "customMessageBg"),
+        (ANSWER_START + " bold " + ANSWER_TAIL, "customMessageBg"),
+        ("Ran Print reasoning fixture output", "customMessageBg"),
+        (REASONING_TOOL_OUTPUT, "toolPendingBg"),
+    ):
+        start = text.index(marker)
+        expected = theme_color(palette, color, background=True)
+        assert set(backgrounds[start:start + len(marker)]) == {expected}, (palette, marker, styled)
+
+
+def new_then_resume(term, *, before_resume=None):
+    term.type("/new")
+    term.key("Enter")
+    wait_for_welcome(term)
+    if before_resume:
+        before_resume()
+    term.type("/resume")
+    term.key("Enter")
+    term.wait("resume lists the reasoning session", lambda screen: "Resume Session" in screen and SESSION_NAME in screen)
+    term.key("Enter")
+    return term.wait("resuming restores the reasoning transcript", lambda screen: (
+        ANSWER_FINISHED in screen and "Resumed session" in screen and empty_composer(screen, WIDE)
+    ))
+
+
+def verify_reasoning(term):
+    wait_for_welcome(term)
+    term.type(REASONING_PROMPT)
+    term.key("Enter")
+    screen = term.wait("thinking header before the first text delta", lambda s: LIVE_THOUGHT in s)
+    assert "reasoning-tail" not in screen, screen
+    assert any(re.search(r"Thinking… \d+(?:\.\d+)?s", row) for row in screen.splitlines()), screen
+    (term.root / "workspace" / "start-preview").touch()
+
+    def live(screen):
+        return LIVE_THOUGHT in screen and "reasoning-tail" in screen
+
+    def live_at_width(screen, width):
+        # Match the empty draft at the new width even during a status animation.
+        return live(screen) and any(
+            width - 3 <= len(row) <= width and re.fullmatch(r"\s*│\s*❯\s*│", row)
+            for row in screen.splitlines()
+        )
+
+    screen = term.wait("gated live thinking preview", live)
+    wide_preview = live_preview(screen)
+
+    def animated_header():
+        return next(row for row in term.screen(styled=True).splitlines() if "◆" in row and "Thinking…" in row)
+
+    first_frame = animated_header()
+    term.wait("animated rail changes color while the model is paused", lambda _screen: animated_header() != first_frame)
+    term.resize(NARROW)
+    screen = term.wait("gated live thinking preview after resize", lambda screen: live_at_width(screen, NARROW))
+    assert live_preview(screen) != wide_preview, screen
+    term.resize(WIDE)
+    screen = term.wait("gated live thinking preview after restoring width", lambda screen: live_at_width(screen, WIDE))
+    assert live_preview(screen) == wide_preview, screen
+    print("PASS live thinking rail, ellipsis and three wrapped lines across resizes", flush=True)
+
+    (term.root / "workspace" / "finish-thinking").touch()
+    screen = term.wait("collapsed thought while answer is still streaming", lambda screen: (
+        ANSWER_START in screen and THOUGHT_DURATION.search(screen)
+    ))
+    assert all(text not in screen for text in (LIVE_THOUGHT, "reasoning-tail", ANSWER_TAIL, "Worked for")), screen
+    duration_match = THOUGHT_DURATION.search(screen)
+    assert duration_match, screen
+    first_label = duration_match[0]
+    assert screen.index(first_label) < screen.index(ANSWER_START), screen
+    (term.root / "workspace" / "finish-answer").touch()
+    screen = term.wait("both completed thoughts and intervening tool output", lambda screen: (
+        ANSWER_FINISHED in screen and REASONING_TOOL_OUTPUT in screen and "Worked for" in screen
+        and len(THOUGHT_DURATION.findall(screen)) == 2 and empty_composer(screen, WIDE)
+    ))
+    labels = THOUGHT_DURATION.findall(screen)
+    assert labels[0] == first_label and ANSWER_TAIL in screen, screen
+    assert all(text not in screen for text in ("reasoning-begin", "reasoning-tail", "reasoning-second")), screen
+    print("PASS thought auto-collapse and stable duration while answer is streaming", flush=True)
+
+    term.key("C-e")
+    screen = term.wait("Ctrl+E expands the most recent thought", lambda screen: "reasoning-second" in screen)
+    assert "reasoning-begin" not in screen and empty_composer(screen, WIDE), screen
+    term.key("C-e")
+    screen = term.wait("Ctrl+E collapses the most recent thought", lambda screen: "reasoning-second" not in screen)
+
+    def click_first_thought(screen):
+        row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if first_label in line)
+        term.click(line.index("◆") + 1, row)
+
+    click_first_thought(screen)
+    screen = term.wait("mouse expands the first thought", lambda screen: "reasoning-begin" in screen)
+    assert "reasoning-tail" in screen and "reasoning-second" not in screen, screen
+    term.key("Left")
+    term.wait("left collapses the selected thought", lambda screen: "reasoning-begin" not in screen)
+    term.key("Right")
+    screen = term.wait("right expands the selected thought", lambda screen: "reasoning-begin" in screen)
+    click_first_thought(screen)
+    term.wait("mouse collapses the first thought", lambda screen: "reasoning-begin" not in screen)
+    print("PASS Ctrl+E and fullscreen mouse toggle individual thoughts", flush=True)
+
+    screen = new_then_resume(term)
+    assert THOUGHT_DURATION.findall(screen) == labels and "reasoning-begin" not in screen, screen
+    click_first_thought(screen)
+    screen = term.wait("mouse expands the restored first thought", lambda screen: "reasoning-begin" in screen)
+    assert "reasoning-tail" in screen and "reasoning-second" not in screen, screen
+    print("PASS resume restores exact thought labels and expansion", flush=True)
+
+    assert_reasoning_backgrounds(term.screen(styled=True), "night")
+    term.type("/grok-theme day")
+    term.key("Enter")
+    day = theme_color("day", "muted")
+    term.wait("day palette on the reasoning transcript", lambda screen: (
+        empty_composer(screen, WIDE) and day in term.screen(styled=True)
+    ))
+    assert_reasoning_backgrounds(term.screen(styled=True), "day")
+    print("PASS day and night RGB backgrounds on thought, assistant and tool content", flush=True)
+
+    term.type("/reload")
+    term.key("Enter")
+    screen = term.wait("reloaded reasoning transcript", lambda s: "Reloaded keybindings" in s and ANSWER_FINISHED in s)
+    assert THOUGHT_DURATION.findall(screen) == labels and "reasoning-begin" not in screen, screen
+    term.type("draft")
+    term.key("Home", "C-e")
+    term.type("!")
+    term.wait("Ctrl+E retains its editing action in a draft", lambda s: has_prompt(s, WIDE, "draft!"))
+    term.key("C-u")
+
+    saved_session, = (term.root / "sessions").glob("*.jsonl")
+
+    def remove_thought_timing():
+        entries = [json.loads(line) for line in saved_session.read_text(encoding="utf-8").splitlines()]
+        timing_parents = {
+            entry["id"]: entry["parentId"] for entry in entries
+            if entry.get("customType") == "pi-grok-ui:thinking-duration"
+        }
+        assert len(timing_parents) == 2, entries
+        legacy = []
+        for entry in entries:
+            if entry.get("id") in timing_parents:
+                continue
+            # Session playback follows parent IDs, including across custom records.
+            while entry.get("parentId") in timing_parents:
+                entry["parentId"] = timing_parents[entry["parentId"]]
+            legacy.append(json.dumps(entry) + "\n")
+        saved_session.write_text("".join(legacy), encoding="utf-8")
+
+    screen = new_then_resume(term, before_resume=remove_thought_timing)
+    assert len(re.findall(r"(?m)^\s*◆ Thought *$", screen)) == 2, screen
+    assert "reasoning-second" not in screen, screen
+    term.key("C-e")
+    term.wait("Ctrl+E expands the legacy thought without a saved duration", lambda screen: "reasoning-second" in screen)
+    print("PASS legacy thoughts without timing still collapse and expand", flush=True)
+
+    term.type("PTY cancel reasoning")
+    term.key("Enter")
+    term.wait("gated cancellable thought", lambda screen: LIVE_THOUGHT in screen and "reasoning-cancelled" in screen)
+    term.key("Escape")
+    screen = term.wait("cancelled turn settles and collapses its thought", lambda screen: (
+        "Interrupted after" in screen and empty_composer(screen, WIDE)
+    ))
+    cancelled_turn = screen.split("PTY cancel reasoning", 1)[1]
+    assert THOUGHT_DURATION.search(cancelled_turn), screen
+    assert all(text not in cancelled_turn for text in (LIVE_THOUGHT, "reasoning-cancelled", ANSWER_FINISHED)), screen
+    term.key("C-e")
+    term.wait("Ctrl+E expands the cancelled thought", lambda screen: "reasoning-cancelled" in screen)
+    print("PASS Escape cancels gated thinking and the thought remains expandable", flush=True)
+
+
+def verify_regular_reasoning(term):
+    term.wait("regular reasoning composer", lambda screen: "PTY Reasoning" in screen)
+    term.type(REASONING_PROMPT)
+    term.key("Enter")
+    term.wait("regular thinking starts", lambda screen: LIVE_THOUGHT in screen)
+    for gate in ("start-preview", "finish-thinking", "finish-answer"):
+        (term.root / "workspace" / gate).touch()
+        if gate == "start-preview":
+            screen = term.wait("regular thinking retains the full live body", lambda screen: "reasoning-tail" in screen)
+            assert "┃ reasoning-begin" in screen, screen
+        if gate == "finish-thinking":
+            screen = term.wait("regular completed thinking beside the streaming answer", lambda screen: ANSWER_START in screen)
+            assert THOUGHT_DURATION.search(screen) and "┃ reasoning-begin" in screen and "reasoning-tail" in screen, screen
+    term.wait("regular reasoning turn settles", lambda screen: "Worked for" in screen and ANSWER_FINISHED in screen)
+    term.key("C-e")
+    term.wait("regular latest thought collapses on request", lambda screen: "reasoning-second" not in screen)
+    print("PASS regular thinking retains the full body through completion and supports collapse")
+
+
 def verify_regular(term):
     def minimal_prompt(screen, text="", usage="0 / 16.4k"):
         lines = [line.strip() for line in screen.splitlines() if line.strip()]
@@ -528,6 +758,10 @@ def main():
         verify_regular(term)
     with terminal(pi, tmux, EXTENSION) as term:
         verify_clipped_editor(term)
+    with terminal(pi, tmux, EXTENSION, reasoning=True) as term:
+        verify_reasoning(term)
+    with terminal(pi, tmux, EXTENSION, reasoning=True, mode="regular") as term:
+        verify_regular_reasoning(term)
 
 
 if __name__ == "__main__":

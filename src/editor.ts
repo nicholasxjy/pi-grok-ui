@@ -38,6 +38,8 @@ export class GrokEditor extends CustomEditor {
 	private readonly handleWelcomeInput?: (data: string) => boolean;
 	private readonly onDraftInput?: (editor: GrokEditor) => void;
 	private readonly hostKeys: KeybindingsManager;
+	private thinkingSince?: number;
+	private indicator?: Parameters<CustomEditor["setWorkingStatusIndicator"]>[0];
 	private readonly nativeScroll: { text?: string };
 	private readonly defaultAutocompleteLimit = this.getAutocompleteMaxVisible();
 	private nativeAutocompleteLimit = this.defaultAutocompleteLimit;
@@ -72,6 +74,16 @@ export class GrokEditor extends CustomEditor {
 		this.onDraftInput = onDraftInput;
 		this.hostKeys = keybindings;
 		this.nativeScroll = nativeScroll;
+	}
+
+	override setWorkingStatusIndicator(indicator: Parameters<CustomEditor["setWorkingStatusIndicator"]>[0]): void {
+		this.indicator = indicator;
+		super.setWorkingStatusIndicator(this.thinkingSince !== undefined && indicator?.kind === "working" ? undefined : indicator);
+	}
+
+	setThinkingSince(start?: number): void {
+		this.thinkingSince = start;
+		this.setWorkingStatusIndicator(this.indicator);
 	}
 
 	override handleInput(data: string): void {
@@ -135,13 +147,23 @@ export class GrokEditor extends CustomEditor {
 		const padding = this.getPaddingX();
 		const minEditorWidth = 4 + (padding ? 2 * padding : 1);
 		this.framed = this.tui.mode === "fullscreen" && width >= Math.max(MIN_FRAME_WIDTH, FRAME_CHROME + minEditorWidth);
-		this.textColumn = this.framed ? FRAME_TEXT_COLUMN : width >= minEditorWidth + 2 ? 2 : 0;
+		const regularInset = width >= minEditorWidth + 2 ? 2 : 0;
+		this.textColumn = this.framed ? FRAME_TEXT_COLUMN : regularInset;
 		this.nativeWidth = width - (this.framed ? FRAME_CHROME : this.textColumn);
 		this.frameTopRow = 0;
 		if (this.nativeWidth >= minEditorWidth) {
 			this.rows = this.renderEditor(width);
 		} else {
 			this.rows = width > 0 ? [{ text: `${this.focused ? CURSOR_MARKER : ""}❯` }] : [];
+		}
+		if (this.thinkingSince !== undefined && this.indicator?.kind === "working" && width >= 12) {
+			const seconds = (performance.now() - this.thinkingSince) / 1000;
+			const elapsed = seconds < 10 ? seconds.toFixed(1) : Math.floor(seconds);
+			const label = this.indicator.renderInBorder(width - 4) + this.activeTheme().fg("dim", ` ${elapsed}s`);
+			const status = { text: truncateToWidth((this.framed ? "    " : "") + label, width) };
+			const above = this.framed ? [status, { text: "" }] : [status];
+			this.rows.unshift(...above);
+			this.frameTopRow += above.length;
 		}
 		return this.rows.map((row) => row.text);
 	}
@@ -232,7 +254,9 @@ export class GrokEditor extends CustomEditor {
 		// SelectList exposes its absolute selection in the scroll text. A very narrow
 		// native list can truncate it, so keep its already-clipped labels in that case.
 		const selectedIndex = /^\s*\((\d+)\//u.exec(scroll ?? "")?.[1];
-		const firstIndex = scroll === undefined ? 0 : selectedIndex ? Number(selectedIndex) - 1 - selectedRow : undefined;
+		let firstIndex: number | undefined;
+		if (scroll === undefined) firstIndex = 0;
+		else if (selectedIndex) firstIndex = Number(selectedIndex) - 1 - selectedRow;
 		const margin = this.tui.mode === "regular" ? "" : FRAME_MARGIN;
 		const indent = this.tui.mode === "regular" ? "" : "  ";
 		const menuWidth = width - margin.length * 2;

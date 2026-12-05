@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext, KeybindingsManager, ReadonlyFooter
 import { Text } from "@earendil-works/pi-tui";
 import type { TUI } from "@earendil-works/pi-tui";
 import { footer, formatUsage, grokTheme, themeNames, workspacePath } from "./appearance.ts";
+import { ThinkingTranscript } from "./thinking.ts";
 import { SessionHeader } from "./header.ts";
 import { GrokEditor } from "./editor.ts";
 import { duration, resolveToolRenderer, singleLine } from "./tools.ts";
@@ -30,6 +31,7 @@ export default function grokUI(pi: ExtensionAPI): void {
 	let contextUsage = "";
 	let editorKeys: KeybindingsManager | undefined;
 	let started: number | undefined;
+	let transcript: ThinkingTranscript | undefined;
 
 	function modelStatus(ctx: ExtensionContext): string {
 		const model = ctx.model;
@@ -45,7 +47,7 @@ export default function grokUI(pi: ExtensionAPI): void {
 		tui?.requestRender();
 	}
 
-	pi.registerToolRenderer(resolveToolRenderer);
+	pi.registerToolRenderer((name, next) => resolveToolRenderer(name, next, () => tui?.mode !== "regular"));
 	pi.on("before_agent_start", (event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		event.systemPromptOptions.promptGuidelines.push(
@@ -63,14 +65,15 @@ export default function grokUI(pi: ExtensionAPI): void {
 		const data = entry.data;
 		if (!data || !Number.isFinite(data.ms) || data.ms < 0) return new Text("", 0, 0);
 		const text = `${data.aborted ? "Interrupted after" : "Worked for"} ${duration(data.ms)}`;
-		return new Text(theme.fg("dim", text), 2, 0);
+		return new Text(theme.fg("dim", text), tui?.mode === "regular" ? 0 : 5, 0,
+			tui?.mode === "regular" ? undefined : row => theme.bg("customMessageBg", row));
 	});
 
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		const transcript = hasTranscript(ctx);
-		const welcome = (event.reason === "startup" || event.reason === "new") && !transcript;
-		showUsageInFooter = transcript;
+		const populated = hasTranscript(ctx);
+		const welcome = (event.reason === "startup" || event.reason === "new") && !populated;
+		showUsageInFooter = populated;
 		started = undefined;
 		syncDefaultPalette(pi, ctx);
 		ctx.ui.setWorkingIndicator({ frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], intervalMs: 80 });
@@ -80,7 +83,11 @@ export default function grokUI(pi: ExtensionAPI): void {
 		const directory = workspacePath(ctx.cwd);
 		const model = () => modelStatus(ctx);
 		ctx.ui.setHeader((instance, theme) => {
+			transcript?.dispose();
+			transcript = new ThinkingTranscript(pi, instance, theme);
+			transcript.restore(ctx.sessionManager);
 			header = new SessionHeader(instance, theme, {
+				beforeRender: () => transcript?.prepare(),
 				location: () => ({ branch: singleLine(footerData?.getGitBranch() ?? ""), directory }),
 				usage: () => contextUsage,
 				keys: () => editorKeys,
@@ -94,7 +101,8 @@ export default function grokUI(pi: ExtensionAPI): void {
 			tui = instance;
 			editorKeys = keybindings;
 			editor = new GrokEditor(instance, editorTheme, keybindings, () => ctx.ui.theme, model,
-				data => header?.handleWelcomeInput(data) ?? false,
+				data => (header?.handleWelcomeInput(data) ?? false) ||
+					(!editor?.getText() && (transcript?.handleKey(data, keybindings) ?? false)),
 				current => { if (header?.isWelcome && current.getText()) header.setWelcome(false); },
 			);
 			return editor;
@@ -125,6 +133,33 @@ export default function grokUI(pi: ExtensionAPI): void {
 		refreshContext(ctx);
 	});
 
+	pi.on("message_start", (event, ctx) => {
+		if (ctx.mode === "tui" && event.message.role === "assistant") transcript?.startMessage();
+	});
+	pi.on("message_update", (event, ctx) => {
+		if (ctx.mode !== "tui" || event.message.role !== "assistant" || !transcript) return;
+		const update = event.assistantMessageEvent;
+		const wasThinking = transcript.thinking;
+		if (update.type === "thinking_start" || update.type === "thinking_delta" || update.type === "thinking_end") {
+			transcript.updateMessage(event.message, update.contentIndex, update.type === "thinking_end");
+		} else transcript.updateMessage(event.message);
+		if (wasThinking !== transcript.thinking) {
+			ctx.ui.setWorkingMessage(transcript.thinking ? "Thinking…" : "Working");
+			editor?.setThinkingSince(transcript.thinkingSince);
+		}
+	});
+	pi.on("message_end", (event, ctx) => {
+		if (ctx.mode !== "tui" || event.message.role !== "assistant" || !transcript) return;
+		if (transcript.thinking) {
+			ctx.ui.setWorkingMessage("Working");
+			editor?.setThinkingSince();
+		}
+		transcript.updateMessage(event.message, undefined, true);
+	});
+	pi.on("turn_end", (event, ctx) => {
+		if (ctx.mode === "tui" && event.message.role === "assistant") transcript?.save(event.message, event.messageEntryId);
+	});
+
 	pi.on("agent_start", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		header?.setWelcome(false);
@@ -153,6 +188,8 @@ export default function grokUI(pi: ExtensionAPI): void {
 		if (ctx.mode === "tui") tui?.requestRender();
 	});
 	pi.on("session_shutdown", () => {
+		transcript?.dispose();
+		transcript = undefined;
 		tui = undefined;
 		header = undefined;
 		editor = undefined;

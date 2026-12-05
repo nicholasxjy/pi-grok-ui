@@ -23,7 +23,6 @@ type Block = {
 	color: ThemeColor;
 	lines?: number;
 	rail?: ThemeColor;
-	background?: ThemeBg;
 	diff?: boolean;
 	bold?: boolean;
 	clipped?: boolean;
@@ -67,7 +66,7 @@ function block(text: string, color: ThemeColor = "toolOutput", options: Omit<Blo
 }
 
 function preview(
-	raw: string, color: ThemeColor, lines?: number, style: Pick<Block, "rail" | "background" | "diff"> = {},
+	raw: string, color: ThemeColor, lines?: number, style: Pick<Block, "rail" | "diff"> = {},
 ): Block {
 	const clipped = lines !== undefined && raw.length > PREVIEW_CHARS;
 	const text = terminalText(clipped ? raw.slice(0, PREVIEW_CHARS).toWellFormed() : raw);
@@ -81,13 +80,17 @@ function diffColor(line: string, fallback: ThemeColor): ThemeColor {
 	return fallback;
 }
 
-function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint: string): string[] {
+function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: string, surface?: ThemeBg): string[] {
 	const rendered: string[] = [];
-	const room = width - visibleWidth(prefix);
+	const room = width - visibleWidth(rail);
 	const limit = row.lines ?? Infinity;
-	function formatLine(text: string, color: ThemeColor, background = row.background): string {
-		const fit = truncateToWidth(text, room, "...", background !== undefined);
-		return prefix + theme.style(fit, { fg: color, bg: background, bold: row.bold });
+	// Diff additions and removals override the enclosing surface.
+	function formatLine(text: string, color: ThemeColor, background: ThemeBg | undefined = surface): string {
+		// Pi's truncation ellipsis adds a reset. Strip it before styling the whole row.
+		const fit = stripTerminalSequences(truncateToWidth(text, room));
+		const fill = " ".repeat(room - visibleWidth(fit));
+		const styled = rail + theme.style(fit, { fg: color, bold: row.bold });
+		return background ? theme.bg(background, styled + fill) : styled;
 	}
 	let hidden = row.clipped ?? false;
 	const sourceLines = row.text.split("\n");
@@ -98,7 +101,7 @@ function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint
 			break;
 		}
 		const color = row.diff ? diffColor(line, row.color) : row.color;
-		let background = row.background;
+		let background: ThemeBg | undefined;
 		if (color === "toolDiffAdded") background = "toolSuccessBg";
 		if (color === "toolDiffRemoved") background = "toolErrorBg";
 		// Oversample enough for wide graphemes and wrapping at word boundaries.
@@ -130,16 +133,17 @@ class ToolRows implements Component {
 	private blocks: Block[] = [];
 	private pad = 0;
 	private hint = "";
+	private surface?: ThemeBg;
 
-	update(theme: Theme, blocks: Block[], pad: number, hint: string): this {
+	update(theme: Theme, blocks: Block[], pad: number, hint: string, surface?: ThemeBg): this {
 		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
 			const old = this.blocks[index];
 			return value.text === old.text && value.lines === old.lines && value.color === old.color &&
-				value.rail === old.rail && value.background === old.background && value.diff === old.diff &&
-				value.bold === old.bold &&
+				value.rail === old.rail && value.diff === old.diff && value.bold === old.bold &&
 				value.clipped === old.clipped && value.keepEnd === old.keepEnd;
 		});
-		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || !sameBlocks) this.invalidate();
+		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || this.surface !== surface || !sameBlocks) this.invalidate();
+		this.surface = surface;
 		this.theme = theme;
 		this.blocks = blocks;
 		this.pad = pad;
@@ -157,9 +161,10 @@ class ToolRows implements Component {
 		if (!theme || width < 1) return [];
 		const rendered: string[] = [];
 		const padding = " ".repeat(Math.min(this.pad, Math.max(0, width - 4)));
+		const panelWidth = width - padding.length;
 		for (const row of this.blocks) {
-			const prefix = row.rail && width - padding.length > 2 ? `${padding}${theme.fg(row.rail, "│")} ` : padding;
-			for (const line of drawBlock(row, theme, width, prefix, this.hint)) rendered.push(line);
+			const rail = row.rail && panelWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
+			for (const line of drawBlock(row, theme, panelWidth, rail, this.hint, this.surface)) rendered.push(padding + line);
 		}
 		this.width = width;
 		this.rendered = rendered;
@@ -167,10 +172,10 @@ class ToolRows implements Component {
 	}
 }
 
-function rows(theme: Theme, context: Context, blocks: Block[]): Component {
+function rows(theme: Theme, context: Context, blocks: Block[], surface?: ThemeBg): Component {
 	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
 	const key = context.keyText("app.tools.expand");
-	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more");
+	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", surface);
 }
 
 const fileActions = new Map([
@@ -182,10 +187,8 @@ const queryActions = new Map([
 ]);
 const shellTools = new Set(["bash", "powershell"]);
 
-function shellStyle({ isError, isPartial }: Context): Pick<Block, "rail" | "background"> {
-	const rail = isError ? "error" : isPartial ? "accent" : "success";
-	// Use the neutral tool panel color for shell output in every state.
-	return { rail, background: "toolPendingBg" };
+function shellRail({ isError, isPartial }: Context): ThemeColor {
+	return isError ? "error" : isPartial ? "accent" : "success";
 }
 
 // Shell and Codemode accept native comments without adding fields to their tool schemas.
@@ -347,7 +350,7 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, c
 	return blocks;
 }
 
-function renderers(name: string): ToolRenderers {
+function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 	return {
 		renderShell: "self",
 		renderCall(value: unknown, theme, context: Context) {
@@ -369,7 +372,7 @@ function renderers(name: string): ToolRenderers {
 			if (shellTools.has(name) && args.command) {
 				const command = string(args.command);
 				blocks.push(preview(`$ ${context.expanded ? command : scriptHeader(command, false).rest}`, "mdCode", context.expanded ? undefined : 2, {
-					rail: shellStyle(context).rail,
+					rail: shellRail(context),
 				}));
 			} else if (context.expanded) {
 				const code = name === "codemode" ? string(args.code) : string(args.content);
@@ -379,7 +382,7 @@ function renderers(name: string): ToolRenderers {
 					blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
 				}
 			}
-			return rows(theme, context, blocks);
+			return rows(theme, context, blocks, fullscreen() ? "customMessageBg" : undefined);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
@@ -399,7 +402,7 @@ function renderers(name: string): ToolRenderers {
 				blocks.push(readOutput(output.text, fields(context.args), details));
 			} else if (output.text.trimEnd()) {
 				const lines = context.isError ? 4 : 5;
-				const style = shellTools.has(name) ? shellStyle(context) : undefined;
+				const style = shellTools.has(name) ? { rail: shellRail(context) } : undefined;
 				const body = preview(output.text.trimEnd(), color, expanded ? undefined : lines, style);
 				blocks.push({ ...body, clipped: body.clipped || output.clipped, keepEnd });
 			}
@@ -415,16 +418,16 @@ function renderers(name: string): ToolRenderers {
 			if (fields(details.truncation).truncated) {
 				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
-			return rows(theme, context, blocks);
+			return rows(theme, context, blocks, fullscreen() ? "toolPendingBg" : undefined);
 		},
 	};
 }
 
 const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "bash", "powershell", "codemode"]);
 
-export const resolveToolRenderer: ToolRendererResolver = (name, next) => {
-	if (styledPiTools.has(name)) return renderers(name);
+export function resolveToolRenderer(name: string, next: Parameters<ToolRendererResolver>[1], fullscreen = () => true): ToolRenderers | undefined {
+	if (styledPiTools.has(name)) return renderers(name, fullscreen);
 	const existing = next();
 	// A third-party renderer can have its own interactive controls, beyond drawing text.
-	return existing?.renderCall || existing?.renderResult ? existing : renderers(name);
-};
+	return existing?.renderCall || existing?.renderResult ? existing : renderers(name, fullscreen);
+}

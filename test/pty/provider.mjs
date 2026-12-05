@@ -1,3 +1,5 @@
+import { stat } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 const prompt = "PTY exercise 界中語";
@@ -18,23 +20,101 @@ const calls = [
   { type: "toolCall", id: "pty-code", name: "codemode", arguments: { code: script } },
 ];
 
+const reasoningPrompt = "PTY exercise reasoning";
+const reasoningCall = {
+  type: "toolCall",
+  id: "pty-reasoning-bash",
+  name: "bash",
+  arguments: { command: "# Summary: Print reasoning fixture output\nprintf '%s%s\\n' 'reasoning-tool-' 'output'" },
+};
+const reasoningText = [
+  "fixture-source-marker",
+  ...Array.from({ length: 36 }, (_, index) => `reasoning-${String(index + 1).padStart(2, "0")}`),
+  "reasoning-tail",
+].join(" ");
+
+async function waitForGate(path, signal) {
+  while (true) {
+    signal.throwIfAborted();
+    try {
+      await stat(path);
+      return;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      await delay(20, undefined, { signal });
+    }
+  }
+}
+
+async function streamReasoning(stream, message, last, userText, signal) {
+  const first = last?.role === "user" && userText === reasoningPrompt;
+  const second = last?.role === "toolResult" && last.toolCallId === reasoningCall.id && !last.isError;
+  const cancelled = last?.role === "user" && userText === "PTY cancel reasoning";
+
+  function push(type, contentIndex, fields = {}) {
+    stream.push({ type, contentIndex, ...fields, partial: message });
+  }
+
+  try {
+    if (!first && !second && !cancelled) throw new Error(`Unexpected fixture input: ${userText}`);
+    stream.push({ type: "start", partial: message });
+    const thinking = { type: "thinking", thinking: "" };
+    message.content.push(thinking);
+    push("thinking_start", 0);
+    if (first) await waitForGate("start-preview", signal);
+    thinking.thinking = first ? reasoningText : second ? "reasoning-second" : "reasoning-cancelled";
+    push("thinking_delta", 0, { delta: thinking.thinking });
+    if (first || cancelled) await waitForGate(first ? "finish-thinking" : "finish-cancelled-thinking", signal);
+    push("thinking_end", 0, { content: thinking.thinking });
+
+    const answer = { type: "text", text: "" };
+    message.content.push(answer);
+    push("text_start", 1);
+    answer.text = first ? "reasoning-answer-start" : "reasoning-answer-finished";
+    push("text_delta", 1, { delta: answer.text });
+    if (first) {
+      await waitForGate("finish-answer", signal);
+      const delta = " **bold** reasoning-answer-tail";
+      answer.text += delta;
+      push("text_delta", 1, { delta });
+    }
+    push("text_end", 1, { content: answer.text });
+    if (first) {
+      message.stopReason = "toolUse";
+      message.content.push({ ...reasoningCall, arguments: {} });
+      push("toolcall_start", 2);
+      message.content[2] = reasoningCall;
+      push("toolcall_end", 2, { toolCall: reasoningCall });
+    }
+    stream.push({ type: "done", reason: message.stopReason, message });
+  } catch (error) {
+    message.stopReason = signal.aborted ? "aborted" : "error";
+    message.errorMessage = error.message;
+    stream.push({ type: "error", reason: message.stopReason, error: message });
+  } finally {
+    stream.end();
+  }
+}
+
 export default function (pi) {
+  pi.registerMarkdownTransformer(text => text.replace("fixture-source-marker", "reasoning-begin"), {
+    messageTypes: ["assistant-thinking"],
+  });
   pi.registerProvider("pty-fixture", {
     baseUrl: "http://127.0.0.1:1",
     apiKey: "fixture",
     api: "pty-fixture-api",
     models: [
-      {
-        id: "pty-model",
-        name: "PTY Model",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 16384,
-        maxTokens: 1024,
-      },
-    ],
-    streamSimple(model, context) {
+      { id: "pty-model", name: "PTY Model", reasoning: false },
+      { id: "pty-reasoning", name: "PTY Reasoning", reasoning: true },
+    ].map((model) => ({
+      ...model,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 16384,
+      maxTokens: 1024,
+    })),
+    streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream();
       const last = context.messages.findLast((message) => message.role !== "system");
       const userText = typeof last?.content === "string"
@@ -65,6 +145,10 @@ export default function (pi) {
         timestamp: Date.now(),
         stopReason: call ? "toolUse" : "stop",
       };
+      if (model.id === "pty-reasoning") {
+        void streamReasoning(stream, message, last, userText, options.signal);
+        return stream;
+      }
       stream.push({ type: "start", partial: message });
       if (call) {
         message.content.push({ ...call, arguments: {} });

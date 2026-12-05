@@ -55,6 +55,7 @@ export function aligned(left: string, right: string, width: number): string {
 }
 
 interface HeaderData {
+	beforeRender?(): void;
 	location(): { branch: string; directory: string };
 	usage(): string;
 	model(): string;
@@ -217,6 +218,7 @@ export class SessionHeader implements Component {
 	}
 
 	render(width: number): string[] {
+		this.data.beforeRender?.();
 		const height = this.tui.terminal.rows;
 		const { branch, directory } = this.data.location();
 		const usage = this.data.usage();
