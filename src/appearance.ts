@@ -6,10 +6,30 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import day from "../themes/grok-ui-day.json" with { type: "json" };
 import night from "../themes/grok-ui-night.json" with { type: "json" };
+import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 import { aligned } from "./header.ts";
 
 export const themeNames = [night.name, day.name];
+
+export function resolveThemeAlias(input: string): "night" | "day" | undefined {
+	switch (input.trim().toLowerCase()) {
+		case "night":
+		case "groknight":
+		case "grok-night":
+		case "dark":
+		case "grok-ui-night":
+			return "night";
+		case "day":
+		case "grokday":
+		case "grok-day":
+		case "light":
+		case "grok-ui-day":
+			return "day";
+		default:
+			return undefined;
+	}
+}
 
 export function grokTheme(
 	active: Pick<Theme, "appearance" | "getColorMode">, appearance = active.appearance,
@@ -80,7 +100,7 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 			const model = state.model();
 			if (tui.mode === "regular" && state.completing()) return statuses ? [theme.fg("muted", truncateToWidth(statuses, width))] : [];
 			const dockedUsage = state.showUsage() ? context : "";
-			const key = JSON.stringify([width, tui.mode, welcome, working, compact, submit, newline, expand, interrupt, statuses, context, dockedUsage, model]);
+			const key = JSON.stringify([theme.name, width, tui.mode, welcome, working, compact, submit, newline, expand, interrupt, statuses, context, dockedUsage, model]);
 			if (lastKey === key) return lines;
 			lastKey = key;
 			if (tui.mode === "regular") {
@@ -90,15 +110,26 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 			}
 			const inset = width >= 40 ? 2 : width >= 12 ? 1 : 0;
 			const room = width - 2 * inset;
-			const details = welcome ? [statuses, `Pi  ${VERSION}`] : [statuses, dockedUsage];
-			const right = theme.fg("muted", details.filter(Boolean).join("  │  "));
+			const extra = grokExtra(theme);
+			let right = "";
+			if (welcome) {
+				const version = theme.style("Pi  ", { fg: "text", bold: true }) + theme.fg("muted", VERSION);
+				right = statuses
+					? theme.fg("muted", statuses) + theme.style("  │  ", { fg: "muted", dim: true }) + version
+					: version;
+			} else {
+				const divider = fgSlot(theme, extra?.statusDivider, "dim", "  │  ");
+				const parts = [statuses && theme.fg("muted", statuses), dockedUsage && theme.fg("muted", dockedUsage)].filter(Boolean);
+				right = parts.join(divider);
+			}
 			const hints = working ? [[interrupt, "cancel"], [expand, "tools"]] : [[submit, "send"], [newline, "newline"], [expand, "tools"], ["/hotkeys", "shortcuts"]];
 			let left = "";
 			if (!welcome) {
+				const sepBar = theme.style("  │  ", { fg: "muted", dim: true });
 				for (const [key, action] of hints) {
 					if (!key) continue;
 					const text = key.replace(/(^|\+)([a-z])/g, (_, prefix: string, letter: string) => prefix + letter.toUpperCase());
-					const next = left + (left ? theme.fg("dim", "  │  ") : "") + theme.bold(text) + theme.fg("muted", `:${action}`);
+					const next = left + (left ? sepBar : "") + theme.style(text, { fg: "accent", bold: true }) + theme.fg("muted", `:${action}`);
 					if (visibleWidth(next) + visibleWidth(right) + (right ? 1 : 0) > room) break;
 					left = next;
 				}

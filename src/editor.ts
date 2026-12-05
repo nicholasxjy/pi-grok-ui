@@ -1,7 +1,8 @@
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, renderFakeCursor, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { backgroundAnsi, CURSOR_MARKER, renderFakeCursor, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { AutocompleteItem, AutocompleteProvider, EditorTheme, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { fgAnsiFor, fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 
 const FRAME_MARGIN = "  ";
@@ -170,24 +171,40 @@ export class GrokEditor extends CustomEditor {
 
 	private renderEditor(width: number): Row[] {
 		this.nativeScroll.text = undefined;
-		const native = super.render(this.nativeWidth);
+		const theme = this.activeTheme();
+		const extra = grokExtra(theme);
+		const savedBorder = this.borderColor;
+		const frameBorder = this.framed && !this.focused ? (s: string) => theme.fg("borderMuted", s) : savedBorder;
+		let native: string[];
+		this.borderColor = frameBorder;
+		try {
+			native = super.render(this.nativeWidth);
+		} finally {
+			this.borderColor = savedBorder;
+		}
 		const bottom = native.indexOf(BOTTOM_BORDER, 1);
 		const topBorder = { text: native[0], nativeRow: 0 };
 		const bottomBorder = { text: this.bottomBorder, nativeRow: bottom };
-		const marker = this.activeTheme().fg(this.focused ? "accent" : "dim", "❯");
-		const prompt = this.textColumn ? `${marker} ` : "";
-		const border = this.borderColor;
-		const left = this.framed ? `${FRAME_MARGIN}${border("│")} ` : "";
-		const right = this.framed ? `${border("│")}${FRAME_MARGIN}` : "";
+		const chevron = this.focused
+			? theme.fg("accent", "❯")
+			: fgSlot(theme, extra?.unfocusedChevron, "dim", "❯");
+		const prompt = this.textColumn ? `${chevron} ` : "";
+		const left = this.framed ? `${FRAME_MARGIN}${frameBorder("│")} ` : "";
+		const right = this.framed ? `${frameBorder("│")}${FRAME_MARGIN}` : "";
 		const menu = native.slice(bottom + 1).map((text, index) => ({ text, nativeRow: bottom + 1 + index }));
 		const commands = width >= MIN_FRAME_WIDTH && this.commandItems?.length && menu.length
 			? this.renderCommandMenu(menu, this.commandItems, width)
 			: undefined;
 		const ghost = this.commandSuffix(commands?.selectedItem);
-		const lines = native.slice(1, bottom).map((line, index) => ({
-			text: left + (index === 0 ? prompt : " ".repeat(prompt ? 2 : 0)) + this.withCommandSuffix(line, ghost) + right,
-			nativeRow: index + 1,
-		}));
+		const slashColor = this.framed ? fgAnsiFor(theme, extra?.command, "customMessageLabel") : "";
+		const lines = native.slice(1, bottom).map((line, index) => {
+			let body = this.withCommandSuffix(line, ghost);
+			if (index === 0 && slashColor) body = this.highlightSlashCommand(body, slashColor);
+			return {
+				text: left + (index === 0 ? prompt : " ".repeat(prompt ? 2 : 0)) + body + right,
+				nativeRow: index + 1,
+			};
+		});
 		if (!this.framed) {
 			return [
 				...(stripTerminalSequences(topBorder.text) === "─".repeat(this.nativeWidth) ? [] : [topBorder]),
@@ -203,18 +220,74 @@ export class GrokEditor extends CustomEditor {
 		this.frameTopRow = displayedMenu.length;
 		return [
 			...displayedMenu,
-			{ ...topBorder, text: `${FRAME_MARGIN}${border("╭───")}${topBorder.text}${border("╮")}${FRAME_MARGIN}` },
+			{ ...topBorder, text: `${FRAME_MARGIN}${frameBorder("╭───")}${topBorder.text}${frameBorder("╮")}${FRAME_MARGIN}` },
 			...lines,
-			{ ...bottomBorder, text: `${FRAME_MARGIN}${border("╰───")}${this.renderModelBorder()}${border("╯")}${FRAME_MARGIN}` },
+			{ ...bottomBorder, text: `${FRAME_MARGIN}${frameBorder("╰───")}${this.renderModelBorder(frameBorder)}${frameBorder("╯")}${FRAME_MARGIN}` },
 		];
 	}
 
-	private renderModelBorder(): string {
+	private renderModelBorder(frameBorder: (text: string) => string): string {
 		if (this.hasHiddenLinesBelow) return this.bottomBorder;
 		const label = truncateToWidth(this.modelStatus(), this.nativeWidth - 3, "…");
 		if (!label) return this.bottomBorder;
+		const theme = this.activeTheme();
+		const extra = grokExtra(theme);
 		const fill = "─".repeat(this.nativeWidth - visibleWidth(label) - 3);
-		return `${this.borderColor(fill)} ${this.activeTheme().fg("muted", label)} ${this.borderColor("─")}`;
+		const colorize = this.focused
+			? (s: string) => fgSlot(theme, extra?.grayBright, "muted", s)
+			: (s: string) => fgSlot(theme, extra?.grayBrightUnfocused, "dim", s);
+		const sep = " · ";
+		const sepAt = label.indexOf(sep);
+		const styledLabel = sepAt < 0
+			? colorize(label)
+			: colorize(label.slice(0, sepAt)) + theme.fg("dim", sep) + colorize(label.slice(sepAt + sep.length));
+		return `${frameBorder(fill)} ${styledLabel} ${frameBorder("─")}`;
+	}
+
+	private highlightSlashCommand(line: string, fgAnsi: string): string {
+		const draft = this.getLines()[0] ?? "";
+		const match = /^(\s*)(\/\S*)/.exec(draft);
+		if (!match) return line;
+		const leadSpaces = visibleWidth(match[1]);
+		const tokenWidth = visibleWidth(match[2]);
+		if (tokenWidth <= 0) return line;
+		const padding = this.getPaddingX();
+		const startCol = padding + leadSpaces;
+		const endCol = startCol + tokenWidth;
+		// Walk string skipping CURSOR_MARKER and ANSI CSI escapes; stop before cursorAtEnd.
+		let col = 0;
+		let startIdx = -1;
+		let endIdx = -1;
+		let i = 0;
+		while (i < line.length) {
+			if (line.startsWith(CURSOR_MARKER, i)) {
+				i += CURSOR_MARKER.length;
+				continue;
+			}
+			if (line.startsWith(cursorAtEnd, i)) {
+				if (col >= startCol && endIdx < 0) endIdx = i;
+				break;
+			}
+			if (line[i] === "\x1b" && line[i + 1] === "[") {
+				let j = i + 2;
+				while (j < line.length && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
+				i = Math.min(line.length, j + 1);
+				continue;
+			}
+			const g = graphemes.segment(line.slice(i)).containing(0)?.segment ?? line[i];
+			const w = visibleWidth(g);
+			if (w > 0) {
+				if (col === startCol && startIdx < 0) startIdx = i;
+				col += w;
+				if (col >= endCol) {
+					endIdx = i + g.length;
+					break;
+				}
+			}
+			i += g.length;
+		}
+		if (startIdx < 0 || endIdx <= startIdx) return line;
+		return line.slice(0, startIdx) + fgAnsi + line.slice(startIdx, endIdx) + "\x1b[39m" + line.slice(endIdx);
 	}
 
 	private commandSuffix(item: AutocompleteItem | undefined): string {
@@ -258,32 +331,78 @@ export class GrokEditor extends CustomEditor {
 		if (scroll === undefined) firstIndex = 0;
 		else if (selectedIndex) firstIndex = Number(selectedIndex) - 1 - selectedRow;
 		const margin = this.tui.mode === "regular" ? "" : FRAME_MARGIN;
-		const indent = this.tui.mode === "regular" ? "" : "  ";
 		const menuWidth = width - margin.length * 2;
-		const count = `─${items.length}─`;
-		const rule = (suffix = "") => ({
-			text: margin + this.borderColor("─".repeat(menuWidth - suffix.length) + suffix) + margin,
-		});
 		const theme = this.activeTheme();
-		const room = menuWidth - indent.length - 2;
+		const extra = grokExtra(theme);
+		const panelBg = this.framed && theme.getBgAnsi("userMessageBg") !== "\x1b[49m" ? "userMessageBg" : undefined;
+		const selBg = theme.getBgAnsi("selectedBg") !== "\x1b[49m" ? "selectedBg" : panelBg;
+		const hasScrollbar = this.framed && items.length > candidates.length && menuWidth > 6;
+		const rowWidth = menuWidth - (hasScrollbar ? 1 : 0);
+		const count = String(items.length);
+		const ruleColor = (s: string) => (this.framed && extra?.bgLight ? fgSlot(theme, extra.bgLight, "borderMuted", s) : this.borderColor(s));
+		const topRule = () => {
+			if (!this.framed || count.length + 2 > menuWidth) return { text: margin + ruleColor("─".repeat(menuWidth)) + margin };
+			const lead = "─".repeat(menuWidth - count.length - 1);
+			return { text: margin + ruleColor(lead) + theme.fg("muted", count) + ruleColor("─") + margin };
+		};
+		const bottomRule = () => ({ text: margin + ruleColor("─".repeat(menuWidth)) + margin });
+		const outerIndent = this.framed ? 2 : 0;
+		const innerPadRight = this.framed ? 1 : 0;
+		const innerWidth = Math.max(1, rowWidth - outerIndent - innerPadRight);
+		const room = Math.max(1, innerWidth - 2);
 		const widest = items.reduce((max, item) => Math.max(max, visibleWidth(commandLabel(singleLine(item.label || item.value)))), 0);
 		const descriptionStart = Math.min(room - 10, 32, Math.max(12, widest + 2));
+
+		let thumbStart = 0;
+		let thumbEnd = 0;
+		if (hasScrollbar) {
+			const thumbHeight = Math.max(1, Math.round((candidates.length / items.length) * candidates.length));
+			const maxScroll = Math.max(1, items.length - candidates.length);
+			const ratio = Math.min(1, Math.max(0, (firstIndex ?? 0) / maxScroll));
+			thumbStart = Math.round(ratio * (candidates.length - thumbHeight));
+			thumbEnd = thumbStart + thumbHeight;
+		}
+		const hasTrackBg = theme.getBgAnsi("toolPendingBg") !== "\x1b[49m";
+		const thumbColor = theme.colors.scrollbarThumb;
+		const thumbAnsi = thumbColor ? `${backgroundAnsi(thumbColor, theme.getColorMode())} \x1b[49m` : theme.style(" ", { fg: "scrollbarThumb", inverse: true });
+
 		const rows = [
-			rule(this.framed && count.length <= menuWidth ? count : ""),
+			topRule(),
 			...candidates.map((row, index) => {
 				const item = firstIndex === undefined ? undefined : items[firstIndex + index];
 				const name = commandLabel(singleLine(item ? item.label || item.value : nativeText[index].slice(2)));
 				const description = item?.description ? singleLine(item.description) : "";
 				const selected = index === selectedRow;
-				const prefix = indent + (selected ? `${theme.fg("accent", "❯")} ` : "  ");
-				const content = description && descriptionStart >= 12
-					? truncateToWidth(truncateToWidth(name, descriptionStart - 2, "…"), descriptionStart, "", true) +
-						theme.fg("muted", truncateToWidth(description, room - descriptionStart, "…"))
-					: truncateToWidth(name, room, "…");
-				const line = truncateToWidth(prefix + content, menuWidth, "", true);
-				return { ...row, text: margin + (selected ? theme.bg("selectedBg", line) : line) + margin };
+				const rowBg = selected ? selBg : panelBg;
+				const prefix = selected ? "❯ " : "  ";
+				let cmdPart: string;
+				let descPart = "";
+				if (description && descriptionStart >= 12) {
+					cmdPart = truncateToWidth(truncateToWidth(name, descriptionStart - 2, "…"), descriptionStart, "", true);
+					descPart = truncateToWidth(description, room - descriptionStart, "…");
+				} else {
+					cmdPart = truncateToWidth(name, room, "…");
+				}
+				const styledCmd = theme.style(prefix + cmdPart, { fg: "text", bg: rowBg, bold: selected });
+				const styledDesc = descPart ? theme.style(descPart, { fg: "muted", bg: rowBg }) : "";
+				const usedWidth = visibleWidth(prefix + cmdPart + descPart);
+				const tail = " ".repeat(Math.max(0, innerWidth - usedWidth));
+				const styledTail = tail ? theme.style(tail, { bg: rowBg }) : "";
+				const inner = styledCmd + styledDesc + styledTail;
+				const lead = outerIndent ? theme.style(" ".repeat(outerIndent), { bg: panelBg }) : "";
+				const trail = innerPadRight ? theme.style(" ".repeat(innerPadRight), { bg: panelBg }) : "";
+				let scrollbar = "";
+				if (hasScrollbar) {
+					const isThumb = index >= thumbStart && index < thumbEnd;
+					if (isThumb) {
+						scrollbar = thumbAnsi;
+					} else {
+						scrollbar = hasTrackBg ? theme.bg("toolPendingBg", " ") : " ";
+					}
+				}
+				return { ...row, text: margin + lead + inner + trail + scrollbar + margin };
 			}),
-			this.framed ? rule() : {
+			this.framed ? bottomRule() : {
 				text: margin + theme.fg("muted", truncateToWidth(commandMenuHint(this.hostKeys), menuWidth, "…")),
 			},
 		];

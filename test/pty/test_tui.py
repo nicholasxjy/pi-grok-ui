@@ -173,7 +173,10 @@ def has_prompt(screen, width, text):
 def welcome_rows(screen):
     return [
         index for index, line in enumerate(screen.splitlines())
-        if any(re.match(rf"^\s*│?\s*{label}\s{{2,}}\S", line) for label in WELCOME_OPTIONS)
+        if any(
+            re.match(rf"^\s*(?:│\s*[\u2800-\u28ff ]+\s+)?{re.escape(label)}\s{{2,}}\S", line)
+            for label in WELCOME_OPTIONS
+        )
     ]
 
 
@@ -190,6 +193,10 @@ def theme_color(palette, color, *, background=False):
     value = json.loads(path.read_text(encoding="utf-8"))["colors"][color]
     red, green, blue = bytes.fromhex(value.removeprefix("#"))
     return f"{48 if background else 38};2;{red};{green};{blue}m"
+
+
+def theme_canvas_bg(palette):
+    return "48;2;238;238;238m" if palette == "day" else "48;2;20;20;20m"
 
 
 def empty_composer(screen, width):
@@ -363,8 +370,9 @@ def verify(term):
     literal = next(index for index, row in enumerate(rows) if "Ran Print a literal placeholder" in row)
     bash = next(index for index, row in enumerate(rows) if "Ran Print the fixture output" in row)
     code = next(index for index, row in enumerate(rows) if "Code Mode · Read the nested fixture" in row)
-    rail = re.match(r"^( +┃)  ◆ Read sample\.txt", rows[read])
+    rail = re.match(r"^( +┃)  ◆ Ran Run a silent command", rows[silent])
     assert rail and read < silent < literal < bash < code, screen
+    assert rows[read].startswith("     ◆ Read sample.txt"), screen
     gutter = rail[1] + "  "
     assert silent == read + 2 and not rows[read + 1].strip(), screen
     assert [row.rstrip() for row in rows[silent:literal]] == [
@@ -390,9 +398,10 @@ def verify(term):
     assert any(re.match(re.escape(gutter) + r"✓\s+Read nested\.txt", row) for row in code_preview), screen
     assert any(row.rstrip() == gutter + "pty-code-output" for row in code_preview), screen
     styled = term.screen(styled=True)
+    canvas = theme_canvas_bg("night")
     assert_backgrounds(styled, {
-        gutter + "◆ Ran Print the fixture output": None,
-        gutter + "$ printf": None,
+        gutter + "◆ Ran Print the fixture output": canvas,
+        gutter + "$ printf": canvas,
     })
     assert_tool_background(styled, gutter + "(no output)", "night", WIDE)
     assert_tool_background(styled, "pty-bash-output", "night", WIDE)
@@ -407,8 +416,8 @@ def verify(term):
     ))
     rows = screen.splitlines()
     read = next(index for index, row in enumerate(rows) if "Read sample.txt" in row)
-    assert [row.rstrip() for row in rows[read + 1:read + 3]] == [rail[1], gutter + "1  pty-read-output"], screen
-    assert_tool_background(term.screen(styled=True), "pty-read-output", "night", WIDE)
+    assert [row.rstrip() for row in rows[read + 1:read + 3]] == ["", "     1  pty-read-output"], screen
+    assert_tool_background(term.screen(styled=True), "pty-read-output", "night", WIDE, railed=False)
     term.key("C-o")
     term.wait("Ctrl+O hides the script again", lambda screen: (
         "Code Mode" in screen and SCRIPT_DETAIL not in screen and FINISHED in screen
@@ -504,11 +513,11 @@ def verify_palette(term):
     ))
     def has_day_palette(_screen):
         styled = term.screen(styled=True)
-        return day in styled and night not in styled
+        return day in styled and night not in styled and theme_canvas_bg("day") in styled
 
-    term.type("/grok-theme day")
+    term.type("/grok-theme grokday")
     term.key("Enter")
-    term.wait("day palette replaces night palette", has_day_palette)
+    term.wait("day palette replaces night palette via grokday alias", has_day_palette)
     term.type("/new")
     term.key("Enter")
     term.wait("new session retains day palette", lambda screen: (
@@ -561,27 +570,30 @@ def assert_backgrounds(styled, expected_colors):
         assert set(backgrounds[start:start + len(marker)]) == {expected}, (marker, expected, styled)
 
 
-def assert_tool_background(styled, marker, palette, width):
+def assert_tool_background(styled, marker, palette, width, *, railed=True):
     text, backgrounds = terminal_backgrounds(styled)
     start = text.index(marker)
     row_start = text.rfind("\n", 0, start) + 1
     row_end = text.index("\n", start)
     row = text[row_start:row_end]
-    prefix = re.match(r"^ *┃  ", row)
+    prefix = re.match(r"^ *┃  " if railed else r"^     ", row)
+    end_margin = 2 if railed else 4
     assert prefix and len(row) == width, (marker, row, styled)
     fill = theme_color(palette, "toolPendingBg", background=True)
-    expected = [None] * prefix.end() + [fill] * (width - prefix.end() - 2) + [None] * 2
+    canvas = theme_canvas_bg(palette)
+    expected = [canvas] * prefix.end() + [fill] * (width - prefix.end() - end_margin) + [canvas] * end_margin
     assert backgrounds[row_start:row_end] == expected, (marker, row, styled)
 
 
 def assert_reasoning_backgrounds(styled, palette):
+    canvas = theme_canvas_bg(palette)
     assert_backgrounds(styled, {
-        "◆ Thought for": None,
-        "reasoning-begin": None,
-        ANSWER_START + " bold " + ANSWER_TAIL: None,
-        "Ran Print reasoning fixture output": None,
-        "┃  $ printf": None,
-        "Worked for": None,
+        "◆ Thought for": canvas,
+        "reasoning-begin": canvas,
+        ANSWER_START + " bold " + ANSWER_TAIL: canvas,
+        "Ran Print reasoning fixture output": canvas,
+        "┃  $ printf": canvas,
+        "Worked for": canvas,
     })
     assert_tool_background(styled, REASONING_TOOL_OUTPUT, palette, WIDE)
 
@@ -622,7 +634,8 @@ def verify_reasoning(term):
 
     screen = term.wait("gated live thinking preview", live)
     wide_preview = live_preview(screen)
-    assert_backgrounds(term.screen(styled=True), {LIVE_THOUGHT: None, "reasoning-tail": None})
+    canvas_night = theme_canvas_bg("night")
+    assert_backgrounds(term.screen(styled=True), {LIVE_THOUGHT: canvas_night, "reasoning-tail": canvas_night})
 
     def animated_header():
         return next(row for row in term.screen(styled=True).splitlines() if "◆" in row and "Thinking…" in row)

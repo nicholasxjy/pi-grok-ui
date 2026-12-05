@@ -4,6 +4,7 @@ import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 
 // Braille silhouettes as displayed by the full and compact Grok welcome screens.
@@ -146,7 +147,7 @@ export class SessionHeader implements Component {
 	invalidate() { this.cacheKey = ""; }
 
 	private get title(): string {
-		return this.theme.bold("Pi · Grok UI") + this.theme.fg("muted", `  ${VERSION}`);
+		return this.theme.style("Pi · Grok UI", { fg: "text", bold: true }) + this.theme.fg("muted", `  ${VERSION}`);
 	}
 
 	private renderRegular(width: number, directory: string, model: string) {
@@ -174,32 +175,40 @@ export class SessionHeader implements Component {
 	private menuRow(index: number, x: number, width: number, hint: string) {
 		const action = ACTIONS[index];
 		this.hits.push({ x, y: this.rows.length, width, action });
-		const content = aligned(this.theme.bold(action.label), this.theme.fg("muted", hint), width);
+		const label = this.theme.style(action.label, { fg: "text", bold: true });
+		const keyHint = hint ? this.theme.style(hint, { fg: "accent", bold: true }) : "";
+		const content = aligned(label, keyHint, width);
 		if (this.selected !== index) return content;
 		if (this.theme.getBgAnsi("selectedBg") === "\x1b[49m") {
-			return aligned(this.theme.bold(`❯ ${action.label}`), this.theme.fg("muted", hint), width);
+			return aligned(this.theme.style(`❯ ${action.label}`, { fg: "text", bold: true }), keyHint, width);
 		}
 		return this.theme.bg("selectedBg", content);
 	}
 
 	private renderWide(width: number, height: number, hints: string[], info: string[]) {
+		const extra = grokExtra(this.theme);
 		const boxWidth = Math.min(width - 6, 120);
 		const boxX = Math.floor((width - boxWidth) / 2);
 		const labelInset = 2 + visibleWidth(LOGO[0]) + 3;
 		const menuX = boxX + 1 + labelInset;
 		const menuWidth = boxWidth - labelInset - 4;
 		const margin = " ".repeat(boxX);
-		const edge = this.theme.fg("borderMuted", "│");
+		const edge = fgSlot(this.theme, extra?.welcomeBorder, "borderMuted", "│");
 		const row = (s: string) => margin + edge + truncateToWidth(s, boxWidth - 2, "…", true) + edge;
-		const border = (left: string, right: string) => margin + this.theme.fg("borderMuted", left + "─".repeat(boxWidth - 2) + right);
-		for (let i = 0; i < Math.floor((height - 24) / 3); i++) this.rows.push("");
+		const border = (left: string, right: string) => margin + fgSlot(this.theme, extra?.welcomeBorder, "borderMuted", left + "─".repeat(boxWidth - 2) + right);
+		for (let i = 0; i < Math.floor((height - 19) / 3); i++) this.rows.push("");
 		this.rows.push(border("╭", "╮"), row(""));
-		const text = [this.title, "", ...info];
+		const subtitle = this.theme.fg("muted", this.notes[0] ?? TIPS[0]);
+		const rightPane = [this.title, subtitle, ""];
 		for (let i = 0; i < LOGO.length; i++) {
-			this.rows.push(row("  " + this.theme.fg("muted", LOGO[i]) + "   " + truncateToWidth(text[i] ?? "", menuWidth, "…")));
+			const logo = "  " + this.theme.fg("muted", LOGO[i]) + "   ";
+			if (i < rightPane.length) {
+				this.rows.push(row(logo + truncateToWidth(rightPane[i], menuWidth, "…")));
+			} else {
+				const actionIndex = i - rightPane.length;
+				this.rows.push(row(logo + this.menuRow(actionIndex, menuX, menuWidth, hints[actionIndex])));
+			}
 		}
-		this.rows.push(row(""));
-		for (const [i, hint] of hints.entries()) this.rows.push(row(" ".repeat(labelInset) + this.menuRow(i, menuX, menuWidth, hint)));
 		this.rows.push(row(""), border("╰", "╯"));
 	}
 
@@ -242,9 +251,9 @@ export class SessionHeader implements Component {
 		const pad = " ".repeat(inset);
 		const room = width - 2 * inset;
 		const prefix = branch ? (this.welcome ? " " : "") + branch + " " : "";
-		const location = theme.fg("muted", prefix + directory);
+		const location = theme.fg(this.welcome ? "dim" : "accent", prefix + directory);
 		if (height >= 14) rows.push("");
-		rows.push(pad + aligned(location, this.welcome ? "" : theme.fg("muted", usage), room));
+		rows.push(pad + aligned(location, this.welcome ? "" : theme.fg("text", usage), room));
 		if (!this.welcome || height < 14 || width < 16) return rows;
 
 		const items = this.notes.length ? this.notes : TIPS;

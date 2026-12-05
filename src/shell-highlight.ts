@@ -5,11 +5,22 @@ const POWERSHELL_SEPARATOR = /[ \t\r\n]+|&&|\|\||>>|>&|[|&;(){}<>,]/y;
 const BASH_BOUNDARY = /[ \t\r\n|&;()<>]/;
 const POWERSHELL_BOUNDARY = /[ \t\r\n|&;(){},]/;
 const WHITESPACE = /[ \t\r\n]/;
-const NUMBER = /^[+-]?(?:0x[\da-f]+|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$/i;
-const BASH_FLAG = /^(?:--|-[a-z_?])/i;
-const POWERSHELL_FLAG = /^(?:--|[-\u2013-\u2015][a-z_?])/i;
+const BASH_FLAG = /^(--|-)([a-z_?][a-z0-9_?-]*)/i;
+const POWERSHELL_FLAG = /^(--|[-\u2013-\u2015])([a-z_?][a-z0-9_?-]*)/i;
 const BASH_WORD_OPERATOR = /^(?:!|\{|\}|\[\[|\]\])$/;
 const POWERSHELL_WORD_OPERATOR = /^(?:=|\?\?=?|[-\u2013-\u2015](?:and|or|xor|not|b(?:and|or|xor|not)|sh[lr]|is|isnot|as|join|f|[ci]?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|replace|split)))$/i;
+const COMMAND_BREAK_OP = /[|&;()\n\r{}]/;
+const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+const BASH_BUILTINS = new Set([
+	":", ".", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd", "command",
+	"compgen", "complete", "compopt", "continue", "declare", "dirs", "disown", "echo",
+	"enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash",
+	"help", "history", "jobs", "kill", "let", "local", "logout", "mapfile", "popd",
+	"printf", "pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift",
+	"shopt", "source", "suspend", "test", "times", "trap", "true", "type", "typeset",
+	"ulimit", "umask", "unalias", "unset", "wait",
+]);
 
 function lineEnd(source: string, index: number): number {
 	while (index < source.length && source[index] !== "\r" && source[index] !== "\n") index++;
@@ -85,11 +96,12 @@ export function highlightCommand(source: string, shell: "bash" | "powershell", t
 	const separator = powershell ? POWERSHELL_SEPARATOR : BASH_SEPARATOR;
 	const boundary = powershell ? POWERSHELL_BOUNDARY : BASH_BOUNDARY;
 	const wordOperator = powershell ? POWERSHELL_WORD_OPERATOR : BASH_WORD_OPERATOR;
-	const flag = powershell ? POWERSHELL_FLAG : BASH_FLAG;
+	const flagPattern = powershell ? POWERSHELL_FLAG : BASH_FLAG;
 	const escape = powershell ? "`" : "\\";
 	const parts: string[] = [];
 	let index = 0;
 	let inWord = false;
+	let atCommand = true;
 	let runStart = 0;
 	let runColor: ThemeColor | undefined;
 
@@ -106,64 +118,90 @@ export function highlightCommand(source: string, shell: "bash" | "powershell", t
 		runStart = end;
 	}
 
-	while (index < source.length) {
-		const start = index;
-		const character = source[start];
-		let color: ThemeColor | undefined;
-		let continuesWord = false;
-		separator.lastIndex = start;
-		// PowerShell recognizes angle-bracket metacharacters at the start of an argument.
-		const allowsSeparator = !powershell || !inWord || (character !== "<" && character !== ">");
-		if (!inWord && character === "#") {
-			index = lineEnd(source, start);
-			color = "syntaxComment";
-		} else if (powershell && !inWord && source.startsWith("<#", start)) {
-			const closing = source.indexOf("#>", start + 2);
-			index = closing < 0 ? source.length : closing + 2;
-			color = "syntaxComment";
-		} else if (powershell && !inWord && /[1-6*]/.test(character) && source[start + 1] === ">") {
-			index++;
-			color = "syntaxNumber";
-		} else if (allowsSeparator && separator.test(source)) {
-			index = separator.lastIndex;
-			if (!WHITESPACE.test(character)) color = "syntaxKeyword";
-		} else if (character === escape && (source[start + 1] === "\n" || source[start + 1] === "\r")) {
-			index += source.startsWith("\r\n", start + 1) ? 3 : 2;
-			color = "syntaxFunction";
-			continuesWord = inWord;
-		} else {
-			continuesWord = true;
-			const opener = quoteLength(source, start, powershell, !inWord);
-			if (opener) {
-				index = powershell ? powershellQuoteEnd(source, start, opener) : bashQuoteEnd(source, start, opener);
-				color = "syntaxString";
-			} else {
-				while (index < source.length && !boundary.test(source[index]) && !quoteLength(source, index, powershell)) {
-					if (source[index] === escape && index + 1 < source.length) {
-						index += source.startsWith("\r\n", index + 1) ? 3 : 2;
-					} else {
-						index++;
-					}
-				}
-				const text = source.slice(start, index);
-				color = "syntaxFunction";
-				if (!inWord) {
-					const wholeWord = !quoteLength(source, index, powershell);
-					if (wholeWord && NUMBER.test(text)) {
-						color = "syntaxNumber";
-					} else if (wholeWord && wordOperator.test(text)) {
-						color = "syntaxKeyword";
-					} else if (flag.test(text)) {
-						color = "warning";
-					}
-				}
-			}
-		}
+	function emitSpan(start: number, end: number, color: ThemeColor | undefined): void {
 		if (color !== runColor) {
 			flush(start);
 			runColor = color;
 		}
-		inWord = continuesWord;
+		index = end;
+	}
+
+	while (index < source.length) {
+		const start = index;
+		const character = source[start];
+		separator.lastIndex = start;
+		// PowerShell recognizes angle-bracket metacharacters at the start of an argument.
+		const allowsSeparator = !powershell || !inWord || (character !== "<" && character !== ">");
+		if (!inWord && character === "#") {
+			emitSpan(start, lineEnd(source, start), "syntaxComment");
+			inWord = false;
+		} else if (powershell && !inWord && source.startsWith("<#", start)) {
+			const closing = source.indexOf("#>", start + 2);
+			emitSpan(start, closing < 0 ? source.length : closing + 2, "syntaxComment");
+			inWord = false;
+		} else if (powershell && !inWord && /[1-6*]/.test(character) && source[start + 1] === ">") {
+			emitSpan(start, start + 1, "syntaxNumber");
+			inWord = false;
+		} else if (allowsSeparator && separator.test(source)) {
+			const end = separator.lastIndex;
+			const token = source.slice(start, end);
+			const isWs = WHITESPACE.test(character);
+			emitSpan(start, end, isWs ? undefined : "syntaxKeyword");
+			if (COMMAND_BREAK_OP.test(token)) atCommand = true;
+			inWord = false;
+		} else if (character === escape && (source[start + 1] === "\n" || source[start + 1] === "\r")) {
+			emitSpan(start, start + (source.startsWith("\r\n", start + 1) ? 3 : 2), "syntaxFunction");
+			inWord = inWord;
+		} else {
+			const opener = quoteLength(source, start, powershell, !inWord);
+			if (opener) {
+				const end = powershell ? powershellQuoteEnd(source, start, opener) : bashQuoteEnd(source, start, opener);
+				const quoteChar = source[start + opener - 1];
+				const closed = end > start + opener && source[end - 1] === quoteChar;
+				if (closed) {
+					emitSpan(start, start + opener, "syntaxOperator");
+					if (end - 1 > start + opener) emitSpan(start + opener, end - 1, "syntaxString");
+					emitSpan(end - 1, end, "syntaxOperator");
+				} else {
+					emitSpan(start, start + opener, "syntaxOperator");
+					if (end > start + opener) emitSpan(start + opener, end, "syntaxString");
+				}
+				atCommand = false;
+				inWord = true;
+			} else {
+				let wordEnd = start;
+				while (wordEnd < source.length && !boundary.test(source[wordEnd]) && !quoteLength(source, wordEnd, powershell)) {
+					if (source[wordEnd] === escape && wordEnd + 1 < source.length) {
+						wordEnd += source.startsWith("\r\n", wordEnd + 1) ? 3 : 2;
+					} else {
+						wordEnd++;
+					}
+				}
+				const text = source.slice(start, wordEnd);
+				const wholeWord = !inWord && !quoteLength(source, wordEnd, powershell);
+				const flagMatch = wholeWord ? flagPattern.exec(text) : null;
+				if (flagMatch) {
+					const dashEnd = start + flagMatch[1].length;
+					emitSpan(start, dashEnd, "syntaxOperator");
+					emitSpan(dashEnd, wordEnd, "warning");
+					atCommand = false;
+				} else if (wholeWord && wordOperator.test(text)) {
+					emitSpan(start, wordEnd, "syntaxKeyword");
+					atCommand = true;
+				} else if (!inWord && atCommand) {
+					if (!powershell && ENV_ASSIGN.test(text)) {
+						emitSpan(start, wordEnd, "syntaxVariable");
+					} else {
+						emitSpan(start, wordEnd, !powershell && BASH_BUILTINS.has(text) ? "syntaxType" : "syntaxFunction");
+						atCommand = false;
+					}
+				} else {
+					emitSpan(start, wordEnd, "syntaxFunction");
+					atCommand = false;
+				}
+				inWord = true;
+			}
+		}
 	}
 	flush(index);
 	return parts.join("");

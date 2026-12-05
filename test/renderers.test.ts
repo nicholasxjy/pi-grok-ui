@@ -21,6 +21,7 @@ const plain = (lines: readonly string[]) => lines.map((line) =>
 
 const gutter = "  ┃  ";
 const gap = "  ┃";
+const indent = "     ";
 const visible = (lines: readonly string[]) => lines.map((line) => stripTerminalSequences(line).trimEnd());
 
 function styledRuns(line: string) {
@@ -63,20 +64,30 @@ function assertDefaultBackground(lines: readonly string[], label = "transcript r
 	for (const line of lines) assert.ok(styledRuns(line).every(({ bg }) => !bg), label);
 }
 
-function assertPanel(lines: readonly string[], width: number, background: string, label = "tool panel", fullscreen = true) {
+function assertPanel(
+	lines: readonly string[],
+	width: number,
+	background: string,
+	label = "tool panel",
+	fullscreen = true,
+	hasRail = true,
+) {
 	assert.ok(lines.length > 0, label);
-	const outer = Math.min(2, Math.max(0, width - 4));
+	const desiredPad = fullscreen ? (hasRail ? 2 : 5) : 2;
+	const outer = Math.min(desiredPad, Math.max(0, width - 4));
 	const innerWidth = width - outer;
-	const prefixWidth = innerWidth >= 4 ? 3 : 0;
-	const endMargin = Math.min(2, Math.max(0, innerWidth - prefixWidth - 1));
+	const prefixWidth = fullscreen && hasRail && innerWidth >= 4 ? 3 : 0;
+	const afterGutter = innerWidth - prefixWidth;
+	const desiredRight = fullscreen ? (hasRail ? 2 : 4) : 0;
+	const endMargin = fullscreen ? Math.min(desiredRight, Math.max(0, afterGutter - 1)) : 0;
 	const start = outer + (fullscreen ? prefixWidth : 0);
 	const end = width - (fullscreen ? endMargin : 0);
 	for (const line of lines) {
 		let column = 0;
 		for (const run of styledRuns(line)) {
 			const next = column + visibleWidth(run.text);
-			if (run.bg === background) assert.ok(column >= start && next <= end, label);
-			else assert.ok(!run.bg && (next <= start || column >= end), label);
+			if (run.bg === background) assert.ok(column >= start && next <= end, `${label} col ${column}..${next} outside ${start}..${end}`);
+			else assert.ok(!run.bg && (next <= start || column >= end), `${label} unexpected bg ${run.bg} at ${column}..${next}`);
 			column = next;
 		}
 		assert.ok(column >= end && column <= width, label);
@@ -92,38 +103,38 @@ function renderer(tool: string, fullscreen?: () => boolean) {
 
 test("only tool output rows fill a panel in both Grok themes", () => {
 	const cases = [
-		{ name: "read", args: { path: "sample.txt" } },
-		{ name: "grep", args: { pattern: "needle" } },
-		{ name: "search", args: { query: "needle" } },
-		{ name: "find", args: { pattern: "*.ts" } },
-		{ name: "ls", args: { path: "." } },
-		{ name: "write", args: { path: "sample.txt", content: "file contents" } },
-		{ name: "bash", args: { command: "printf output" } },
-		{ name: "powershell", args: { command: "Write-Output output" } },
-		{ name: "codemode", args: { code: 'await tools.read({ path: "sample.txt" })' } },
-		{ name: "web_search", args: { queries: ["needle"] } },
-		{ name: "mcp__demo__lookup", args: { query: "needle" } },
+		{ name: "read", args: { path: "sample.txt" }, railed: false },
+		{ name: "grep", args: { pattern: "needle" }, railed: false },
+		{ name: "search", args: { query: "needle" }, railed: false },
+		{ name: "find", args: { pattern: "*.ts" }, railed: false },
+		{ name: "ls", args: { path: "." }, railed: false },
+		{ name: "write", args: { path: "sample.txt", content: "file contents" }, railed: false },
+		{ name: "bash", args: { command: "printf output" }, railed: true },
+		{ name: "powershell", args: { command: "Write-Output output" }, railed: true },
+		{ name: "codemode", args: { code: 'await tools.read({ path: "sample.txt" })' }, railed: true },
+		{ name: "web_search", args: { queries: ["needle"] }, railed: false },
+		{ name: "mcp__demo__lookup", args: { query: "needle" }, railed: false },
 	];
 	const width = 64;
 	for (const [appearance, background] of [["dark", "\x1b[48;2;28;28;28m"], ["light", "\x1b[48;2;228;228;228m"]] as const) {
 		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
 		assert.equal(theme.getBgAnsi("toolPendingBg"), background);
-		for (const { name, args } of cases) {
+		for (const { name, args, railed } of cases) {
 			const view = renderer(name);
 			const ctx = context({ args, expanded: true });
 			const call = view.call(args, theme, ctx).render(width);
 			const result = view.result({ content: [text("output\n\nsecond line")], details: {} },
 				{ expanded: true, isPartial: false }, theme, ctx).render(width);
 			assertDefaultBackground(call, `${appearance} ${name} call`);
-			assert.ok(visible(call).every((line) => line.startsWith(gutter)), `${appearance} ${name} call gutter`);
-			assert.equal(visible(result)[0], gap, `${appearance} ${name} result gap`);
+			assert.ok(visible(call).every((line) => line.startsWith(railed ? gutter : indent)), `${appearance} ${name} call prefix`);
+			assert.equal(visible(result)[0], railed ? gap : "", `${appearance} ${name} result gap`);
 			assertDefaultBackground(result.slice(0, 1));
-			assertPanel(result.slice(1), width, background, `${appearance} ${name} result`);
+			assertPanel(result.slice(1), width, background, `${appearance} ${name} result`, true, railed);
 		}
 		const readError = renderer("read").result({ content: [text("Permission denied")], details: {} },
 			{ expanded: false, isPartial: false }, theme, context({ isError: true })).render(width);
-		assert.equal(visible(readError)[0], gap);
-		assertPanel(readError.slice(1), width, background, `${appearance} read error`);
+		assert.equal(visible(readError)[0], "");
+		assertPanel(readError.slice(1), width, background, `${appearance} read error`, true, false);
 	}
 });
 
@@ -175,12 +186,14 @@ test("cached frames reuse rows and refresh for width, fullscreen mode, theme and
 	const first = render(value, options, testTheme, context());
 	for (const width of [1, 2, 3, 4, 5, 6, 7, 12, 38, 100, 204]) {
 		const lines = first.render(width);
-		const [spacing, hint, ...output] = lines;
-		assertDefaultBackground([spacing, hint]);
-		assert.equal(visible([spacing])[0], width >= 4 ? `${" ".repeat(Math.min(2, width - 4))}┃` : "");
-		assert.ok(visibleWidth(hint) <= width);
-		assertPanel(output, width, testTheme.getBgAnsi("toolPendingBg"));
-		assert.ok(lines.length <= 7);
+		if (width >= 6) {
+			assert.equal(lines.length, 7, `width=${width}`);
+			const [spacing, head1, head2, hint, tail1, tail2, tail3] = lines;
+			assertDefaultBackground([spacing, hint]);
+			assert.equal(visible([spacing])[0], `${" ".repeat(Math.min(2, width - 4))}┃`);
+			assert.ok(visibleWidth(hint) <= width);
+			assertPanel([head1, head2, tail1, tail2, tail3], width, testTheme.getBgAnsi("toolPendingBg"), `width=${width}`);
+		}
 		assert.strictEqual(first.render(width), lines);
 	}
 	const width = 204;
@@ -198,28 +211,38 @@ test("cached frames reuse rows and refresh for width, fullscreen mode, theme and
 	assert.strictEqual(render(value, options, testTheme, ctx).render(width), regular);
 
 	fullscreen = true;
-	assertPanel(render(value, options, testTheme, ctx).render(width).slice(2), width, testTheme.getBgAnsi("toolPendingBg"));
-	assertPanel(render(value, options, toolBackgroundTheme, ctx).render(width).slice(2), width,
-		toolBackgroundTheme.getBgAnsi("toolPendingBg"));
+	const wideRows = render(value, options, testTheme, ctx).render(width);
+	assertPanel([wideRows[1], wideRows[2], wideRows[4], wideRows[5], wideRows[6]], width, testTheme.getBgAnsi("toolPendingBg"));
+	const rethemed = render(value, options, toolBackgroundTheme, ctx).render(width);
+	assertPanel([rethemed[1], rethemed[2], rethemed[4], rethemed[5], rethemed[6]], width, toolBackgroundTheme.getBgAnsi("toolPendingBg"));
 	const updated = render({ ...value, content: [text("updated output")] }, options, toolBackgroundTheme, ctx).render(width);
 	assert.deepEqual(visible(updated), [gap, `${gutter}updated output`]);
 	assertPanel(updated.slice(1), width, toolBackgroundTheme.getBgAnsi("toolPendingBg"));
 });
 
-test("read is compact, retains out-of-workspace paths and expands the captured content", () => {
+test("read is compact, muted when collapsed, highlights path when expanded and numbers lines", () => {
 	const read = renderer("read");
-	const inside = read.call({ path: "/workspace/src/main.ts", offset: 2, limit: 3 }, testTheme, context());
-	assert.deepEqual(visible(inside.render(100)), [`${gutter}◆ Read src/main.ts · lines 2–4`]);
+	const collapsedCall = read.call({ path: "/workspace/src/main.ts", offset: 2, limit: 3 }, testTheme, context()).render(100);
+	assert.deepEqual(visible(collapsedCall), [`${indent}◆ Read src/main.ts · lines 2–4`]);
+	assertStyle(collapsedCall[0], "◆ Read src/main.ts", { fg: testTheme.getFgAnsi("muted") });
+
+	const expandedCall = read.call({ path: "/workspace/src/main.ts" }, testTheme, context({ expanded: true })).render(100);
+	assertStyle(expandedCall[0], "◆", { fg: "\x1b[38;2;120;120;120m" });
+	assertStyle(expandedCall[0], "Read", { fg: testTheme.getFgAnsi("toolTitle"), bold: true });
+	assertStyle(expandedCall[0], "src/main.ts", { fg: "\x1b[38;2;255;158;100m" });
+
 	const outside = read.call({ path: "/workspace-other/src/main.ts" }, testTheme, context());
-	assert.deepEqual(visible(outside.render(100)), [`${gutter}◆ Read /workspace-other/src/main.ts`]);
+	assert.deepEqual(visible(outside.render(100)), [`${indent}◆ Read /workspace-other/src/main.ts`]);
 	const value = { content: [text("file contents")], details: { truncation: { truncated: true } } };
 	const collapsed = read.result(value, { expanded: false, isPartial: false }, testTheme, context());
-	assert.deepEqual(visible(collapsed.render(80)), [gap, `${gutter}Output truncated by tool`]);
+	assert.deepEqual(visible(collapsed.render(80)), ["", `${indent}Output truncated by tool`]);
 	assertDefaultBackground(collapsed.render(80));
 	const expanded = read.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
 	const [spacing, outputLine, truncation] = expanded.render(80);
-	assert.deepEqual(visible([spacing, outputLine, truncation]), [gap, `${gutter}1  file contents`, `${gutter}Output truncated by tool`]);
-	assertPanel([outputLine], 80, testTheme.getBgAnsi("toolPendingBg"));
+	assert.deepEqual(visible([spacing, outputLine, truncation]), ["", `${indent}1  file contents`, `${indent}Output truncated by tool`]);
+	assertStyle(outputLine, "1  ", { fg: testTheme.getFgAnsi("dim"), bg: testTheme.getBgAnsi("toolPendingBg") });
+	assertStyle(outputLine, "file contents", { fg: testTheme.getFgAnsi("toolOutput"), bg: testTheme.getBgAnsi("toolPendingBg") });
+	assertPanel([outputLine], 80, testTheme.getBgAnsi("toolPendingBg"), "read expanded", true, false);
 	assertDefaultBackground([spacing, truncation]);
 });
 
@@ -260,25 +283,25 @@ test("expanded reads leave Pi pagination and truncation notices unnumbered", () 
 		const value = { content: [text(`first\nsecond\n\n${notice}`)], details: { truncation } };
 		const expanded = read(value, { expanded: true, isPartial: false }, testTheme,
 			context({ args: { path: "sample.txt", offset: 9, limit }, expanded: true }));
-		const lines = [gap, `${gutter} 9  first`, `${gutter}10  second`, gap, `${gutter}${notice}`];
-		if (truncation) lines.push(`${gutter}Output truncated by tool`);
+		const lines = ["", `${indent} 9  first`, `${indent}10  second`, "", `${indent}${notice}`];
+		if (truncation) lines.push(`${indent}Output truncated by tool`);
 		const rows = expanded.render(100);
 		assert.deepEqual(visible(rows), lines);
-		assertPanel(rows.slice(1, 3), 100, testTheme.getBgAnsi("toolPendingBg"));
+		assertPanel(rows.slice(1, 3), 100, testTheme.getBgAnsi("toolPendingBg"), "read page", true, false);
 		assertDefaultBackground([rows[0], ...rows.slice(3)]);
 	}
 	const zero = read({ content: [text("\n\n[9 more lines in file. Use offset=9 to continue.]")], details: {} },
 		{ expanded: true, isPartial: false }, testTheme, context({ args: { offset: 9, limit: 0 }, expanded: true }));
-	assert.deepEqual(visible(zero.render(100)), [gap, `${gutter}[9 more lines in file. Use offset=9 to continue.]`]);
+	assert.deepEqual(visible(zero.render(100)), ["", `${indent}[9 more lines in file. Use offset=9 to continue.]`]);
 	assertDefaultBackground(zero.render(100));
 	const carriageReturn = read({ content: [text(`first\rreturned\r\nsecond\n\n${pageNotice}`)], details: {} },
 		{ expanded: true, isPartial: false }, testTheme, context({ args: { offset: 9, limit: 2 }, expanded: true }));
-	assert.deepEqual(visible(carriageReturn.render(100)), [gap, `${gutter} 9  first`, `${gutter}returned`, `${gutter}10  second`, gap, `${gutter}${pageNotice}`]);
+	assert.deepEqual(visible(carriageReturn.render(100)), ["", `${indent} 9  first`, `${indent}returned`, `${indent}10  second`, "", `${indent}${pageNotice}`]);
 	const file = { content: [text(`first\nsecond\n\n${pageNotice}`)], details: {} };
 	const expanded = read(file, { expanded: true, isPartial: false }, testTheme,
 		context({ args: { path: "sample.txt", offset: 9 }, expanded: true }));
-	assert.match(visible(expanded.render(100)).join("\n"), /┃  12  \[7 more lines in file/);
-	assertPanel(expanded.render(100).slice(1), 100, testTheme.getBgAnsi("toolPendingBg"));
+	assert.match(visible(expanded.render(100)).join("\n"), / {5}12  \[7 more lines in file/);
+	assertPanel(expanded.render(100).slice(1), 100, testTheme.getBgAnsi("toolPendingBg"), "read unpaginated", true, false);
 });
 
 test("local search quotes patterns and shows the glob and directory", () => {
@@ -286,33 +309,42 @@ test("local search quotes patterns and shows the glob and directory", () => {
 		const search = renderer(name).call;
 		const args = { pattern: 'one "two"', glob: "*.ts" };
 		const scoped = search({ ...args, path: "/workspace/src" }, testTheme, context());
-		assert.deepEqual(visible(scoped.render(100)), [`${gutter}◆ Search "one \\"two\\"" in src (*.ts)`]);
+		assert.deepEqual(visible(scoped.render(100)), [`${indent}◆ Search "one \\"two\\"" in src (*.ts)`]);
 		const workspace = search({ ...args, path: "." }, testTheme, context());
-		assert.deepEqual(visible(workspace.render(100)), [`${gutter}◆ Search "one \\"two\\"" in *.ts`]);
+		assert.deepEqual(visible(workspace.render(100)), [`${indent}◆ Search "one \\"two\\"" in *.ts`]);
 		const unfiltered = search({ pattern: "one", path: "." }, testTheme, context());
-		assert.deepEqual(visible(unfiltered.render(100)), [`${gutter}◆ Search "one" in .`]);
+		assert.deepEqual(visible(unfiltered.render(100)), [`${indent}◆ Search "one" in .`]);
 	}
 });
 
-test("diff additions and removals use distinct backgrounds and foregrounds in both modes and themes", () => {
+test("diff additions and removals match Grok 1.0.104 line numbers, code colors, and backgrounds", () => {
 	const diff = " 1 before\n-2 removed\n+2 added";
 	for (const appearance of ["dark", "light"] as const) {
 		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
-		for (const fullscreen of [true, false]) {
-			const rows = renderer("edit", () => fullscreen).result(
-				{ content: [text("Applied")], details: { diff } }, { expanded: false, isPartial: false }, theme, context()).render(70);
-			const [before, removed, added] = fullscreen ? rows.slice(1) : rows;
-			if (fullscreen) assert.equal(visible(rows)[0], gap);
-			assertStyle(removed, "-2 removed", { fg: theme.getFgAnsi("toolDiffRemoved") });
-			assertPanel([removed], 70, theme.getBgAnsi("toolErrorBg"), "removed diff", fullscreen);
-			assertStyle(added, "+2 added", { fg: theme.getFgAnsi("toolDiffAdded") });
-			assertPanel([added], 70, theme.getBgAnsi("toolSuccessBg"), "added diff", fullscreen);
-			assertStyle(before, " 1 before", { fg: theme.getFgAnsi("toolDiffContext") });
-			if (fullscreen) assertPanel([before], 70, theme.getBgAnsi("toolPendingBg"));
-			else assertDefaultBackground([before]);
-			const prefix = fullscreen ? gutter : "  │ ";
-			assert.deepEqual(visible([removed, added]), [`${prefix}-2 removed`, `${prefix}+2 added`]);
-		}
+		const rowsFull = renderer("edit", () => true).result(
+			{ content: [text("Applied")], details: { diff } }, { expanded: false, isPartial: false }, theme, context()).render(70);
+		assert.equal(visible(rowsFull)[0], "");
+		const [, before, removed, added] = rowsFull;
+		assertDefaultBackground([before]);
+		assertStyle(before, "1", { fg: theme.getFgAnsi("muted"), bg: "" });
+		assertStyle(before, "before", { fg: theme.getFgAnsi("toolOutput"), bg: "" });
+		assertStyle(removed, "2", { fg: theme.getFgAnsi("toolDiffRemoved"), bg: "" });
+		assertStyle(removed, "removed", { fg: theme.getFgAnsi("toolOutput"), bg: theme.getBgAnsi("toolErrorBg") });
+		assertStyle(added, "2", { fg: theme.getFgAnsi("toolDiffAdded"), bg: "" });
+		assertStyle(added, "added", { fg: theme.getFgAnsi("toolOutput"), bg: theme.getBgAnsi("toolSuccessBg") });
+		assert.deepEqual(visible([before, removed, added]), [
+			"       1  before",
+			"       2  removed",
+			"       2  added",
+		]);
+
+		const rowsReg = renderer("edit", () => false).result(
+			{ content: [text("Applied")], details: { diff } }, { expanded: false, isPartial: false }, theme, context()).render(70);
+		const [rBefore, rRemoved, rAdded] = rowsReg;
+		assertDefaultBackground(rowsReg);
+		assertStyle(rRemoved, "-2 removed", { fg: theme.getFgAnsi("toolDiffRemoved") });
+		assertStyle(rAdded, "+2 added", { fg: theme.getFgAnsi("toolDiffAdded") });
+		assertStyle(rBefore, " 1 before", { fg: theme.getFgAnsi("toolDiffContext") });
 	}
 });
 
@@ -326,7 +358,7 @@ test("diff additions and removals retain signs and foreground with empty backgro
 		assertStyle(removed, "-2 removed", { fg: theme.getFgAnsi("toolDiffRemoved") });
 		assertStyle(added, "+2 added", { fg: theme.getFgAnsi("toolDiffAdded") });
 		assertDefaultBackground(rendered);
-		const prefix = fullscreen ? gutter : "  │ ";
+		const prefix = fullscreen ? indent : "  │ ";
 		assert.deepEqual(visible([removed, added]), [`${prefix}-2 removed`, `${prefix}+2 added`]);
 	}
 });
@@ -369,14 +401,14 @@ test("tool errors remain visible and terminal controls do not enter the transcri
 		{ expanded: false, isPartial: false }, testTheme, context({ isError: true }));
 	const shown = plain(result.render(50));
 	const [spacing, ...output] = result.render(50);
-	assertPanel(output, 50, testTheme.getBgAnsi("toolPendingBg"));
-	assertStyle(spacing, "┃", { fg: testTheme.getFgAnsi("error"), bg: "" });
+	assertPanel(output, 50, testTheme.getBgAnsi("toolPendingBg"), "read error panel", true, false);
+	assert.equal(visible([spacing])[0], "");
 	assert.ok(shown.includes("failed") && shown.includes("中文"));
 	assert.doesNotMatch(shown, /52;c|example/);
 	assert.equal(terminalText("a\u009bb\u0000c"), "abc");
 	const expanded = read.result({ content: [text("failed\npermission denied")], details: {} },
 		{ expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true }));
-	assert.deepEqual(visible(expanded.render(50)), [gap, `${gutter}failed`, `${gutter}permission denied`]);
+	assert.deepEqual(visible(expanded.render(50)), ["", `${indent}failed`, `${indent}permission denied`]);
 });
 
 test("custom interactive renderers are retained and unregistered MCP calls still have UI", () => {
@@ -389,7 +421,7 @@ test("custom interactive renderers are retained and unregistered MCP calls still
 	}
 	const mcp = renderer("mcp__demo__lookup");
 	const args = { query: "example" };
-	assert.equal(visible(mcp.call(args, testTheme, context()).render(60))[0], `${gutter}◆ MCP · demo / lookup · example`);
+	assert.equal(visible(mcp.call(args, testTheme, context()).render(60))[0], `${indent}◆ MCP · demo / lookup · example`);
 	const expanded = mcp.call(args, testTheme, context({ expanded: true })).render(60);
 	assert.match(plain(expanded), /"query": "example"/);
 	assertDefaultBackground(expanded);
@@ -398,9 +430,24 @@ test("custom interactive renderers are retained and unregistered MCP calls still
 test("shell commands retain their text and syntax styles in Bash and PowerShell", () => {
 	for (const { name, command, tokens } of [
 		{ name: "bash", command: "rg --context 2 'needle.*other' sample.txt | head",
-			tokens: ["rg", "--context", "'needle.*other'", "|", "2"] },
+			tokens: [
+				["rg", "syntaxFunction"],
+				["--", "syntaxOperator"],
+				["context", "warning"],
+				["2", "syntaxFunction"],
+				["'", "syntaxOperator"],
+				["needle.*other", "syntaxString"],
+				["|", "syntaxKeyword"],
+			] as const },
 		{ name: "powershell", command: 'Select-String -Context 2 -Pattern "needle.*other" sample.txt | Select-Object',
-			tokens: ["Select-String", "-Context", '"needle.*other"', "|", "2"] },
+			tokens: [
+				["Select-String", "syntaxFunction"],
+				["Context", "warning"],
+				["2", "syntaxFunction"],
+				['"', "syntaxOperator"],
+				["needle.*other", "syntaxString"],
+				["|", "syntaxKeyword"],
+			] as const },
 	]) {
 		const description = "检查示例文件";
 		const unsafe = "\x1b]52;c;hidden-command\x07\x1b[31m";
@@ -408,7 +455,7 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 			const shell = renderer(name, () => fullscreen);
 			for (const [state, glyph, action, color] of [
 				[{}, "◆", "Ran", "success"],
-				[{ isError: true }, "×", "Ran", "error"],
+				[{ isError: true }, "◆", "Ran", "error"],
 				[{ isPartial: true }, "◇", "Run", "accent"],
 			] as const) {
 				const args = { command: `${command}${unsafe}`, description };
@@ -425,9 +472,8 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 				assertStyle(title, description, { bold: false });
 				if (fullscreen) assertStyle(title, "┃", { fg: testTheme.getFgAnsi(color) });
 				assertStyle(invocation, fullscreen ? "┃" : "│", { fg: testTheme.getFgAnsi(color) });
-				const colors = ["syntaxFunction", "warning", "syntaxString", "syntaxKeyword", "syntaxNumber"] as const;
-				for (const [index, token] of tokens.entries()) {
-					assertStyle(invocation, token, { fg: testTheme.getFgAnsi(colors[index]) });
+				for (const [token, styleToken] of tokens) {
+					assertStyle(invocation, token, { fg: testTheme.getFgAnsi(styleToken) });
 				}
 			}
 			const result = shell.result({ content: [text("  rg --context 2\r\n\r\n\x1b[31m  'needle|other'\x1b[0m")], details: {} },
@@ -438,7 +484,7 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 			]);
 			assert.doesNotMatch(result.join("\n"), /\x1b\[31m/);
 			const [first, , last] = fullscreen ? result.slice(1) : result;
-			const color = testTheme.getFgAnsi(fullscreen ? "text" : "toolOutput");
+			const color = testTheme.getFgAnsi("toolOutput");
 			for (const [line, marker] of [[first, "rg --context 2"], [last, "'needle|other'"]]) {
 				assertStyle(line, marker, { fg: color });
 			}
@@ -446,31 +492,35 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 			else assertDefaultBackground(result);
 		}
 	}
+	const builtinCall = renderer("bash").call({ command: "printf 'ready\\n'" }, testTheme, context()).render(80);
+	assertStyle(builtinCall[1], "printf", { fg: testTheme.getFgAnsi("syntaxType") });
+	assertStyle(builtinCall[1], "ready\\n", { fg: testTheme.getFgAnsi("syntaxString") });
 });
 
-test("shell previews keep the latest progress and failures", () => {
+test("shell previews keep head-2/tail-3 lines and render failures without panel backgrounds", () => {
 	const bash = renderer("bash");
 	const value = { content: [text("setup\n".repeat(1500)), text("FAILED: deadline exceeded\nCommand exited with code 1\n")], details: {} };
 	const shown = bash.result(value, { expanded: false, isPartial: false }, toolBackgroundTheme, context({ isError: true }));
 	assert.match(plain(shown.render(70)), /FAILED: deadline exceeded/);
-	const neutral = toolBackgroundTheme.getBgAnsi("toolPendingBg");
 	const [errorGap, errorHint, ...errorOutput] = shown.render(70);
 	assert.equal(visible([errorGap])[0], gap);
 	assert.match(plain([errorHint]), /… more · ctrl\+o/);
-	assertDefaultBackground([errorGap, errorHint]);
-	assertPanel(errorOutput, 70, neutral);
+	assertDefaultBackground(shown.render(70));
 	for (const line of shown.render(70)) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("error"), bg: "" });
 	assert.match(plain(errorOutput), /Command exited with code 1/);
+
+	const neutral = toolBackgroundTheme.getBgAnsi("toolPendingBg");
 	const success = bash.result({ content: [text("completed")], details: {} }, { expanded: false, isPartial: false },
 		toolBackgroundTheme, context()).render(70);
 	assertPanel(success.slice(1), 70, neutral);
 	for (const line of success) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("success"), bg: "" });
+
 	const progress = bash.result({ content: [text(`${"setup\n".repeat(1500)}Progress at 98%`)], details: {} },
 		{ expanded: false, isPartial: true }, toolBackgroundTheme, context({ isPartial: true }));
 	assert.match(plain(progress.render(70)), /Progress at 98%/);
-	const [runningGap, hint, ...output] = progress.render(70);
+	const [runningGap, head1, head2, hint, tail1, tail2, tail3] = progress.render(70);
 	assert.equal(visible([runningGap])[0], gap);
-	assertPanel(output, 70, neutral);
+	assertPanel([head1, head2, tail1, tail2, tail3], 70, neutral);
 	assert.match(plain([hint]), /… more · ctrl\+o/);
 	assertDefaultBackground([runningGap, hint]);
 	for (const line of progress.render(70)) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("accent"), bg: "" });
@@ -510,7 +560,7 @@ test("Codemode summarizes annotated scripts and nested tool arguments from saved
 	};
 	assert.match(view(false), /✓ Write notes\.md\n.*… Search "release" in src\n.*✓ models\.classify · local\/demo/);
 	assert.doesNotMatch(view(false), /truncated/);
-	assert.match(view(true), /\{"path":"notes.md","content":"truncated\.\.\./);
+	assert.match(view(true), /\{"path":"notes\.md","content":"truncated\.\.\./);
 });
 
 test("image placeholder warnings survive the collapsed read view", () => {
@@ -523,7 +573,7 @@ test("image placeholder warnings survive the collapsed read view", () => {
 	const expanded = read.result({ content, details: { imageUnsupportedByModel: "Text-only model" } },
 		{ expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
 	const [spacing, placeholder, warning] = expanded.render(70);
-	assert.deepEqual(visible([spacing, placeholder, warning]), [gap, `${gutter}[image placeholder]`, `${gutter}Text-only model received an image placeholder`]);
+	assert.deepEqual(visible([spacing, placeholder, warning]), ["", `${indent}[image placeholder]`, `${indent}Text-only model received an image placeholder`]);
 	assertDefaultBackground([spacing, placeholder, warning]);
 	const image = read.result({ content: [{ type: "image", data: "", mimeType: "image/png" }], details: {} },
 		{ expanded: false, isPartial: false }, testTheme, context()).render(70);

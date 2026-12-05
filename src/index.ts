@@ -2,10 +2,11 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { TUI } from "@earendil-works/pi-tui";
-import { footer, formatUsage, grokTheme, themeNames, workspacePath } from "./appearance.ts";
-import { ThinkingTranscript } from "./thinking.ts";
-import { SessionHeader } from "./header.ts";
+import { footer, formatUsage, grokTheme, resolveThemeAlias, themeNames, workspacePath } from "./appearance.ts";
 import { GrokEditor } from "./editor.ts";
+import { SessionHeader } from "./header.ts";
+import { type CanvasBackgroundController, canvasBgAnsi, installCanvasBackground } from "./palette.ts";
+import { ThinkingTranscript } from "./thinking.ts";
 import { duration, markEmptyShellOutput, resolveToolRenderer, singleLine } from "./tools.ts";
 
 const WORK_ENTRY = "pi-grok-ui:work-duration";
@@ -27,6 +28,7 @@ export default function grokUI(pi: ExtensionAPI): void {
 	let tui: TUI | undefined;
 	let header: SessionHeader | undefined;
 	let editor: GrokEditor | undefined;
+	let canvas: CanvasBackgroundController | undefined;
 	let showUsageInFooter = false;
 	let contextUsage = "";
 	let editorKeys: KeybindingsManager | undefined;
@@ -66,7 +68,8 @@ export default function grokUI(pi: ExtensionAPI): void {
 		const data = entry.data;
 		if (!data || !Number.isFinite(data.ms) || data.ms < 0) return new Text("", 0, 0);
 		const text = `${data.aborted ? "Interrupted after" : "Worked for"} ${duration(data.ms)}`;
-		return new Text(theme.fg("dim", text), 2, 0);
+		const pad = tui?.mode === "regular" ? 2 : 5;
+		return new Text(theme.fg("muted", text), pad, 0);
 	});
 
 	pi.on("session_start", (event, ctx) => {
@@ -98,6 +101,8 @@ export default function grokUI(pi: ExtensionAPI): void {
 			return header;
 		});
 		ctx.ui.setEditorComponent((instance, editorTheme, keybindings) => {
+			canvas?.dispose();
+			canvas = installCanvasBackground(instance, () => canvasBgAnsi(ctx.ui.theme));
 			tui = instance;
 			editorKeys = keybindings;
 			editor = new GrokEditor(instance, editorTheme, keybindings, () => ctx.ui.theme, model,
@@ -112,6 +117,7 @@ export default function grokUI(pi: ExtensionAPI): void {
 			let lastName: string | undefined;
 			let queued = false;
 			function restorePaletteAfterHostReload() {
+				canvas?.sync();
 				if (theme.name === lastName || queued) return;
 				lastName = theme.name;
 				if (!DEFAULT_THEMES.has(lastName)) return;
@@ -120,7 +126,10 @@ export default function grokUI(pi: ExtensionAPI): void {
 				queued = true;
 				queueMicrotask(() => {
 					queued = false;
-					if (tui === instance) syncDefaultPalette(pi, ctx);
+					if (tui === instance) {
+						syncDefaultPalette(pi, ctx);
+						canvas?.sync();
+					}
 				});
 			}
 			return footer(instance, theme, data, {
@@ -188,6 +197,8 @@ export default function grokUI(pi: ExtensionAPI): void {
 		if (ctx.mode === "tui") tui?.requestRender();
 	});
 	pi.on("session_shutdown", () => {
+		canvas?.dispose();
+		canvas = undefined;
 		transcript?.dispose();
 		transcript = undefined;
 		tui = undefined;
@@ -201,16 +212,18 @@ export default function grokUI(pi: ExtensionAPI): void {
 		description: "Switch the Grok UI palette",
 		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") return;
-			const requested = args.trim() || await ctx.ui.select("Grok UI palette", ["night", "day"]);
-			if (!requested) return;
-			if (requested !== "day" && requested !== "night") {
-				ctx.ui.notify("Choose /grok-theme night or /grok-theme day", "warning");
+			const raw = args.trim() || await ctx.ui.select("Grok UI palette", ["night", "day"]);
+			if (!raw) return;
+			const requested = resolveThemeAlias(raw);
+			if (!requested) {
+				ctx.ui.notify("Choose /grok-theme night, day, groknight, or grokday", "warning");
 				return;
 			}
 			const name = `grok-ui-${requested}`;
 			const appearance = requested === "day" ? "light" : "dark";
 			const choice = ctx.ui.getTheme(name) ? name : grokTheme(ctx.ui.theme, appearance);
 			const result = ctx.ui.setTheme(choice);
+			canvas?.sync();
 			if (!result.success) ctx.ui.notify(result.error ?? "Unable to switch the palette", "error");
 		},
 	});

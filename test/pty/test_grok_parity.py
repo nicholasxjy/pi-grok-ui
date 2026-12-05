@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Cell-level RGB, SGR, glyph, and column parity verifier against Grok Build 1.0.104."""
+
+import fcntl
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import tempfile
+import termios
+import time
+import unicodedata
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROJECT = HERE.parents[1]
+EXTENSION = PROJECT / "src" / "index.ts"
+PROVIDER = HERE / "provider.mjs"
+COLS = 100
+ROWS = 50
+
+GROK_REF = {
+    "night": {
+        "bg_base": "#141414",
+        "bg_dark": "#1C1C1C",
+        "bg_light": "#242424",
+        "bg_highlight": "#363636",
+        "welcome_border": "#333333",
+        "prompt_border_active": "#505058",
+        "dim": "#585858",
+        "muted": "#6C6C6C",
+        "accent_tool": "#787878",
+        "gray_bright": "#808080",
+        "thinking_text": "#929292",
+        "tool_output": "#B2B2B2",
+        "accent": "#C8C8C8",
+        "text": "#E1E1E1",
+        "success": "#9ECE6A",
+        "path": "#FF9E64",
+        "command": "#7AA2F7",
+        "builtin": "#0DB9D7",
+        "operator": "#89DDFF",
+    },
+    "day": {
+        "bg_base": "#EEEEEE",
+        "bg_dark": "#E4E4E4",
+        "bg_light": "#DEDEDE",
+        "bg_highlight": "#C6C6C6",
+        "welcome_border": "#CDCDCD",
+        "prompt_border_active": "#A5A5AF",
+        "dim": "#A5A5A5",
+        "muted": "#767676",
+        "accent_tool": "#626262",
+        "gray_bright": "#888888",
+        "thinking_text": "#777777",
+        "tool_output": "#444444",
+        "accent": "#444444",
+        "text": "#262626",
+        "success": "#378E23",
+        "path": "#C3691E",
+        "command": "#2F64D2",
+        "builtin": "#0F87A2",
+        "operator": "#5580A8",
+    },
+}
+
+
+class MiniTerm:
+    def __init__(self, cols=COLS, rows=ROWS):
+        self.cols = cols
+        self.rows = rows
+        self.grid = [[(" ", None, None, frozenset()) for _ in range(cols)] for _ in range(rows)]
+        self.r = 0
+        self.c = 0
+        self.fg = None
+        self.bg = None
+        self.attrs = set()
+        self.pending = ""
+
+    def clear_all(self):
+        self.grid = [[(" ", None, self.bg, frozenset()) for _ in range(self.cols)] for _ in range(self.rows)]
+
+    def feed(self, data: bytes):
+        s = self.pending + data.decode("utf-8", errors="replace")
+        self.pending = ""
+        i = 0
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\x1b":
+                if i + 1 >= n:
+                    self.pending = s[i:]
+                    break
+                nxt = s[i + 1]
+                if nxt == "[":
+                    j = i + 2
+                    while j < n and not (0x40 <= ord(s[j]) <= 0x7E):
+                        j += 1
+                    if j >= n:
+                        self.pending = s[i:]
+                        break
+                    self.handle_csi(s[i + 2 : j], s[j])
+                    i = j + 1
+                    continue
+                elif nxt in ("]", "_", "P"):
+                    j = i + 2
+                    found = False
+                    while j < n:
+                        if s[j] == "\x07":
+                            j += 1
+                            found = True
+                            break
+                        if s[j] == "\x1b" and j + 1 < n and s[j + 1] == "\\":
+                            j += 2
+                            found = True
+                            break
+                        j += 1
+                    if not found:
+                        self.pending = s[i:]
+                        break
+                    i = j
+                    continue
+                elif nxt in ("(", ")", "*", "+"):
+                    if i + 2 >= n:
+                        self.pending = s[i:]
+                        break
+                    i += 3
+                    continue
+                else:
+                    i += 2
+                    continue
+            elif ch == "\r":
+                self.c = 0
+            elif ch == "\n":
+                self.r = min(self.rows - 1, self.r + 1)
+            elif ch == "\b":
+                self.c = max(0, self.c - 1)
+            elif ch >= " ":
+                w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                if 0 <= self.r < self.rows and 0 <= self.c < self.cols:
+                    self.grid[self.r][self.c] = (ch, self.fg, self.bg, frozenset(self.attrs))
+                    if w == 2 and self.c + 1 < self.cols:
+                        self.grid[self.r][self.c + 1] = ("", self.fg, self.bg, frozenset(self.attrs))
+                self.c += w
+            i += 1
+
+    def handle_csi(self, params, cmd):
+        if params.startswith(("?", ">", "<", "=")):
+            return
+        parts = [int(p) if p.isdigit() else 0 for p in params.split(";")] if params else [0]
+        if cmd in ("H", "f"):
+            self.r = max(0, min(self.rows - 1, (parts[0] or 1) - 1))
+            self.c = max(0, min(self.cols - 1, ((parts[1] if len(parts) > 1 else 1) or 1) - 1))
+        elif cmd == "A":
+            self.r = max(0, self.r - (parts[0] or 1))
+        elif cmd == "B":
+            self.r = min(self.rows - 1, self.r + (parts[0] or 1))
+        elif cmd == "C":
+            self.c = min(self.cols - 1, self.c + (parts[0] or 1))
+        elif cmd == "D":
+            self.c = max(0, self.c - (parts[0] or 1))
+        elif cmd == "G":
+            self.c = max(0, min(self.cols - 1, (parts[0] or 1) - 1))
+        elif cmd == "d":
+            self.r = max(0, min(self.rows - 1, (parts[0] or 1) - 1))
+        elif cmd == "J":
+            if parts[0] in (2, 3):
+                self.clear_all()
+            elif parts[0] == 0:
+                for col in range(self.c, self.cols):
+                    self.grid[self.r][col] = (" ", None, self.bg, frozenset())
+                for row in range(self.r + 1, self.rows):
+                    self.grid[row] = [(" ", None, self.bg, frozenset()) for _ in range(self.cols)]
+        elif cmd == "K":
+            if parts[0] == 0:
+                for col in range(self.c, self.cols):
+                    self.grid[self.r][col] = (" ", None, self.bg, frozenset())
+            elif parts[0] == 2:
+                self.grid[self.r] = [(" ", None, self.bg, frozenset()) for _ in range(self.cols)]
+        elif cmd == "m":
+            nums = parts if params else [0]
+            k = 0
+            while k < len(nums):
+                c = nums[k]
+                if c == 0:
+                    self.fg = self.bg = None
+                    self.attrs.clear()
+                elif c == 1:
+                    self.attrs.add("bold")
+                elif c == 2:
+                    self.attrs.add("dim")
+                elif c == 3:
+                    self.attrs.add("italic")
+                elif c == 4:
+                    self.attrs.add("underline")
+                elif c == 7:
+                    self.attrs.add("reverse")
+                elif c == 22:
+                    self.attrs.discard("bold")
+                    self.attrs.discard("dim")
+                elif c == 23:
+                    self.attrs.discard("italic")
+                elif c == 24:
+                    self.attrs.discard("underline")
+                elif c == 27:
+                    self.attrs.discard("reverse")
+                elif c == 39:
+                    self.fg = None
+                elif c == 49:
+                    self.bg = None
+                elif c == 38 and k + 4 < len(nums) and nums[k + 1] == 2:
+                    self.fg = f"#{nums[k + 2]:02X}{nums[k + 3]:02X}{nums[k + 4]:02X}"
+                    k += 4
+                elif c == 48 and k + 4 < len(nums) and nums[k + 1] == 2:
+                    self.bg = f"#{nums[k + 2]:02X}{nums[k + 3]:02X}{nums[k + 4]:02X}"
+                    k += 4
+                elif c == 38 and k + 2 < len(nums) and nums[k + 1] == 5:
+                    self.fg = f"idx:{nums[k + 2]}"
+                    k += 2
+                elif c == 48 and k + 2 < len(nums) and nums[k + 1] == 5:
+                    self.bg = f"idx:{nums[k + 2]}"
+                    k += 2
+                elif 30 <= c <= 37 or 90 <= c <= 97:
+                    self.fg = f"ansi:{c}"
+                elif 40 <= c <= 47 or 100 <= c <= 107:
+                    self.bg = f"ansi:{c}"
+                k += 1
+
+    def line_text(self, r: int) -> str:
+        return "".join(cell[0] for cell in self.grid[r])
+
+    def lines(self) -> list[str]:
+        return [self.line_text(r) for r in range(self.rows)]
+
+    def text(self) -> str:
+        return "\n".join(self.lines())
+
+    def find_row(self, needle: str) -> int:
+        for r in range(self.rows):
+            if needle in self.line_text(r):
+                return r
+        raise AssertionError(f"Missing {needle!r} on screen:\n{self.text()}")
+
+    def find_span(self, needle: str, row: int | None = None):
+        rows = [row] if row is not None else range(self.rows)
+        for r in rows:
+            line = self.line_text(r)
+            col = line.find(needle)
+            if col >= 0:
+                return r, col, self.grid[r][col : col + len(needle)]
+        raise AssertionError(f"Missing span {needle!r} on screen:\n{self.text()}")
+
+
+class PiPtySession:
+    def __init__(self, pi_bin: str, *, reasoning: bool = False):
+        self.tmp = tempfile.TemporaryDirectory(prefix="grok-parity-", dir=Path("/tmp").resolve())
+        self.root = Path(self.tmp.name)
+        ws = self.root / "workspace"
+        agent = self.root / "agent"
+        sessions = self.root / "sessions"
+        for d in (ws, agent, sessions):
+            d.mkdir()
+        (ws / "sample.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+        (ws / "nested.txt").write_text("nested-ok\n", encoding="utf-8")
+        (agent / "settings.json").write_text(json.dumps({"quietStartup": True, "editorPaddingX": 3}), encoding="utf-8")
+
+        self.master, slave = pty.openpty()
+        wsz = struct.pack("HHHH", ROWS, COLS, 0, 0)
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, wsz)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, wsz)
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.root),
+            "LC_ALL": "en_US.UTF-8",
+            "SHELL": "/bin/sh",
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "COLUMNS": str(COLS),
+            "LINES": str(ROWS),
+        }
+        self.proc = subprocess.Popen(
+            [
+                pi_bin,
+                "-ne",
+                "-e", str(EXTENSION),
+                "-e", str(PROVIDER),
+                "-e", "builtin:codemode",
+                "--tools", "read,bash,codemode",
+                "--model", "pty-fixture/pty-reasoning" if reasoning else "pty-fixture/pty-model",
+                "--thinking", "low" if reasoning else "off",
+                "--agent-dir", str(agent),
+                "--session-dir", str(sessions),
+                "--offline", "--no-approve", "--no-mcp", "--no-skills",
+                "--no-prompt-templates", "--no-context-files",
+                "--tui-mode", "fullscreen",
+            ],
+            stdin=slave, stdout=slave, stderr=slave, cwd=str(ws), env=env,
+            close_fds=True, start_new_session=True,
+        )
+        os.close(slave)
+        self.term = MiniTerm(COLS, ROWS)
+        self.ws = ws
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.kill()
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+        self.tmp.cleanup()
+
+    def send(self, data: bytes):
+        os.write(self.master, data)
+
+    def wait(self, desc: str, predicate, *, timeout: float = 10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([self.master], [], [], 0.05)
+            if r:
+                while True:
+                    try:
+                        chunk = os.read(self.master, 65536)
+                        if not chunk:
+                            break
+                        self.term.feed(chunk)
+                        r2, _, _ = select.select([self.master], [], [], 0.01)
+                        if not r2:
+                            break
+                    except OSError:
+                        break
+            if predicate(self.term):
+                return self.term
+        raise AssertionError(f"Timed out waiting for {desc}:\n{self.term.text()}")
+
+
+def assert_cells(cells, *, fg=None, bg=None, bold=None, dim=None, underline=None, label=""):
+    for idx, (ch, c_fg, c_bg, attrs) in enumerate(cells):
+        if fg is not None:
+            assert c_fg == fg, f"{label}[{idx}] {ch!r} fg={c_fg} != {fg}"
+        if bg is not None:
+            assert c_bg == bg, f"{label}[{idx}] {ch!r} bg={c_bg} != {bg}"
+        if bold is not None:
+            assert ("bold" in attrs) == bold, f"{label}[{idx}] {ch!r} attrs={attrs} bold!={bold}"
+        if dim is not None:
+            assert ("dim" in attrs) == dim, f"{label}[{idx}] {ch!r} attrs={attrs} dim!={dim}"
+        if underline is not None:
+            assert ("underline" in attrs) == underline, f"{label}[{idx}] {ch!r} attrs={attrs} underline!={underline}"
+
+
+def assert_welcome_and_slash(term: MiniTerm, theme_name: str):
+    ref = GROK_REF[theme_name]
+    bg = ref["bg_base"]
+
+    # Blank row and margin cells carry exact bg_base
+    assert_cells(term.grid[0], bg=bg, label="top blank row")
+    # Welcome path uses dim
+    r_path, c_path, path_cells = term.find_span("/workspace", row=1)
+    assert c_path >= 2
+    assert_cells(path_cells, fg=ref["dim"], bg=bg, label="welcome path")
+    # Welcome card border & side-by-side 11-row structure
+    r_top = term.find_row("╭───")
+    r_bot = term.find_row("╰───")
+    # First ╭─── is welcome card (near row 7..13), bottom composer is lower
+    assert_cells(term.grid[r_top][3:4], fg=ref["welcome_border"], bg=bg, label="welcome border")
+    r_resume, c_resume, resume_cells = term.find_span("Resume session")
+    assert "⣿" in term.line_text(r_resume), term.line_text(r_resume)
+    assert_cells(resume_cells, fg=ref["text"], bg=bg, bold=True, label="welcome menu label")
+    _, _, hint_cells = term.find_span("/resume", row=r_resume)
+    assert_cells(hint_cells, fg=ref["accent"], bg=bg, bold=True, label="welcome menu hint")
+    # Focused composer border & model label
+    r_comp_top = max(r for r, line in enumerate(term.lines()) if "╭───" in line)
+    r_comp_bot = max(r for r, line in enumerate(term.lines()) if "╰───" in line)
+    assert_cells(term.grid[r_comp_top][2:3], fg=ref["prompt_border_active"], bg=bg, label="composer border")
+    _, _, model_cells = term.find_span("PTY Model", row=r_comp_bot)
+    assert_cells(model_cells, fg=ref["gray_bright"], bg=bg, label="composer model label")
+    # Welcome footer Pi version
+    r_foot, _, foot_pi = term.find_span("Pi  ")
+    assert_cells(foot_pi[:2], fg=ref["text"], bg=bg, bold=True, label="welcome footer Pi")
+
+
+def verify_tools_and_slash(pi_bin: str):
+    with PiPtySession(pi_bin) as s:
+        s.wait("night welcome", lambda t: "Resume session" in t.text() and "PTY Model" in t.text())
+        assert_welcome_and_slash(s.term, "night")
+
+        # Open slash menu
+        s.send(b"/")
+        s.wait("slash menu", lambda t: "/tree" in t.text() and "─6" not in t.text() and "╭───" in t.text())
+        r_comp_top = max(r for r, l in enumerate(s.term.lines()) if "╭───" in l)
+        r_slash = r_comp_top + 1
+        _, _, chev_cells = s.term.find_span("❯", row=r_slash)
+        _, _, cmd_slash_cells = s.term.find_span("/", row=r_slash)
+        assert_cells(chev_cells, fg=GROK_REF["night"]["accent"], bg=GROK_REF["night"]["bg_base"], label="composer chevron")
+        assert_cells(cmd_slash_cells, fg=GROK_REF["night"]["command"], bg=GROK_REF["night"]["bg_base"], label="slash command blue")
+        r_tree, c_tree, tree_cells = s.term.find_span("/tree")
+        assert_cells(tree_cells, fg=GROK_REF["night"]["text"], bg=GROK_REF["night"]["bg_light"], label="slash unselected row")
+        r_sel = next(r for r, l in enumerate(s.term.lines()) if "❯ /" in l and r < r_slash)
+        _, _, sel_cells = s.term.find_span("❯ /", row=r_sel)
+        assert_cells(sel_cells, fg=GROK_REF["night"]["text"], bg=GROK_REF["night"]["bg_highlight"], bold=True, label="slash selected row")
+        s.send(b"\x1b")  # Escape closes slash menu
+        s.wait("slash closed", lambda t: "/tree" not in t.text())
+        s.send(b"\x15")  # Ctrl+U clears /
+        s.wait("empty prompt", lambda t: "❯    /" not in t.text())
+
+        # Run full tool prompt
+        s.send("PTY exercise 界中語".encode("utf-8"))
+        s.wait("prompt typed", lambda t: "PTY exercise 界中語" in t.text())
+        s.send(b"\r")
+        s.wait("completed tools", lambda t: "PTY fixture finished" in t.text() and "pty-bash-output" in t.text())
+
+        def check_transcript(theme_name: str):
+            ref = GROK_REF[theme_name]
+            bg = ref["bg_base"]
+            # Active header path & usage
+            _, _, p_cells = s.term.find_span("/workspace", row=1)
+            assert_cells(p_cells, fg=ref["accent"], bg=bg, label=f"{theme_name} session path")
+            _, _, u_cells = s.term.find_span("2 / 16.4k", row=1)
+            assert_cells(u_cells, fg=ref["text"], bg=bg, label=f"{theme_name} session usage")
+            # User message band (2-col bg_base margin + bg_light band + accent chevron)
+            r_user, c_user, u_chev = s.term.find_span("❯ PTY exercise")
+            assert c_user == 5, f"user chevron col={c_user}"
+            assert_cells(s.term.grid[r_user][:2], bg=bg, label=f"{theme_name} user outer margin")
+            assert_cells(s.term.grid[r_user][2:5], bg=ref["bg_light"], label=f"{theme_name} user inner pad")
+            assert_cells(u_chev[:1], fg=ref["accent"], bg=ref["bg_light"], label=f"{theme_name} user chevron")
+            assert_cells(u_chev[2:], fg=ref["text"], bg=ref["bg_light"], label=f"{theme_name} user text")
+            # Collapsed Read: col 5, muted, no rail
+            r_read, c_read, read_cells = s.term.find_span("◆ Read sample.txt")
+            assert c_read == 5, f"read col={c_read}"
+            assert_cells(read_cells, fg=ref["muted"], bg=bg, label=f"{theme_name} collapsed read")
+            # Bash rail + builtin + quote + output panel
+            r_bash, c_bash, bash_rail = s.term.find_span("┃  ◆ Ran Print the fixture output")
+            assert c_bash == 2, f"bash rail col={c_bash}"
+            assert_cells(bash_rail[:1], fg=ref["success"], bg=bg, label=f"{theme_name} bash rail")
+            assert_cells(bash_rail[3:4], fg=ref["success"], bg=bg, label=f"{theme_name} bash diamond")
+            assert_cells(bash_rail[5:8], fg=ref["text"], bg=bg, bold=True, label=f"{theme_name} bash Ran bold")
+            r_cmd, _, cmd_cells = s.term.find_span("$ printf '%s%s")
+            assert_cells(cmd_cells[:1], fg=ref["dim"], bg=bg, label=f"{theme_name} bash $")
+            assert_cells(cmd_cells[2:8], fg=ref["builtin"], bg=bg, label=f"{theme_name} bash printf builtin")
+            _, _, q_cells = s.term.find_span("'pty-bash-'", row=r_cmd)
+            assert_cells(q_cells[:1], fg=ref["operator"], bg=bg, label=f"{theme_name} bash quote delimiter")
+            assert_cells(q_cells[1:-1], fg=ref["success"], bg=bg, label=f"{theme_name} bash string")
+            r_out, _, out_cells = s.term.find_span("pty-bash-output")
+            assert_cells(out_cells, fg=ref["tool_output"], bg=ref["bg_dark"], label=f"{theme_name} bash output")
+            # Footer shortcuts
+            r_foot, _, foot_key = s.term.find_span("Enter:send")
+            assert_cells(foot_key[:5], fg=ref["accent"], bg=bg, bold=True, label=f"{theme_name} footer key")
+            assert_cells(foot_key[5:], fg=ref["muted"], bg=bg, label=f"{theme_name} footer action")
+
+        check_transcript("night")
+
+        # Expand tools with Ctrl+O -> verify expanded Read orange path & numbered bg_dark panel
+        s.send(b"\x0f")
+        s.wait("expanded read", lambda t: "1  alpha" in t.text())
+        _, c_read_exp, read_exp = s.term.find_span("◆ Read sample.txt")
+        assert c_read_exp == 5
+        assert_cells(read_exp[:1], fg=GROK_REF["night"]["accent_tool"], bg=GROK_REF["night"]["bg_base"], label="night exp read diamond")
+        assert_cells(read_exp[2:6], fg=GROK_REF["night"]["text"], bg=GROK_REF["night"]["bg_base"], bold=True, label="night exp read verb")
+        assert_cells(read_exp[7:], fg=GROK_REF["night"]["path"], bg=GROK_REF["night"]["bg_base"], label="night exp read path")
+        _, _, num_cells = s.term.find_span("1  alpha")
+        assert_cells(num_cells[:3], fg=GROK_REF["night"]["dim"], bg=GROK_REF["night"]["bg_dark"], label="night read lineno")
+        assert_cells(num_cells[3:], fg=GROK_REF["night"]["tool_output"], bg=GROK_REF["night"]["bg_dark"], label="night read text")
+
+        # Collapse back with Ctrl+O, switch to grokday via alias, check day parity!
+        s.send(b"\x0f")
+        s.wait("collapsed read", lambda t: "1  alpha" not in t.text())
+        s.send(b"/grok-theme grokday")
+        s.wait("day command typed", lambda t: "/grok-theme grokday" in t.text())
+        s.send(b"\r")
+        s.wait("day theme applied", lambda t: t.grid[0][0][2] == GROK_REF["day"]["bg_base"])
+        check_transcript("day")
+
+        # Verify /new shows day welcome with exact GrokDay colors
+        s.send(b"/new")
+        s.wait("new typed", lambda t: "❯" in t.text() and "/new" in t.text())
+        s.send(b"\r")
+        s.wait("day welcome", lambda t: "Resume session" in t.text() and t.grid[0][0][2] == GROK_REF["day"]["bg_base"])
+        assert_welcome_and_slash(s.term, "day")
+
+
+def verify_reasoning(pi_bin: str):
+    with PiPtySession(pi_bin, reasoning=True) as s:
+        s.wait("reasoning welcome", lambda t: "Resume session" in t.text())
+        s.send(b"PTY exercise reasoning\r")
+        s.wait("thinking started", lambda t: "◆ Thinking…" in t.text())
+        (s.ws / "start-preview").touch()
+        s.wait("live thinking preview", lambda t: "reasoning-tail" in t.text())
+        (s.ws / "finish-thinking").touch()
+        (s.ws / "finish-answer").touch()
+        s.wait("settled reasoning", lambda t: "Worked for" in t.text() and "PTY fixture finished" not in t.text() and "reasoning-answer-finished" in t.text())
+
+        # Collapsed Thought at col 5 in muted
+        _, c_th, th_cells = s.term.find_span("◆ Thought for")
+        assert c_th == 5, f"collapsed thought col={c_th}"
+        assert_cells(th_cells[:1], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="collapsed thought diamond")
+        assert_cells(th_cells[2:], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="collapsed thought label")
+
+        # Expand with Ctrl+E -> settled┃ dim, ◆ accent_tool, bold Thought muted, body thinking_text
+        s.send(b"\x05")
+        s.wait("expanded thought", lambda t: "reasoning-second" in t.text())
+        r_th, c_rail, exp_th = s.term.find_span("┃  ◆ Thought for")
+        assert c_rail == 2
+        assert_cells(exp_th[:1], fg=GROK_REF["night"]["dim"], bg=GROK_REF["night"]["bg_base"], label="expanded thought rail")
+        assert_cells(exp_th[3:4], fg=GROK_REF["night"]["accent_tool"], bg=GROK_REF["night"]["bg_base"], label="expanded thought diamond")
+        assert_cells(exp_th[5:12], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], bold=True, label="expanded thought label")
+        _, _, body_cells = s.term.find_span("reasoning-second")
+        assert_cells(body_cells, fg=GROK_REF["night"]["thinking_text"], bg=GROK_REF["night"]["bg_base"], label="expanded thought body")
+
+        # Worked for at col 5 in muted
+        _, c_wk, wk_cells = s.term.find_span("Worked for")
+        assert c_wk == 5
+        assert_cells(wk_cells, fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="worked for")
+
+
+def main():
+    pi_bin = os.path.abspath(shutil.which(os.environ.get("PI_BIN", "pi")) or str(PROJECT / "node_modules/.bin/pi"))
+    verify_tools_and_slash(pi_bin)
+    verify_reasoning(pi_bin)
+    print("PASS grok 1.0.104 cell-level RGB/SGR/column parity for groknight and grokday")
+
+
+if __name__ == "__main__":
+    main()
