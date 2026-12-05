@@ -2,6 +2,7 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 const prompt = "PTY exercise 界中語";
 const script = [
+  "// Summary: Read the nested fixture",
   "// pty-script-detail",
   'await tools.read({ path: "nested.txt" });',
   'return "pty-code-output";',
@@ -12,7 +13,7 @@ const calls = [
     type: "toolCall",
     id: "pty-bash",
     name: "bash",
-    arguments: { command: "printf '%s%s\\n' 'pty-bash-' 'output'" },
+    arguments: { command: "# Summary: Print the fixture output\nprintf '%s%s\\n' 'pty-bash-' 'output'" },
   },
   { type: "toolCall", id: "pty-code", name: "codemode", arguments: { code: script } },
 ];

@@ -46,6 +46,12 @@ export default function grokUI(pi: ExtensionAPI): void {
 	}
 
 	pi.registerToolRenderer(resolveToolRenderer);
+	pi.on("before_agent_start", (event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		event.systemPromptOptions.promptGuidelines.push(
+			"For shell and codemode steps, describe the action briefly in the user's language. Use the tool's description field if available. For a shell command you author, a leading '# Summary: ...' comment supplies its UI title. For codemode use '// Summary: ...', after the optional first-line @options directive. Preserve supplied verbatim commands and required shell directives.",
+		);
+	});
 	pi.on("resources_discover", (_event, ctx) => ctx.mode === "tui" ? { themePaths: THEME_PATHS } : undefined);
 	pi.registerMarkdownTransformer((markdown) => {
 		if (!markdown.trim()) return markdown;

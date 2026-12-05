@@ -357,7 +357,9 @@ def verify(term):
     assert "│ $ printf" in bash_preview and "│ pty-bash-output" in bash_preview, screen
     code_preview = screen[code.start():]
     nested = next((line for line in code_preview.splitlines() if "nested.txt" in line), "")
-    assert re.search(r"✓\s+read\b", nested) and "pty-code-output" in code_preview, screen
+    assert "Ran Print the fixture output" in bash_preview, screen
+    assert "Code Mode · Read the nested fixture" in screen, screen
+    assert re.search(r"✓\s+Read nested\.txt", nested) and "pty-code-output" in code_preview, screen
     assert SCRIPT_DETAIL not in screen, screen
     term.key("C-o")
     term.wait("Ctrl+O exposes the code script and read content", lambda screen: (
@@ -369,7 +371,7 @@ def verify(term):
     ))
     term.resize(NARROW)
     term.wait("38-column transcript and prompt frame", lambda screen: (
-        composer(screen, NARROW) and "✓ read" in screen and FINISHED in screen
+        composer(screen, NARROW) and "✓ Read" in screen and FINISHED in screen
     ))
     term.resize(WIDE)
     term.wait("100-column transcript and prompt frame", lambda screen: (
@@ -394,7 +396,8 @@ def verify(term):
     term.key("Enter")
     term.wait("resuming restores the rendered transcript", lambda screen: (
         composer(screen, WIDE) and FINISHED in screen and "Resumed session" in screen
-        and "sample.txt" in screen and "Code Mode" in screen
+        and "Ran Print the fixture output" in screen and "Code Mode · Read the nested fixture" in screen
+        and "✓ Read nested.txt" in screen
     ))
     screen = term.wait("restored turn duration", lambda screen: "Worked for" in screen)
     assert not welcome_rows(screen) and not BRAILLE.search(screen), screen

@@ -156,10 +156,11 @@ test("Codemode surfaces live child states and keeps error details and script out
 	};
 	const value = { content: [text("Script failed\nWall time 1.3 seconds\nOutput:\n"), text("script output")], details };
 	const partial = code.result(value, { expanded: false, isPartial: true }, testTheme, context({ isPartial: true }));
-	assert.match(plain(partial.render(80)), /✓ read.*4ms/);
-	assert.match(plain(partial.render(80)), /… grep/);
-	assert.match(plain(partial.render(80)), /⊘ bash/);
-	assert.match(plain(partial.render(80)), /× write/);
+	assert.match(plain(partial.render(80)), /✓ Read ok\.txt.*4ms/);
+	assert.match(plain(partial.render(80)), /… Search/);
+	assert.match(plain(partial.render(80)), /⊘ Shell/);
+	assert.match(plain(partial.render(80)), /× Write/);
+	assert.doesNotMatch(plain(partial.render(80)), /\{"path"/);
 	assert.doesNotMatch(plain(partial.render(80)), /child failed|script output/);
 	const final = code.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true }));
 	assert.match(plain(final.render(80)), /child failed/);
@@ -194,14 +195,14 @@ test("custom interactive renderers are retained and unregistered MCP calls still
 test("shell summaries keep word boundaries and previews keep the latest progress and failures", () => {
 	const bash = renderer("bash");
 	const call = bash.call({ command: "ls -la" }, testTheme, context());
-	assert.match(plain(call.render(80)), /◆ Ran ls\n/);
+	assert.match(plain(call.render(80)), /◆ Ran ls -la\n/);
 	const command = call.render(80)[1];
 	assert.ok(command.includes(testTheme.fg("success", "│")));
 	assert.ok(command.includes(testTheme.fg("mdCode", "$ ls -la")));
 	const failedCall = bash.call({ command: "ls -la" }, testTheme, context({ isError: true }));
-	assert.equal(plain(failedCall.render(80)).split("\n")[0].trim(), "× Ran ls");
+	assert.equal(plain(failedCall.render(80)).split("\n")[0].trim(), "× Ran ls -la");
 	const pendingCall = bash.call({ command: "ls -la" }, testTheme, context({ isPartial: true }));
-	assert.equal(plain(pendingCall.render(80)).split("\n")[0].trim(), "◇ Run ls");
+	assert.equal(plain(pendingCall.render(80)).split("\n")[0].trim(), "◇ Run ls -la");
 	const value = { content: [text("setup\n".repeat(1500)), text("FAILED: deadline exceeded\nCommand exited with code 1\n")], details: {} };
 	const shown = bash.result(value, { expanded: false, isPartial: false }, toolBackgroundTheme, context({ isError: true }));
 	assert.match(plain(shown.render(70)), /FAILED: deadline exceeded/);
@@ -217,6 +218,34 @@ test("shell summaries keep word boundaries and previews keep the latest progress
 		{ expanded: false, isPartial: true }, toolBackgroundTheme, context({ isPartial: true }));
 	assert.match(plain(progress.render(70)), /Progress at 98%/);
 	assert.ok(progress.render(70).every((line) => line.includes(toolBackgroundTheme.getBgAnsi("toolPendingBg"))));
+});
+
+test("step titles prefer an explicit intent and retain the exact command on expansion", () => {
+	const cmd = "# Summary: 检查工作区状态\ngit status --short";
+	for (const name of ["bash", "powershell"]) {
+		const shell = renderer(name).call;
+		const view = (args: object, expanded = false) => plain(shell(args, testTheme, context({ expanded })).render(80));
+		assert.equal(view({ command: cmd }), "  ◆ Ran 检查工作区状态\n  │ $ git status --short");
+		assert.match(view({ command: cmd, description: "Inspect local changes" }, true), /Ran Inspect local changes\n  │ \$ # Summary: 检查工作区状态\n  │ git status/);
+	}
+	const custom = renderer("mcp__demo__lookup").call;
+	assert.match(plain(custom({ description: "检查\n配置" }, testTheme, context()).render(80)), /MCP · demo \/ lookup · 检查 配置/);
+});
+
+test("Codemode summarizes annotated scripts and nested tool arguments from saved previews", () => {
+	const code = renderer("codemode");
+	const script = '// @options: {"timeout_ms": 30000}\n// Summary: 核对发布文件\nawait tools.read({path: "notes.md"})';
+	assert.equal(plain(code.call({ code: script }, testTheme, context()).render(80)).trim(), "◆ Code Mode · 核对发布文件");
+	const args = '{"path":"notes.md","content":"truncated...';
+	const details = { calls: [
+		{ name: "write", args, status: "ok" },
+		{ name: "grep", args: { path: "/workspace/src", pattern: "release" }, status: "running" },
+		{ name: "models.classify", args: "local/demo", status: "ok" },
+	] };
+	const view = (expanded: boolean) => plain(code.result({ content: [], details }, { expanded, isPartial: false }, testTheme, context({ expanded })).render(80));
+	assert.match(view(false), /✓ Write notes\.md\n.*… Search "release" in src\n.*✓ models\.classify · local\/demo/);
+	assert.doesNotMatch(view(false), /truncated/);
+	assert.match(view(true), /\{"path":"notes.md","content":"truncated\.\.\./);
 });
 
 test("image placeholder warnings survive the collapsed read view", () => {

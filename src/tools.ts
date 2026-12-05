@@ -1,3 +1,4 @@
+import { parseStreamingJson } from "@earendil-works/pi-ai";
 import { isAbsolute, relative, sep } from "node:path";
 import type {
 	AgentToolResult,
@@ -187,8 +188,21 @@ function shellStyle({ isError, isPartial }: Context): Pick<Block, "rail" | "back
 	return { rail, background: "toolPendingBg" };
 }
 
-function headline(name: string, args: Fields, context: Context): string {
-	const path = pathLabel(string(args.path) || string(args.file_path), context.cwd);
+// Shell and Codemode accept native comments without adding fields to their tool schemas.
+// Codemode's @options directive, when present, must stay on the first line.
+function scriptHeader(source: string, javascript: boolean): { summary: string; rest: string } {
+	const start = source.slice(0, PREVIEW_CHARS);
+	const match = javascript
+		? /^(?:\/\/ @options:[^\n]*\n)?[ \t]*\/\/[ \t]*Summary:[ \t]*([^\r\n]+)(?:\r?\n|$)/i.exec(start)
+		: /^[ \t]*#[ \t]*Summary:[ \t]*([^\r\n]+)(?:\r?\n|$)/i.exec(start);
+	if (!match || (start.length < source.length && !match[0].endsWith("\n"))) return { summary: "", rest: source };
+	return { summary: singleLine(match[1]), rest: source.slice(match[0].length) };
+}
+
+function headline(name: string, args: Fields, cwd: string): string {
+	const description = singleLine(string(args.description)) || singleLine(string(args.summary));
+	const path = pathLabel(string(args.path) || string(args.file_path), cwd);
+	const note = description ? ` · ${description}` : "";
 	const action = fileActions.get(name);
 	if (action) {
 		const range = name === "read" ? number(args.offset) : undefined;
@@ -198,7 +212,7 @@ function headline(name: string, args: Fields, context: Context): string {
 		let lines = "";
 		if (limit) lines = ` · lines ${start}–${start + limit - 1}`;
 		else if (range) lines = ` · from line ${start}`;
-		return [action, pattern, path].filter(Boolean).join(" ") + lines;
+		return [action, pattern, path].filter(Boolean).join(" ") + lines + note;
 	}
 	const search = queryActions.get(name);
 	if (search) {
@@ -209,18 +223,22 @@ function headline(name: string, args: Fields, context: Context): string {
 			const pattern = typeof args.pattern === "string" || query ? JSON.stringify(singleLine(query)) : "";
 			const glob = string(args.glob);
 			const scope = path && (path !== "." || !glob) ? `${path}${glob ? ` (${glob})` : ""}` : glob;
-			return [search, pattern, scope && `in ${scope}`].filter(Boolean).join(" ");
+			return [search, pattern, scope && `in ${scope}`].filter(Boolean).join(" ") + note;
 		}
-		return [search, query, path].filter(Boolean).join(" ");
+		return [search, query, path].filter(Boolean).join(" ") + note;
 	}
 	if (shellTools.has(name)) {
-		const description = singleLine(string(args.description)) || singleLine(string(args.command)).split(/\s+/, 1)[0];
-		return `${context.isPartial ? "Run" : "Ran"}${description ? ` ${description}` : ""}`;
+		const command = string(args.command);
+		const firstLine = command.slice(0, TITLE_CHARS).trimStart().split(/\r?\n/, 1)[0];
+		return description || scriptHeader(command, false).summary || singleLine(firstLine) || "shell command";
 	}
-	if (name === "codemode") return "Code Mode";
-	const subject = path || string(args.query) || string(args.url) || string(args.name) || string(args.command);
+	if (name === "codemode") {
+		const summary = description || scriptHeader(string(args.code), true).summary || "Run JavaScript";
+		return `Code Mode · ${summary}`;
+	}
+	const subject = description || path || string(args.query) || string(args.url) || string(args.name) || string(args.command);
 	const label = name.startsWith("mcp__") ? `MCP · ${name.slice(5).replace(/__/g, " / ")}` : name;
-	return subject ? `${label} · ${subject}` : label;
+	return subject ? `${label} · ${subject}` : `Call ${label}`;
 }
 
 function getText(content: AgentToolResult<unknown>["content"], name: string, maxChars: number, keepEnd: boolean) {
@@ -287,7 +305,18 @@ const CALL_STATUS: ReadonlyMap<string, readonly [string, ThemeColor]> = new Map(
 	["cancelled", ["⊘", "dim"]], ["ok", ["✓", "toolOutput"]],
 ]);
 
-function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean): Block[] {
+function childHeadline(name: string, raw: unknown, cwd: string): string {
+	let args = raw;
+	if (typeof raw === "string" && raw) {
+		// Pi persists a bounded JSON preview that can end in the middle of a value.
+		if (!raw.trimStart().startsWith("{")) return `${name} · ${singleLine(raw)}`;
+		args = parseStreamingJson(raw.slice(0, PREVIEW_CHARS));
+	}
+	const summary = headline(name, fields(args), cwd);
+	return shellTools.has(name) ? `Shell · ${summary}` : summary;
+}
+
+function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, cwd: string): Block[] {
 	if (!Array.isArray(details.calls)) return [];
 	const calls: unknown[] = details.calls;
 	// A live script can add hundreds of calls. Lay out a rolling window until it settles.
@@ -307,9 +336,12 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean): 
 		const time = number(call.durationMs);
 		const cost = number(call.cost);
 		const suffix = [time === undefined ? "" : duration(time), cost ? `$${cost.toPrecision(2)}` : ""].filter(Boolean).join(" · ");
-		const args = expanded ? terminalText(string(call.args)) : singleLine(string(call.args)).slice(0, 64);
-		const display = [`${marker} ${name}`, args, suffix].filter(Boolean).join("  ");
-		blocks.push(block(display, color, { rail: "borderMuted", lines: expanded ? undefined : 1 }));
+		const summary = singleLine(childHeadline(name, call.args, cwd));
+		blocks.push(block([`${marker} ${summary}`, suffix].filter(Boolean).join("  "), color, { rail: "borderMuted", lines: 1 }));
+		if (expanded && call.args) {
+			const args = typeof call.args === "string" ? call.args : JSON.stringify(call.args);
+			blocks.push(preview(args, "muted"));
+		}
 		if (expanded && call.error) blocks.push(preview(string(call.error), "error"));
 	}
 	return blocks;
@@ -331,10 +363,12 @@ function renderers(name: string): ToolRenderers {
 			}
 			const time = context.durationMs;
 			const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? `  ·  ${duration(time)}` : "";
-			const title = singleLine(headline(name, args, context));
+			const summary = headline(name, args, context.cwd);
+			const title = singleLine(shellTools.has(name) ? `${context.isPartial ? "Run" : "Ran"} ${summary}` : summary);
 			const blocks = [block(`${symbol} ${title}${suffix}`, color, { bold: true })];
 			if (shellTools.has(name) && args.command) {
-				blocks.push(preview(`$ ${string(args.command)}`, "mdCode", context.expanded ? undefined : 2, {
+				const command = string(args.command);
+				blocks.push(preview(`$ ${context.expanded ? command : scriptHeader(command, false).rest}`, "mdCode", context.expanded ? undefined : 2, {
 					rail: shellStyle(context).rail,
 				}));
 			} else if (context.expanded) {
@@ -350,7 +384,7 @@ function renderers(name: string): ToolRenderers {
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
 			const color = context.isError ? "error" : "toolOutput";
-			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial) : [];
+			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd) : [];
 			const hiddenRead = name === "read" && !context.isError && !expanded;
 			const hideOutput = hiddenRead || (name === "codemode" && isPartial);
 			const keepEnd = !expanded && (shellTools.has(name) || context.isError);
