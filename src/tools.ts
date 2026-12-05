@@ -13,6 +13,7 @@ import type { Component } from "@earendil-works/pi-tui";
 const PREVIEW_CHARS = 4096;
 const TITLE_CHARS = 512;
 const CODEMODE_HEADER = /^Script (?:completed|failed)\r?\nWall time [\d.]+ seconds\r?\nOutput:\r?\n/;
+const READ_CONTINUATION = /\n\n\[(?:\d+ more lines in file|Showing lines \d+-\d+ of \d+(?: \([^\n]+\))?)\. Use offset=(\d+) to continue\.\]$/;
 
 type Fields = Record<string, unknown>;
 type Context = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
@@ -83,9 +84,9 @@ function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint
 	const rendered: string[] = [];
 	const room = width - visibleWidth(prefix);
 	const limit = row.lines ?? Infinity;
-	function formatLine(text: string, color: ThemeColor): string {
-		const fit = truncateToWidth(text, room, "...", row.background !== undefined);
-		return prefix + theme.style(fit, { fg: color, bg: row.background, bold: row.bold });
+	function formatLine(text: string, color: ThemeColor, background = row.background): string {
+		const fit = truncateToWidth(text, room, "...", background !== undefined);
+		return prefix + theme.style(fit, { fg: color, bg: background, bold: row.bold });
 	}
 	let hidden = row.clipped ?? false;
 	const sourceLines = row.text.split("\n");
@@ -96,6 +97,9 @@ function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint
 			break;
 		}
 		const color = row.diff ? diffColor(line, row.color) : row.color;
+		let background = row.background;
+		if (color === "toolDiffAdded") background = "toolSuccessBg";
+		if (color === "toolDiffRemoved") background = "toolErrorBg";
 		// Oversample enough for wide graphemes and wrapping at word boundaries.
 		const budget = Math.max(64, room * (limit - rendered.length) * 4);
 		const bounded = row.rail !== undefined && line.length > budget;
@@ -110,7 +114,7 @@ function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint
 				break;
 			}
 			// A wide grapheme cannot fit a one-column viewport.
-			rendered.push(formatLine(part, color));
+			rendered.push(formatLine(part, color, background));
 		}
 	}
 	if (hidden) rendered.push(formatLine(hint, "dim"));
@@ -178,9 +182,9 @@ const queryActions = new Map([
 const shellTools = new Set(["bash", "powershell"]);
 
 function shellStyle({ isError, isPartial }: Context): Pick<Block, "rail" | "background"> {
-	if (isError) return { rail: "error", background: "toolErrorBg" };
-	if (isPartial) return { rail: "accent", background: "toolPendingBg" };
-	return { rail: "success", background: "toolSuccessBg" };
+	const rail = isError ? "error" : isPartial ? "accent" : "success";
+	// Use the neutral tool panel color for shell output in every state.
+	return { rail, background: "toolPendingBg" };
 }
 
 function headline(name: string, args: Fields, context: Context): string {
@@ -201,11 +205,17 @@ function headline(name: string, args: Fields, context: Context): string {
 		const values = args.queries ?? args.urls;
 		const query = string(args.pattern) || string(args.query) || string(args.url) ||
 			(Array.isArray(values) ? values.slice(0, 8).map(string).join(", ") : "");
+		if (search === "Search") {
+			const pattern = typeof args.pattern === "string" || query ? JSON.stringify(singleLine(query)) : "";
+			const glob = string(args.glob);
+			const scope = path && (path !== "." || !glob) ? `${path}${glob ? ` (${glob})` : ""}` : glob;
+			return [search, pattern, scope && `in ${scope}`].filter(Boolean).join(" ");
+		}
 		return [search, query, path].filter(Boolean).join(" ");
 	}
 	if (shellTools.has(name)) {
 		const description = singleLine(string(args.description)) || singleLine(string(args.command)).split(/\s+/, 1)[0];
-		return `${context.isPartial || context.isError ? "Run" : "Ran"}${description ? ` ${description}` : ""}`;
+		return `${context.isPartial ? "Run" : "Ran"}${description ? ` ${description}` : ""}`;
 	}
 	if (name === "codemode") return "Code Mode";
 	const subject = path || string(args.query) || string(args.url) || string(args.name) || string(args.command);
@@ -239,6 +249,37 @@ function getText(content: AgentToolResult<unknown>["content"], name: string, max
 	}
 	if (keepEnd) chunks.reverse();
 	return { text: chunks.join("\n"), images, clipped };
+}
+
+function readOutput(raw: string, args: Fields, details: Fields): Block {
+	// Pi numbers physical lines by LF. Normalize CRLF before numbering and sanitize display controls afterward.
+	const text = raw.replace(/\r\n/g, "\n");
+	const truncation = fields(details.truncation);
+	const start = Math.max(1, Math.trunc(number(args.offset) ?? 1));
+	if (!Number.isSafeInteger(start) || details.imageUnsupportedByModel || truncation.firstLineExceedsLimit ||
+		text.startsWith("Read image file [image/")) {
+		return preview(text, "toolOutput");
+	}
+	const count = number(truncation.outputLines) ?? number(args.limit);
+	const notice = count === undefined ? null : READ_CONTINUATION.exec(text);
+	const lines = text.split("\n");
+	let footer = "";
+	// Pi appends this notice to paginated reads. Keep it outside the file's line numbering.
+	if (count !== undefined && notice && Number(notice[1]) === start + count) {
+		if (lines.length === count + 2) {
+			lines.length -= 2;
+			footer = notice[0];
+		} else if (count === 0 && notice.index === 0) {
+			return preview(text.slice(2), "toolOutput");
+		}
+	}
+	// A final newline terminates the last physical line. Any earlier blank lines are file contents.
+	if (!footer && lines.at(-1) === "") lines.pop();
+	const digits = String(start + lines.length - 1).length;
+	for (let i = 0; i < lines.length; i++) {
+		lines[i] = `${String(start + i).padStart(digits)}  ${lines[i]}`;
+	}
+	return preview(lines.join("\n") + footer, "toolOutput");
 }
 
 const CALL_STATUS: ReadonlyMap<string, readonly [string, ThemeColor]> = new Map([
@@ -320,6 +361,8 @@ function renderers(name: string): ToolRenderers {
 			if (diff && !context.isError) {
 				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, { diff: true }));
 				if (expanded && output.text && output.text !== diff) blocks.push(preview(output.text, color));
+			} else if (name === "read" && expanded && !context.isError && !output.images && output.text) {
+				blocks.push(readOutput(output.text, fields(context.args), details));
 			} else if (output.text.trimEnd()) {
 				const lines = context.isError ? 4 : 5;
 				const style = shellTools.has(name) ? shellStyle(context) : undefined;

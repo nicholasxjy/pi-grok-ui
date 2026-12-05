@@ -2,7 +2,9 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { TUI } from "@earendil-works/pi-tui";
-import { footer, formatUsage, grokTheme, GrokEditor, sessionHeader, themeNames } from "./appearance.ts";
+import { footer, formatUsage, grokTheme, themeNames, workspacePath } from "./appearance.ts";
+import { SessionHeader } from "./header.ts";
+import { GrokEditor } from "./editor.ts";
 import { duration, resolveToolRenderer, singleLine } from "./tools.ts";
 
 const WORK_ENTRY = "pi-grok-ui:work-duration";
@@ -22,14 +24,19 @@ function hasTranscript(ctx: ExtensionContext): boolean {
 
 export default function grokUI(pi: ExtensionAPI): void {
 	let tui: TUI | undefined;
-	let hasPrompt = false;
+	let header: SessionHeader | undefined;
+	let editor: GrokEditor | undefined;
+	let showUsageInFooter = false;
 	let contextUsage = "";
 	let editorKeys: KeybindingsManager | undefined;
 	let started: number | undefined;
 
-	function shortcutHints(): string {
-		const expand = editorKeys?.getKeys("app.tools.expand")[0];
-		return expand ? `${expand} tools  │  /hotkeys  │  /settings` : "/hotkeys  │  /settings";
+	function modelStatus(ctx: ExtensionContext): string {
+		const model = ctx.model;
+		if (!model) return "No model";
+		const thinking = pi.getThinkingLevel();
+		const name = singleLine(`${model.name || model.id} · ${model.provider}`);
+		return thinking === "off" ? name : `${name} (${thinking})`;
 	}
 
 	function refreshContext(ctx: ExtensionContext): void {
@@ -50,31 +57,41 @@ export default function grokUI(pi: ExtensionAPI): void {
 		const data = entry.data;
 		if (!data || !Number.isFinite(data.ms) || data.ms < 0) return new Text("", 0, 0);
 		const text = `${data.aborted ? "Interrupted after" : "Worked for"} ${duration(data.ms)}`;
-		return new Text(theme.fg("dim", text), 1, 0);
+		return new Text(theme.fg("dim", text), 2, 0);
 	});
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		hasPrompt = hasTranscript(ctx);
+		const transcript = hasTranscript(ctx);
+		const welcome = (event.reason === "startup" || event.reason === "new") && !transcript;
+		showUsageInFooter = transcript;
 		started = undefined;
 		syncDefaultPalette(pi, ctx);
-		ctx.ui.setWorkingIndicator({ frames: ["◐", "◓", "◑", "◒"], intervalMs: 100 });
+		ctx.ui.setWorkingIndicator({ frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], intervalMs: 80 });
 		ctx.ui.setWorkingMessage("Working");
 		ctx.ui.setHiddenThinkingLabel("Thought");
 		let footerData: ReadonlyFooterDataProvider | undefined;
-		ctx.ui.setHeader((instance, theme) => sessionHeader(
-			instance, theme, ctx.cwd, () => footerData?.getGitBranch(), () => !hasPrompt,
-		));
+		const directory = workspacePath(ctx.cwd);
+		const model = () => modelStatus(ctx);
+		ctx.ui.setHeader((instance, theme) => {
+			header = new SessionHeader(instance, theme, {
+				location: () => ({ branch: singleLine(footerData?.getGitBranch() ?? ""), directory }),
+				usage: () => contextUsage,
+				keys: () => editorKeys,
+				model,
+				canNavigate: () => !!editor?.focused && !editor.getText() && !editor.isShowingAutocomplete(),
+				open: command => editor?.onSubmit?.(command),
+			}, welcome);
+			return header;
+		});
 		ctx.ui.setEditorComponent((instance, editorTheme, keybindings) => {
 			tui = instance;
 			editorKeys = keybindings;
-			return new GrokEditor(instance, editorTheme, keybindings, () => ctx.ui.theme, () => {
-				const model = ctx.model;
-				if (!model) return "No model";
-				const thinking = pi.getThinkingLevel();
-				const label = singleLine(`${model.provider}/${model.name || model.id}`);
-				return thinking === "off" ? label : `${label} (${thinking})`;
-			});
+			editor = new GrokEditor(instance, editorTheme, keybindings, () => ctx.ui.theme, model,
+				data => header?.handleWelcomeInput(data) ?? false,
+				current => { if (header?.isWelcome && current.getText()) header.setWelcome(false); },
+			);
+			return editor;
 		});
 		ctx.ui.setFooter((instance, theme, data) => {
 			footerData = data;
@@ -92,14 +109,20 @@ export default function grokUI(pi: ExtensionAPI): void {
 					if (tui === instance) syncDefaultPalette(pi, ctx);
 				});
 			}
-			return footer(instance, theme, data, ctx.cwd, () => contextUsage, shortcutHints, restorePaletteAfterHostReload);
+			return footer(instance, theme, data, {
+				keys: () => editorKeys, welcome: () => header?.isWelcome ?? false,
+				working: () => started !== undefined, completing: () => editor?.isShowingCommandMenu() ?? false,
+				usage: () => contextUsage, showUsage: () => showUsageInFooter, model,
+				syncPalette: restorePaletteAfterHostReload,
+			});
 		});
 		refreshContext(ctx);
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		hasPrompt = true;
+		header?.setWelcome(false);
+		showUsageInFooter = true;
 		started ??= performance.now();
 		tui?.requestRender();
 	});
@@ -114,7 +137,8 @@ export default function grokUI(pi: ExtensionAPI): void {
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		hasPrompt = hasTranscript(ctx);
+		showUsageInFooter = hasTranscript(ctx);
+		header?.setWelcome(!showUsageInFooter && !editor?.getText());
 		refreshContext(ctx);
 	});
 	pi.on("session_compact", (_event, ctx) => refreshContext(ctx));
@@ -124,6 +148,8 @@ export default function grokUI(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", () => {
 		tui = undefined;
+		header = undefined;
+		editor = undefined;
 		editorKeys = undefined;
 		started = undefined;
 	});

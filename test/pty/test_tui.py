@@ -12,10 +12,18 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-EXTENSION = HERE.parents[1] / "src" / "index.ts"
+PROJECT = HERE.parents[1]
+EXTENSION = PROJECT / "src" / "index.ts"
 WIDE = 100
 NARROW = 38
 HEIGHT = 40
+MODEL = "PTY Model · pty-fixture"
+MODEL_OPTION = "pty-model [pty-fixture]"
+WELCOME_OPTIONS = ("Resume session", "Select model", "Changelog", "Quit")
+SHORTCUTS = ("Enter:send", "Shift+Enter:newline", "Ctrl+O:tools", "/hotkeys:shortcuts")
+HINT_SEPARATOR = "  │  "
+BRAILLE = re.compile(r"[\u2801-\u28ff]")
+COMMAND_ROW = re.compile(r"^\s*(?:(❯)\s+)?(/[\w-]+)(?:\s{2,}|$)")
 PROMPT = "PTY exercise 界中語"
 FINISHED = "PTY fixture finished"
 SESSION_NAME = "PTY saved session"
@@ -50,7 +58,9 @@ class PiTerminal:
             directory.mkdir()
         (workspace / "sample.txt").write_text("pty-read-output\n", encoding="utf-8")
         (workspace / "nested.txt").write_text("pty-nested-output\n", encoding="utf-8")
-        settings = {"quietStartup": True, "editorPaddingX": 3}
+        settings: dict[str, bool | int] = {"quietStartup": True}
+        if mode == "fullscreen":
+            settings["editorPaddingX"] = 3
         (agent / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
 
     def run(self, *args, check=True):
@@ -124,7 +134,7 @@ class PiTerminal:
 
 @contextlib.contextmanager
 def terminal(pi, tmux, extension, **options):
-    with tempfile.TemporaryDirectory(prefix="grok-pty-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="grok-pty-", dir=Path("/tmp").resolve()) as tmp:
         term = PiTerminal(Path(tmp), pi, tmux, extension, **options)
         try:
             term.start()
@@ -137,7 +147,7 @@ def composer(screen, width):
     lines = screen.splitlines()
     for index, line in enumerate(lines):
         top = re.search(r"╭─+╮", line)
-        if top and top.end() >= width - 3 and top.start() <= 2:
+        if top and width - 3 <= top.end() <= width and top.start() <= 2:
             for bottom in range(index + 2, len(lines)):
                 if "╰" in lines[bottom] and "╯" in lines[bottom]:
                     body = lines[index + 1:bottom]
@@ -151,42 +161,181 @@ def has_prompt(screen, width, text):
     return frame and any(re.search(rf"❯\s+{re.escape(text)}", row) for row in frame[0])
 
 
-def verify(term):
-    screen = term.wait("Grok UI and the wide prompt frame", lambda screen: "Grok UI" in screen and composer(screen, WIDE))
-    frame = composer(screen, WIDE)
-    assert frame is not None, screen
-    _, lower_border = frame
-    assert " pty-fixture/PTY Model " in lower_border, screen
-    assert re.search(r"(?m)^.*ctrl\+o tools.*0 / 16\.4k$", screen), screen
+def welcome_rows(screen):
+    return [
+        index for index, line in enumerate(screen.splitlines())
+        if any(re.match(rf"^\s*│?\s*{label}\s{{2,}}\S", line) for label in WELCOME_OPTIONS)
+    ]
 
-    term.type("/re")
-    term.wait("native slash completion choices", lambda screen: (
-        re.search(r"(?m)^\s*→\s+resume\b", screen) and "Reload keybindings" in screen
+
+def welcome_menu(screen):
+    lines = screen.splitlines()
+    rows = welcome_rows(screen)
+    return len(rows) == len(WELCOME_OPTIONS) and all(
+        label in lines[row] for label, row in zip(WELCOME_OPTIONS, rows)
+    )
+
+
+def theme_color(palette, color):
+    path = PROJECT / "themes" / f"grok-ui-{palette}.json"
+    value = json.loads(path.read_text(encoding="utf-8"))["colors"][color]
+    red, green, blue = bytes.fromhex(value.removeprefix("#"))
+    return f"38;2;{red};{green};{blue}m"
+
+
+def empty_composer(screen, width):
+    frame = composer(screen, width)
+    return frame and any(re.fullmatch(r"\s*│\s*❯\s*│\s*", row) for row in frame[0])
+
+
+def wait_for_welcome(term, width=WIDE):
+    return term.wait("welcome menu and empty composer", lambda screen: (
+        welcome_menu(screen) and empty_composer(screen, width)
     ))
-    term.key("Down")
-    term.wait("Down selects the next command", lambda screen: re.search(r"(?m)^\s*→\s+reload\b", screen))
-    term.key("Up")
-    term.wait("Up selects the previous command", lambda screen: re.search(r"(?m)^\s*→\s+resume\b", screen))
+
+
+def verify_welcome(term):
+    screen = wait_for_welcome(term)
+    lines = screen.splitlines()
+    tmp_prefix = "/p/t" if Path("/tmp").resolve() == Path("/private/tmp") else "/t"
+    assert lines[1].strip() == f"{tmp_prefix}/{term.root.name}/workspace", screen
+    menu = welcome_rows(screen)
+    top = next((index for index in range(menu[0] - 1, -1, -1) if "╭" in lines[index]), None)
+    bottom = next((index for index in range(menu[-1] + 1, len(lines)) if "╰" in lines[index]), None)
+    assert top is not None and bottom is not None, screen
+    border = re.fullmatch(r"( +)╭(─{88,})╮", lines[top])
+    assert border and abs(len(border[1]) * 2 + len(border[2]) + 2 - WIDE) <= 1, screen
+    assert lines[bottom] == border[1] + "╰" + border[2] + "╯", screen
+    assert abs((top + bottom) / 2 - HEIGHT / 2) <= 6, screen
+    logo = [index for index in range(top + 1, bottom) if BRAILLE.search(lines[index])]
+    assert len(logo) == 7 and logo == list(range(logo[0], logo[0] + 7)), screen
+    assert menu == list(range(menu[0], menu[0] + len(WELCOME_OPTIONS))), screen
+    assert all(lines[index].strip().startswith("│") and lines[index].strip().endswith("│") for index in menu), screen
+    frame = composer(screen, WIDE)
+    assert frame and MODEL in frame[1], screen
+
+    term.key("Down", "Down", "Up", "Enter")
+    term.wait("Up returns to the Resume session action", lambda screen: "Resume Session" in screen)
     term.key("Escape")
-    term.wait("Escape to close native completion and keep the input", lambda screen: (
+    wait_for_welcome(term)
+    term.key("Down", "Down", "Enter")
+    term.wait("Down, Down, Enter opens Pi's model selector", lambda screen: MODEL_OPTION in screen)
+    term.key("Escape")
+    screen = wait_for_welcome(term)
+    assert MODEL_OPTION not in screen, screen
+    row = welcome_rows(screen)[1]
+    term.click(screen.splitlines()[row].index("Select model") + 1, row + 1)
+    term.wait("clicking Select model opens Pi's model selector", lambda screen: MODEL_OPTION in screen)
+    term.key("Escape")
+    wait_for_welcome(term)
+
+    for width, height in ((NARROW, HEIGHT), (WIDE, 20), (NARROW, 20)):
+        term.resize(width, height)
+        screen = term.wait(f"stacked welcome at {width}x{height}", lambda screen: (
+            len(screen.splitlines()) == height and welcome_menu(screen) and composer(screen, width)
+            and not re.search(r"(?m)^\s*│\s*Resume session\b", screen)
+        ))
+        lines = screen.splitlines()
+        menu = welcome_rows(screen)
+        assert menu == list(range(menu[0], menu[0] + len(WELCOME_OPTIONS))), screen
+        assert all(not re.search(r"[╭╮╰╯│]", lines[index]) for index in menu), screen
+        fragments = [line for line in lines if re.fullmatch(r"\s*╭─+╮\s*|\s*╰.*╯\s*", line)]
+        assert len(fragments) == 2, screen
+
+    term.resize(NARROW, 8)
+    term.wait("overly short welcome leaves the input available", lambda screen: (
+        len(screen.splitlines()) == 8 and empty_composer(screen, NARROW)
+        and not welcome_rows(screen) and not BRAILLE.search(screen) and "Shortcuts" not in screen
+    ))
+    term.resize(WIDE)
+    wait_for_welcome(term)
+    term.type("x")
+    screen = term.wait("first draft character immediately switches to the session", lambda screen: (
+        has_prompt(screen, WIDE, "x") and not welcome_rows(screen) and not BRAILLE.search(screen)
+    ))
+    assert screen.splitlines()[1].rstrip().endswith("0 / 16.4k"), screen
+    assert screen.splitlines()[1].rindex("0 / 16.4k") >= WIDE - 12, screen
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS)
+    term.key("C-u")
+    screen = term.wait("clearing the draft stays in the session", lambda screen: empty_composer(screen, WIDE))
+    assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS)
+    term.resize(60)
+    screen = term.wait("60-column session composer", lambda screen: empty_composer(screen, 60))
+    assert_footer_shortcuts(screen, 60, SHORTCUTS[:3])
+    term.resize(WIDE)
+    term.wait("wide session composer after shortcut clipping", lambda screen: empty_composer(screen, WIDE))
+    print("PASS welcome layout, keyboard and mouse actions, and first-character dismissal")
+
+
+def assert_footer_shortcuts(screen, width, shortcuts, usage=None):
+    lines = screen.splitlines()
+    frame = composer(screen, width)
+    assert frame, screen
+    after_frame = lines[lines.index(frame[1]) + 1:]
+    content = [line.strip() for line in after_frame if line.strip()]
+    assert len(content) == 1, screen
+    footer = content[0]
+    if usage:
+        assert footer.endswith(usage), screen
+        footer = footer.removesuffix(usage).rstrip()
+    assert footer == HINT_SEPARATOR.join(shortcuts), screen
+
+
+def selected_command(screen, command):
+    return any(
+        match[1] and match[2] == command
+        for line in screen.splitlines() if (match := COMMAND_ROW.match(line))
+    )
+
+
+def verify(term):
+    term.type("/")
+    screen = term.wait("framed command completion with /tree unselected", lambda screen: any(
+        not match[1] and match[2] == "/tree"
+        for line in screen.splitlines() if (match := COMMAND_ROW.match(line))
+    ))
+    lines = screen.splitlines()
+    candidates = [index for index, line in enumerate(lines) if COMMAND_ROW.match(line)]
+    top_rule = re.fullmatch(r"\s*─+(\d+)─\s*", lines[candidates[0] - 1])
+    assert top_rule and int(top_rule[1]) > len(candidates), screen
+    assert lines[candidates[0] - 1].rstrip().rindex(top_rule[1]) >= WIDE - 6, screen
+    assert re.fullmatch(r"\s*─+\s*", lines[candidates[-1] + 1]), screen
+    assert re.match(r"\s*╭", lines[candidates[-1] + 2]), screen
+
+    term.type("re")
+    screen = term.wait("/resume selected and /tree unselected in the filtered commands", lambda screen: (
+        selected_command(screen, "/resume") and "Reload keybindings" in screen and any(
+            not match[1] and match[2] == "/tree"
+            for line in screen.splitlines() if (match := COMMAND_ROW.match(line))
+        )
+    ))
+    count = sum(bool(COMMAND_ROW.match(line)) for line in screen.splitlines())
+    assert re.search(rf"(?m)^\s*─+{count}─\s*$", screen), screen
+    term.key("Down")
+    term.wait("Down selects the next command", lambda screen: selected_command(screen, "/reload"))
+    term.key("Up")
+    term.wait("Up selects the previous command", lambda screen: selected_command(screen, "/resume"))
+    term.key("Escape")
+    term.wait("Escape to close completion and keep the input", lambda screen: (
         has_prompt(screen, WIDE, "/re") and "Reload keybindings" not in screen
     ))
     term.key("C-u")
     term.type("/mod")
-    term.wait("model slash completion", lambda screen: re.search(r"(?m)^\s*→\s+model\b", screen))
+    term.wait("model slash completion", lambda screen: selected_command(screen, "/model"))
     term.key("Tab")
-    term.wait("Tab inserts the native command", lambda screen: has_prompt(screen, WIDE, "/model"))
+    term.wait("Tab inserts the command", lambda screen: has_prompt(screen, WIDE, "/model"))
     term.key("Enter")
-    term.wait("Enter opens Pi's model selector", lambda screen: "pty-model [pty-fixture]" in screen)
+    term.wait("Enter opens Pi's model selector", lambda screen: MODEL_OPTION in screen)
     term.key("Escape")
     term.wait("Escape returns to the wide composer", lambda screen: (
-        composer(screen, WIDE) and "pty-model [pty-fixture]" not in screen
+        composer(screen, WIDE) and MODEL_OPTION not in screen
     ))
-    print("PASS startup and native slash completion")
+    print("PASS command completion, selection count, Tab, Enter and Escape")
 
     term.resize(NARROW)
     screen = term.wait("38-column prompt frame", lambda screen: composer(screen, NARROW))
-    assert "ctrl+o tools" in screen, screen
+    assert_footer_shortcuts(screen, NARROW, SHORTCUTS[:2])
     term.type("PTY exercise 界語")
     term.wait("CJK input at 38 columns", lambda screen: has_prompt(screen, NARROW, "PTY exercise 界語"))
     term.key("Left")
@@ -230,7 +379,15 @@ def verify(term):
 
     term.type("/new")
     term.key("Enter")
-    term.wait("/new opens a blank session", lambda screen: composer(screen, WIDE) and FINISHED not in screen)
+    screen = wait_for_welcome(term)
+    assert FINISHED not in screen, screen
+    term.key("Tab")
+    term.wait("Tab opens file completion over the welcome menu", lambda s: "sample.txt" in s and "nested.txt" in s)
+    term.key("Up", "Enter")
+    term.wait("Up and Enter select a file while welcome is visible", lambda s: (
+        has_prompt(s, WIDE, "sample.txt") or has_prompt(s, WIDE, "nested.txt")
+    ))
+    term.key("C-u")
     term.type("/resume")
     term.key("Enter")
     term.wait("/resume shows the saved session", lambda screen: "Resume Session" in screen and SESSION_NAME in screen)
@@ -239,27 +396,32 @@ def verify(term):
         composer(screen, WIDE) and FINISHED in screen and "Resumed session" in screen
         and "sample.txt" in screen and "Code Mode" in screen
     ))
-    term.wait("restored turn duration", lambda screen: "Worked for" in screen)
-    print("PASS /new and /resume restore the saved transcript")
+    screen = term.wait("restored turn duration", lambda screen: "Worked for" in screen)
+    assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
+    print("PASS /new restores welcome and /resume restores the transcript")
 
 
 def verify_clipped_editor(term):
-    def visible_tree(row):
-        return re.search(r"^\s*(?:→\s+)?tree\s{2,}", row)
-
-    screen = term.wait("composer before clipped menu test", lambda screen: composer(screen, WIDE))
-    assert screen.splitlines()[0].strip() == str(term.root.resolve() / "workspace"), screen
+    term.wait("composer before clipped menu test", lambda screen: composer(screen, WIDE))
     term.type("/")
-    term.wait("wide tree completion", lambda screen: any(visible_tree(row) for row in screen.splitlines()))
-    term.resize(WIDE, 8)
-    screen = term.wait("clipped tree completion", lambda screen: (
-        len(screen.splitlines()) == 8 and any(visible_tree(row) for row in screen.splitlines())
+    term.wait("wide tree completion", lambda screen: any(
+        match[2] == "/tree" for line in screen.splitlines() if (match := COMMAND_ROW.match(line))
     ))
-    row, line = next((index, line) for index, line in enumerate(screen.splitlines(), 1) if visible_tree(line))
-    term.click(line.index("tree") + 1, row)
-    term.wait("mouse selects the visible tree completion", lambda screen: re.search(r"❯\s+/tree", screen))
+    term.resize(WIDE, 8)
+    screen = term.wait("visible command after vertical clipping", lambda screen: (
+        len(screen.splitlines()) == 8 and any(COMMAND_ROW.match(row) for row in screen.splitlines())
+    ))
+    visible = [
+        (index, line, match[2]) for index, line in enumerate(screen.splitlines(), 1)
+        if (match := COMMAND_ROW.match(line))
+    ]
+    row, line, command = next((item for item in visible if item[2] == "/tree"), visible[-1])
+    term.click(line.index(command) + 1, row)
+    term.wait("mouse inserts the visible command into the clipped composer", lambda screen: (
+        re.search(rf"(?m)^\s*│\s*❯\s+{re.escape(command)}\s*│", screen)
+    ))
     term.resize(WIDE)
-    term.wait("wide composer after clipped completion", lambda screen: has_prompt(screen, WIDE, "/tree"))
+    term.wait("wide composer after clipped completion", lambda screen: has_prompt(screen, WIDE, command))
     term.key("Escape", "C-u")
     term.type("स्त्र")
     term.wait("wide grapheme draft", lambda screen: has_prompt(screen, WIDE, "स्त्र"))
@@ -272,36 +434,72 @@ def verify_clipped_editor(term):
 
 
 def verify_palette(term):
-    night = "38;2;160;160;160m"
-    day = "38;2;84;84;94m"
+    night = theme_color("night", "muted")
+    day = theme_color("day", "muted")
+    assert night != day, "Day and night theme JSON files must have distinct muted colors"
     term.wait("default night palette", lambda _screen: night in term.screen(styled=True))
     (term.root / "agent" / "keybindings.json").write_text(
         json.dumps({"app.tools.expand": ["ctrl+e"]}), encoding="utf-8",
     )
     term.type("/reload")
     term.key("Enter")
-    term.wait("reload completed with night palette and updated shortcut hint", lambda screen: (
-        "Reloaded keybindings" in screen and "ctrl+e tools" in screen and night in term.screen(styled=True)
+    screen = term.wait("reload completed with night palette and updated shortcut hint", lambda screen: (
+        "Reloaded keybindings" in screen and "Ctrl+E:tools" in screen and night in term.screen(styled=True)
     ))
+    assert_footer_shortcuts(screen, WIDE, (*SHORTCUTS[:2], "Ctrl+E:tools", SHORTCUTS[3]), usage="2 / 16.4k")
+    term.key("C-e")
+    term.wait("Ctrl+E expands the restored tools", lambda screen: (
+        SCRIPT_DETAIL in screen and "pty-read-output" in screen
+    ))
+    term.key("C-e")
+    term.wait("Ctrl+E collapses the restored tools", lambda screen: (
+        "Code Mode" in screen and SCRIPT_DETAIL not in screen
+    ))
+    def has_day_palette(_screen):
+        styled = term.screen(styled=True)
+        return day in styled and night not in styled
+
     term.type("/grok-theme day")
     term.key("Enter")
-    term.wait("day palette", lambda _screen: day in term.screen(styled=True))
+    term.wait("day palette replaces night palette", has_day_palette)
     term.type("/new")
     term.key("Enter")
     term.wait("new session retains day palette", lambda screen: (
-        "Reloaded keybindings" not in screen and composer(screen, WIDE) and day in term.screen(styled=True)
+        welcome_menu(screen) and "Reloaded keybindings" not in screen
+        and composer(screen, WIDE) and has_day_palette(screen)
     ))
-    print("PASS default palette after /reload and selected palette after /new")
+    print("PASS palettes and the reloaded Ctrl+E binding")
 
 
 def verify_regular(term):
-    term.wait("installed extension in regular mode", lambda screen: "Grok UI" in screen and composer(screen, WIDE))
-    term.type(PROMPT)
-    term.key("Enter")
-    term.wait("regular-mode tool output", lambda screen: (
-        FINISHED in screen and composer(screen, WIDE) and "Code Mode" in screen and "pty-bash-output" in screen
+    def minimal_prompt(screen, text="", usage="0 / 16.4k"):
+        lines = [line.strip() for line in screen.splitlines() if line.strip()]
+        return (
+            len(lines) >= 2 and lines[-2] == f"❯ {text}".rstrip()
+            and lines[-1].startswith(f"{MODEL} · {usage} · ")
+        )
+
+    screen = term.wait("installed extension with regular-mode prompt and footer", lambda screen: (
+        "Grok UI" in screen and minimal_prompt(screen)
     ))
-    print("PASS installed package discovery and regular-mode tool output")
+    assert not composer(screen, WIDE), screen
+    term.type("/mod")
+    screen = term.wait("inline command hint below the regular prompt", lambda s: (
+        "↑/↓ navigate · enter confirm · esc cancel" in s and re.search(r"(?m)^❯ /model\s+", s)
+    ))
+    assert "Grok UI" in screen and f"{MODEL} · 0 / 16.4k" not in screen, screen
+    term.key("Escape")
+    term.wait("Escape restores just the typed prefix", lambda s: minimal_prompt(s, "/mod"))
+    term.key("C-u")
+    term.type(PROMPT)
+    term.wait("regular-mode prompt retains the CJK draft", lambda screen: minimal_prompt(screen, PROMPT))
+    term.key("Enter")
+    screen = term.wait("regular-mode tool output and updated context usage in the footer", lambda screen: (
+        FINISHED in screen and minimal_prompt(screen, usage="2 / 16.4k")
+        and "Code Mode" in screen and "pty-bash-output" in screen
+    ))
+    assert "sample.txt" in screen and not composer(screen, WIDE), screen
+    print("PASS installed package discovery, minimal prompt and regular-mode tool output with context usage")
 
 
 def executable(name):
@@ -320,11 +518,13 @@ def main():
     if not EXTENSION.is_file():
         raise SystemExit(f"Extension entrypoint is missing: {EXTENSION}")
     with terminal(pi, tmux, EXTENSION) as term:
-        verify_clipped_editor(term)
+        verify_welcome(term)
         verify(term)
         verify_palette(term)
-    with terminal(pi, tmux, None, mode="regular", package=EXTENSION.parents[1]) as term:
+    with terminal(pi, tmux, None, mode="regular", package=PROJECT) as term:
         verify_regular(term)
+    with terminal(pi, tmux, EXTENSION) as term:
+        verify_clipped_editor(term)
 
 
 if __name__ == "__main__":

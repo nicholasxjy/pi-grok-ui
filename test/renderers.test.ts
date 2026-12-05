@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { resolveToolRenderer, terminalText } from "../src/tools.ts";
+import night from "../themes/grok-ui-night.json" with { type: "json" };
 import { context, testTheme } from "./fixtures.ts";
+
+const toolBackgroundTheme = new Theme(night.colors, {
+	...night.colors,
+	toolErrorBg: "#331122",
+	toolSuccessBg: "#112233",
+	toolPendingBg: "#221133",
+}, "truecolor");
 
 const text = (value: string) => ({ type: "text" as const, text: value });
 const plain = (lines: readonly string[]) => lines.map(stripTerminalSequences).join("\n");
@@ -42,12 +51,96 @@ test("read is compact, retains out-of-workspace paths and expands the captured c
 	assert.match(plain(expanded.render(80)), /file contents/);
 });
 
+test("expanded reads number file lines from the Pi offset", () => {
+	const read = renderer("read").result;
+	const value = { content: [text("first\nsecond")], details: {} };
+	const expanded = read(value, { expanded: true, isPartial: false }, testTheme,
+		context({ args: { path: "sample.txt", offset: 9 }, expanded: true }));
+	assert.equal(plain(expanded.render(80)), "  │  9  first\n  │ 10  second");
+	const fromStart = read(value, { expanded: true, isPartial: false }, testTheme,
+		context({ args: { path: "sample.txt" }, expanded: true }));
+	assert.equal(plain(fromStart.render(80)), "  │ 1  first\n  │ 2  second");
+});
+
+test("expanded reads preserve file whitespace at EOF without a phantom final row", () => {
+	const read = renderer("read").result;
+	for (const { contents, lines } of [
+		{ contents: "first  \n\nsecond \n\n", lines: ["1  first  ", "2  ", "3  second ", "4  "] },
+		{ contents: "  \n\n", lines: ["1    ", "2  "] },
+		{ contents: "last  ", lines: ["1  last  "] },
+	]) {
+		const expanded = read({ content: [text(contents)], details: {} }, { expanded: true, isPartial: false },
+			testTheme, context({ args: { path: "sample.txt" }, expanded: true }));
+		assert.equal(plain(expanded.render(80)), lines.map((line) => `  │ ${line}`).join("\n"));
+	}
+});
+
+test("expanded reads leave Pi pagination and truncation notices unnumbered", () => {
+	const read = renderer("read").result;
+	const pageNotice = "[7 more lines in file. Use offset=11 to continue.]";
+	const byteNotice = "[Showing lines 9-10 of 17 (50.0KB limit). Use offset=11 to continue.]";
+	const lineNotice = "[Showing lines 9-10 of 17. Use offset=11 to continue.]";
+	for (const { notice, limit, truncation } of [
+		{ notice: pageNotice, limit: 2 },
+		{ notice: byteNotice, limit: 5, truncation: { truncated: true, outputLines: 2, truncatedBy: "bytes" } },
+		{ notice: lineNotice, truncation: { truncated: true, outputLines: 2, truncatedBy: "lines" } },
+	]) {
+		const value = { content: [text(`first\nsecond\n\n${notice}`)], details: { truncation } };
+		const expanded = read(value, { expanded: true, isPartial: false }, testTheme,
+			context({ args: { path: "sample.txt", offset: 9, limit }, expanded: true }));
+		const lines = ["  │  9  first", "  │ 10  second", "  │ ", `  │ ${notice}`];
+		if (truncation) lines.push("  │ Output truncated by tool");
+		assert.equal(plain(expanded.render(100)), lines.join("\n"));
+	}
+	const zero = read({ content: [text("\n\n[9 more lines in file. Use offset=9 to continue.]")], details: {} },
+		{ expanded: true, isPartial: false }, testTheme, context({ args: { offset: 9, limit: 0 }, expanded: true }));
+	assert.equal(plain(zero.render(100)), "  │ [9 more lines in file. Use offset=9 to continue.]");
+	const carriageReturn = read({ content: [text(`first\rreturned\r\nsecond\n\n${pageNotice}`)], details: {} },
+		{ expanded: true, isPartial: false }, testTheme, context({ args: { offset: 9, limit: 2 }, expanded: true }));
+	assert.equal(plain(carriageReturn.render(100)), `  │  9  first\n  │ returned\n  │ 10  second\n  │ \n  │ ${pageNotice}`);
+	const file = { content: [text(`first\nsecond\n\n${pageNotice}`)], details: {} };
+	const expanded = read(file, { expanded: true, isPartial: false }, testTheme,
+		context({ args: { path: "sample.txt", offset: 9 }, expanded: true }));
+	assert.match(plain(expanded.render(100)), /│ 12  \[7 more lines in file/);
+});
+
+test("local search quotes patterns and shows the glob and directory", () => {
+	for (const name of ["grep", "search"]) {
+		const search = renderer(name).call;
+		const args = { pattern: 'one "two"', glob: "*.ts" };
+		const scoped = search({ ...args, path: "/workspace/src" }, testTheme, context());
+		assert.equal(plain(scoped.render(100)).trim(), '◆ Search "one \\"two\\"" in src (*.ts)');
+		const workspace = search({ ...args, path: "." }, testTheme, context());
+		assert.equal(plain(workspace.render(100)).trim(), '◆ Search "one \\"two\\"" in *.ts');
+		const unfiltered = search({ pattern: "one", path: "." }, testTheme, context());
+		assert.equal(plain(unfiltered.render(100)).trim(), '◆ Search "one" in .');
+	}
+});
+
 test("diff additions and removals use distinct theme tokens", () => {
 	const diff = " 1 before\n-2 removed\n+2 added";
-	const changed = renderer("edit").result({ content: [text("Applied")], details: { diff } },
-		{ expanded: false, isPartial: false }, testTheme, context()).render(70);
-	assert.ok(changed.some((line) => line.includes(testTheme.fg("toolDiffRemoved", "-2 removed"))));
-	assert.ok(changed.some((line) => line.includes(testTheme.fg("toolDiffAdded", "+2 added"))));
+	const [before, removed, added] = renderer("edit").result({ content: [text("Applied")], details: { diff } },
+		{ expanded: false, isPartial: false }, toolBackgroundTheme, context()).render(70);
+	const successBg = toolBackgroundTheme.getBgAnsi("toolSuccessBg");
+	const errorBg = toolBackgroundTheme.getBgAnsi("toolErrorBg");
+	assert.ok(removed.includes(toolBackgroundTheme.getFgAnsi("toolDiffRemoved")));
+	assert.ok(removed.includes(errorBg) && !removed.includes(successBg));
+	assert.ok(added.includes(toolBackgroundTheme.getFgAnsi("toolDiffAdded")));
+	assert.ok(added.includes(successBg) && !added.includes(errorBg));
+	assert.ok(before.includes(toolBackgroundTheme.fg("toolDiffContext", " 1 before")));
+	assert.ok(!before.includes(successBg) && !before.includes(errorBg));
+	assert.deepEqual([stripTerminalSequences(removed).trim(), stripTerminalSequences(added).trim()], ["│ -2 removed", "│ +2 added"]);
+});
+
+test("diff additions and removals retain signs and foreground with empty background tokens", () => {
+	const theme = new Theme(night.colors, { ...night.colors, toolErrorBg: "", toolSuccessBg: "" }, "truecolor");
+	const diff = "-2 removed\n+2 added";
+	const rendered = renderer("edit").result({ content: [text("Applied")], details: { diff } },
+		{ expanded: false, isPartial: false }, theme, context()).render(70);
+	assert.ok(rendered[0].includes(theme.getFgAnsi("toolDiffRemoved")));
+	assert.ok(rendered[1].includes(theme.getFgAnsi("toolDiffAdded")));
+	assert.doesNotMatch(rendered.join("\n"), /\x1b\[48;/);
+	assert.deepEqual(rendered.map((line) => stripTerminalSequences(line).trim()), ["│ -2 removed", "│ +2 added"]);
 });
 
 test("Codemode surfaces live child states and keeps error details and script output on expansion", () => {
@@ -83,6 +176,9 @@ test("tool errors remain visible and terminal controls do not enter the transcri
 	assert.ok(shown.includes("failed") && shown.includes("中文"));
 	assert.doesNotMatch(shown, /52;c|example/);
 	assert.equal(terminalText("a\u009bb\u0000c"), "abc");
+	const expanded = read.result({ content: [text("failed\npermission denied")], details: {} },
+		{ expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true }));
+	assert.equal(plain(expanded.render(50)), "  │ failed\n  │ permission denied");
 });
 
 test("custom interactive renderers are retained and unregistered MCP calls still have UI", () => {
@@ -102,16 +198,25 @@ test("shell summaries keep word boundaries and previews keep the latest progress
 	const command = call.render(80)[1];
 	assert.ok(command.includes(testTheme.fg("success", "│")));
 	assert.ok(command.includes(testTheme.fg("mdCode", "$ ls -la")));
+	const failedCall = bash.call({ command: "ls -la" }, testTheme, context({ isError: true }));
+	assert.equal(plain(failedCall.render(80)).split("\n")[0].trim(), "× Ran ls");
+	const pendingCall = bash.call({ command: "ls -la" }, testTheme, context({ isPartial: true }));
+	assert.equal(plain(pendingCall.render(80)).split("\n")[0].trim(), "◇ Run ls");
 	const value = { content: [text("setup\n".repeat(1500)), text("FAILED: deadline exceeded\nCommand exited with code 1\n")], details: {} };
-	const shown = bash.result(value, { expanded: false, isPartial: false }, testTheme, context({ isError: true }));
+	const shown = bash.result(value, { expanded: false, isPartial: false }, toolBackgroundTheme, context({ isError: true }));
 	assert.match(plain(shown.render(70)), /FAILED: deadline exceeded/);
-	assert.ok(shown.render(70).every((line) => visibleWidth(line) === 70
-		&& line.includes(testTheme.getBgAnsi("toolErrorBg"))));
+	const neutral = toolBackgroundTheme.getBgAnsi("toolPendingBg");
+	assert.ok(shown.render(70).every((line) => visibleWidth(line) === 70 && line.includes(neutral)
+		&& line.includes(toolBackgroundTheme.fg("error", "│")) && !line.includes(toolBackgroundTheme.getBgAnsi("toolErrorBg"))));
 	assert.match(plain(shown.render(70)), /Command exited with code 1/);
+	const success = bash.result({ content: [text("completed")], details: {} }, { expanded: false, isPartial: false },
+		toolBackgroundTheme, context()).render(70)[0];
+	assert.ok(success.includes(neutral) && success.includes(toolBackgroundTheme.fg("success", "│"))
+		&& !success.includes(toolBackgroundTheme.getBgAnsi("toolSuccessBg")));
 	const progress = bash.result({ content: [text(`${"setup\n".repeat(1500)}Progress at 98%`)], details: {} },
-		{ expanded: false, isPartial: true }, testTheme, context({ isPartial: true }));
+		{ expanded: false, isPartial: true }, toolBackgroundTheme, context({ isPartial: true }));
 	assert.match(plain(progress.render(70)), /Progress at 98%/);
-	assert.ok(progress.render(70).every((line) => line.includes(testTheme.getBgAnsi("toolPendingBg"))));
+	assert.ok(progress.render(70).every((line) => line.includes(toolBackgroundTheme.getBgAnsi("toolPendingBg"))));
 });
 
 test("image placeholder warnings survive the collapsed read view", () => {
@@ -120,6 +225,9 @@ test("image placeholder warnings survive the collapsed read view", () => {
 	const result = read.result({ content, details: { imageUnsupportedByModel: "Text-only model" } },
 		{ expanded: false, isPartial: false }, testTheme, context());
 	assert.match(plain(result.render(70)), /Text-only model received an image placeholder/);
+	const expanded = read.result({ content, details: { imageUnsupportedByModel: "Text-only model" } },
+		{ expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
+	assert.equal(plain(expanded.render(70)), "  │ [image placeholder]\n  │ Text-only model received an image placeholder");
 });
 
 test("an expanded live Codemode call is bounded and reveals earlier calls upon completion", () => {

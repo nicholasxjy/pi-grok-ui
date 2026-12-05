@@ -1,0 +1,255 @@
+import { open } from "node:fs/promises";
+import { join } from "node:path";
+import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
+import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { singleLine } from "./tools.ts";
+
+// Braille silhouettes as displayed by the full and compact Grok welcome screens.
+const LOGO = [
+	"⠀⠀⠀⠀⠀⠀⣀⣀⡀⠀⠀⠀⢀⠄", "⠀⠀⠀⣠⣾⠿⠛⠛⠛⠛⢀⡴⠁⠀", "⠀⠀⣼⡟⠁⠀⠀⠀⢀⡴⠻⣿⡀⠀", "⠀⠀⣿⡇⠀⠀⠀⠔⠁⠀⠀⣿⡇⠀",
+	"⠀⠀⢹⣷⠀⠀⠀⠀⠀⢀⣴⡿⠀⠀", "⠀⢀⠞⠁⠠⢶⣶⣶⣶⠿⠋⠀⠀⠀", "⠐⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+];
+const SMALL_LOGO = ["⠀⠀⠀⣀⣤⣤⣀⠀⠀⡠", "⠀⢀⡾⠋⠁⠀⢁⢴⡎⠀", "⠀⢸⡇⠀⠀⠐⠁⢀⣿⠀", "⠀⢈⠗⢀⣀⣀⣠⡾⠃⠀", "⠐⠁⠀⠈⠉⠉⠉⠀⠀⠀"];
+const ACTIONS = [
+	{ label: "Resume session", command: "/resume", binding: "app.session.resume" },
+	{ label: "Select model", command: "/model", binding: "app.model.select" },
+	{ label: "Changelog", command: "/changelog" },
+	{ label: "Quit", command: "/quit", binding: "app.exit" },
+] as const;
+
+const TIPS = ["Type / to browse commands", "Type @ to find a file", "Use /hotkeys to see all shortcuts"];
+
+// Some packaged Pi builds omit release notes. Keep the card useful in those builds.
+async function releaseNotes(): Promise<string[]> {
+	try {
+		const file = await open(join(getPackageDir(), "CHANGELOG.md"));
+		try {
+			const { buffer, bytesRead } = await file.read({ length: 16384 });
+			const notes: string[] = [];
+			let currentVersion = false;
+			for (const line of buffer.toString("utf8", 0, bytesRead).split("\n").slice(0, -1)) {
+				if (line.startsWith("## ")) currentVersion = line.startsWith(`## [${VERSION}]`) || line === `## ${VERSION}`;
+				if (!currentVersion || !line.startsWith("- ")) continue;
+				const title = line.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\*\*|`/g, "");
+				notes.push(singleLine(title));
+				if (notes.length === 3) break;
+			}
+			return notes;
+		} finally { await file.close(); }
+	} catch { return []; }
+}
+
+let loadedNotes: Promise<string[]> | undefined;
+
+type Action = (typeof ACTIONS)[number];
+type Hit = { x: number; y: number; width: number; action: Action };
+
+export function aligned(left: string, right: string, width: number): string {
+	if (width < 1) return "";
+	const end = truncateToWidth(right, width);
+	const leftWidth = width - visibleWidth(end);
+	const start = truncateToWidth(left, Math.max(0, leftWidth - (end ? 1 : 0)));
+	return start + " ".repeat(leftWidth - visibleWidth(start)) + end;
+}
+
+interface HeaderData {
+	location(): { branch: string; directory: string };
+	usage(): string;
+	model(): string;
+	keys(): Pick<KeybindingsManager, "getKeys" | "matches"> | undefined;
+	canNavigate(): boolean;
+	open(command: string): void;
+}
+
+export class SessionHeader implements Component {
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly data: HeaderData;
+	private welcome: boolean;
+	private regularCard: boolean;
+	private rendered = false;
+	private notes: string[] = [];
+	private selected = -1;
+	private hits: Hit[] = [];
+	private cacheKey = "";
+	private rows: string[] = [];
+
+	constructor(tui: TUI, theme: Theme, data: HeaderData, welcome: boolean) {
+		this.tui = tui;
+		this.theme = theme;
+		this.data = data;
+		this.welcome = welcome;
+		this.regularCard = welcome;
+		if (welcome && tui.mode === "fullscreen") {
+			void (loadedNotes ??= releaseNotes()).then(notes => {
+				this.notes = notes;
+				this.invalidate();
+				tui.requestRender();
+			});
+		}
+	}
+
+	get isWelcome() { return this.welcome; }
+
+	setWelcome(show: boolean) {
+		if (this.welcome === show) return;
+		if (!show && !this.rendered) this.regularCard = false;
+		this.welcome = show;
+		this.selected = -1;
+		this.tui.requestRender();
+	}
+
+	handleWelcomeInput(data: string): boolean {
+		const keys = this.data.keys();
+		if (!this.welcome || !keys || !this.hits.length || !this.data.canNavigate()) return false;
+		const forward = keys.matches(data, "tui.select.down");
+		const backward = keys.matches(data, "tui.select.up");
+		if (forward || backward || (this.selected >= 0 && keys.matches(data, "tui.select.confirm"))) {
+			const visible = this.visibleActions();
+			if (!visible.length) return false;
+			const current = visible.indexOf(this.selected);
+			if (forward) this.selected = visible[(current + 1) % visible.length];
+			else if (backward) this.selected = visible[current <= 0 ? visible.length - 1 : current - 1];
+			else if (current >= 0) this.open(ACTIONS[this.selected]);
+			else return false;
+		} else if (this.selected >= 0 && keys.matches(data, "tui.select.cancel")) this.selected = -1;
+		else return false;
+		this.tui.requestRender();
+		return true;
+	}
+
+	private visibleActions(): number[] {
+		const { tui } = this;
+		if (!("getScreenLines" in tui) || typeof tui.getScreenLines !== "function") return this.hits.map(hit => ACTIONS.indexOf(hit.action));
+		const plain = (s: string) => stripTerminalSequences(s).trimEnd();
+		const screen = new Set((tui.getScreenLines() as string[]).map(plain));
+		return this.hits.filter(hit => screen.has(plain(this.rows[hit.y]))).map(hit => ACTIONS.indexOf(hit.action));
+	}
+
+	private open(action: Action) {
+		this.selected = -1;
+		if (action.command === "/changelog") this.setWelcome(false);
+		this.data.open(action.command);
+	}
+
+	handleMouse(event: TuiMouseEvent) {
+		const hit = this.hits.find(({ x, y, width }) => event.y === y && event.x >= x && event.x < x + width);
+		if (!hit || !this.data.canNavigate() || (event.type !== "move" && event.button !== "left")) return undefined;
+		if (event.type === "click") this.open(hit.action);
+		else if (event.type === "move" || event.type === "press") this.selected = ACTIONS.indexOf(hit.action);
+		return { handled: true, render: true };
+	}
+
+	invalidate() { this.cacheKey = ""; }
+
+	private get title(): string {
+		return this.theme.bold("Pi · Grok UI") + this.theme.fg("muted", `  ${VERSION}`);
+	}
+
+	private renderRegular(width: number, directory: string, model: string) {
+		if (!this.regularCard) {
+			this.rows.push(this.theme.fg("muted", truncateToWidth(directory, width, "…")));
+			return;
+		}
+		if (width < 12) {
+			this.rows.push(truncateToWidth(this.title, width));
+			return;
+		}
+		const inside = width - 2;
+		const edge = this.theme.fg("borderMuted", "│");
+		const row = (s: string) => edge + truncateToWidth(s, inside, "…", true) + edge;
+		this.rows.push(this.theme.fg("borderMuted", `╭${"─".repeat(inside)}╮`), row(""));
+		for (const logo of SMALL_LOGO) {
+			const offset = Math.floor((inside - visibleWidth(logo)) / 2);
+			this.rows.push(row(" ".repeat(Math.max(0, offset)) + this.theme.fg("muted", logo)));
+		}
+		this.rows.push(row(""), row(" " + this.title), row(" " + this.theme.fg("muted", directory)),
+			row(" Model · " + model), row(" /hotkeys for shortcuts"), row(""),
+			this.theme.fg("borderMuted", `╰${"─".repeat(inside)}╯`));
+	}
+
+	private menuRow(index: number, x: number, width: number, hint: string) {
+		const action = ACTIONS[index];
+		this.hits.push({ x, y: this.rows.length, width, action });
+		const content = aligned(this.theme.bold(action.label), this.theme.fg("muted", hint), width);
+		if (this.selected !== index) return content;
+		if (this.theme.getBgAnsi("selectedBg") === "\x1b[49m") {
+			return aligned(this.theme.bold(`❯ ${action.label}`), this.theme.fg("muted", hint), width);
+		}
+		return this.theme.bg("selectedBg", content);
+	}
+
+	private renderWide(width: number, height: number, hints: string[], info: string[]) {
+		const boxWidth = Math.min(width - 6, 120);
+		const boxX = Math.floor((width - boxWidth) / 2);
+		const labelInset = 2 + visibleWidth(LOGO[0]) + 3;
+		const menuX = boxX + 1 + labelInset;
+		const menuWidth = boxWidth - labelInset - 4;
+		const margin = " ".repeat(boxX);
+		const edge = this.theme.fg("borderMuted", "│");
+		const row = (s: string) => margin + edge + truncateToWidth(s, boxWidth - 2, "…", true) + edge;
+		const border = (left: string, right: string) => margin + this.theme.fg("borderMuted", left + "─".repeat(boxWidth - 2) + right);
+		for (let i = 0; i < Math.floor((height - 24) / 3); i++) this.rows.push("");
+		this.rows.push(border("╭", "╮"), row(""));
+		const text = [this.title, "", ...info];
+		for (let i = 0; i < LOGO.length; i++) {
+			this.rows.push(row("  " + this.theme.fg("muted", LOGO[i]) + "   " + truncateToWidth(text[i] ?? "", menuWidth, "…")));
+		}
+		this.rows.push(row(""));
+		for (const [i, hint] of hints.entries()) this.rows.push(row(" ".repeat(labelInset) + this.menuRow(i, menuX, menuWidth, hint)));
+		this.rows.push(row(""), border("╰", "╯"));
+	}
+
+	private renderStacked(width: number, height: number, room: number, hints: string[], info: string[]) {
+		const menuWidth = Math.min(room, 50);
+		const menuX = Math.floor((width - menuWidth) / 2);
+		const pad = " ".repeat(menuX);
+		const logo = height >= 32 ? LOGO : height >= 23 ? SMALL_LOGO : [];
+		const showInfo = height >= 26;
+		const spare = height - 10 - logo.length - ACTIONS.length - (showInfo ? info.length + 1 : 0);
+		for (let i = 0; i < Math.floor(spare / 3); i++) this.rows.push("");
+		for (const line of logo) this.rows.push(" ".repeat(Math.floor((width - visibleWidth(line)) / 2)) + this.theme.fg("muted", line));
+		this.rows.push("");
+		for (const [i, hint] of hints.entries()) this.rows.push(pad + this.menuRow(i, menuX, menuWidth, hint));
+		if (showInfo) this.rows.push("", ...info.map(line => pad + truncateToWidth(line, menuWidth, "…")));
+	}
+
+	render(width: number): string[] {
+		const height = this.tui.terminal.rows;
+		const { branch, directory } = this.data.location();
+		const usage = this.data.usage();
+		const model = this.data.model();
+		const keys = this.data.keys();
+		const hints = ACTIONS.map(action => ("binding" in action && keys?.getKeys(action.binding)[0]) || action.command);
+		const cacheKey = JSON.stringify([width, height, this.welcome, this.selected, branch, directory, usage, model, hints]);
+		if (cacheKey === this.cacheKey) return this.rows;
+		this.cacheKey = cacheKey;
+		this.hits = [];
+		const rows: string[] = [];
+		this.rows = rows;
+		if (width < 1) return rows;
+		this.rendered = true;
+		const theme = this.theme;
+		if (this.tui.mode === "regular") {
+			this.renderRegular(width, [branch, directory].filter(Boolean).join(" "), model);
+			return rows;
+		}
+		const inset = width >= 40 ? 2 : width >= 12 ? 1 : 0;
+		const pad = " ".repeat(inset);
+		const room = width - 2 * inset;
+		const prefix = branch ? (this.welcome ? " " : "") + branch + " " : "";
+		const location = theme.fg("muted", prefix + directory);
+		if (height >= 14) rows.push("");
+		rows.push(pad + aligned(location, this.welcome ? "" : theme.fg("muted", usage), room));
+		if (!this.welcome || height < 14 || width < 16) return rows;
+
+		const items = this.notes.length ? this.notes : TIPS;
+		const info = [this.notes.length ? "Changelog" : "Shortcuts", "", ...items.map(item => `• ${item}`)]
+			.map(line => theme.fg("muted", line));
+		if (width >= 90 && height >= 26) this.renderWide(width, height, hints, info);
+		else this.renderStacked(width, height, room, hints, info);
+		return rows;
+	}
+}
