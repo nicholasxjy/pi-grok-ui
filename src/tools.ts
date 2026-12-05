@@ -26,6 +26,7 @@ type HeaderSpan = {
 	color?: ThemeColor;
 	hex?: string;
 	bold?: boolean;
+	shell?: "bash" | "powershell";
 };
 type Block = {
 	text: string;
@@ -225,12 +226,15 @@ function drawHeadTail(
 
 function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: string, fullscreen: boolean): string[] {
 	if (row.header) {
-		const rendered = row.header.map((span) =>
-			span.hex
+		const room = width - visibleWidth(rail);
+		if (room < 1) return [];
+		const rendered = row.header.map((span) => {
+			if (span.shell) return highlightCommand(span.text, span.shell, theme);
+			return span.hex
 				? fgSlot(theme, span.hex, span.color ?? "toolTitle", span.text, { bold: span.bold })
-				: theme.style(span.text, { fg: span.color ?? "toolTitle", bold: span.bold }),
-		).join("");
-		return [truncateToWidth(rendered, width)];
+				: theme.style(span.text, { fg: span.color ?? "toolTitle", bold: span.bold });
+		}).join("");
+		return [rail + truncateToWidth(rendered, room)];
 	}
 	const room = width - visibleWidth(rail);
 	if (room < 1) return [];
@@ -379,7 +383,9 @@ class ToolRows implements Component {
 function headerEqual(a?: readonly HeaderSpan[], b?: readonly HeaderSpan[]): boolean {
 	if (a === b) return true;
 	if (!a || !b || a.length !== b.length) return false;
-	return a.every((s, i) => s.text === b[i].text && s.color === b[i].color && s.hex === b[i].hex && s.bold === b[i].bold);
+	return a.every((s, i) =>
+		s.text === b[i].text && s.color === b[i].color && s.hex === b[i].hex && s.bold === b[i].bold && s.shell === b[i].shell,
+	);
 }
 
 function rows(
@@ -607,15 +613,40 @@ const CALL_STATUS: ReadonlyMap<string, readonly [string, ThemeColor]> = new Map(
 	["cancelled", ["⊘", "dim"]], ["ok", ["✓", "toolOutput"]],
 ]);
 
-function childHeadline(name: string, raw: unknown, cwd: string): string {
-	let args = raw;
+type ChildHeadline = {
+	verb: string;
+	rest: string;
+	shell?: "bash" | "powershell";
+	command?: string;
+};
+
+function stripShellSummary(rawCommand: string): string {
+	const stripped = scriptHeader(rawCommand.replace(/^(?:[ \t]*\r?\n)+/, ""), false).rest;
+	return singleLine(stripped);
+}
+
+function childHeadline(name: string, raw: unknown, cwd: string): ChildHeadline {
+	const isShell = shellTools.has(name);
+	const shell: "bash" | "powershell" | undefined = isShell ? (name === "powershell" ? "powershell" : "bash") : undefined;
+	if (typeof raw === "string" && raw && !raw.trimStart().startsWith("{")) {
+		if (isShell) {
+			return { verb: "Shell", rest: "", shell, command: stripShellSummary(raw) };
+		}
+		return { verb: name, rest: ` · ${singleLine(raw)}` };
+	}
+	let parsed = raw;
 	if (typeof raw === "string" && raw) {
 		// Pi persists a bounded JSON preview that can end in the middle of a value.
-		if (!raw.trimStart().startsWith("{")) return `${name} · ${singleLine(raw)}`;
-		args = parseStreamingJson(raw.slice(0, PREVIEW_CHARS));
+		parsed = parseStreamingJson(raw.slice(0, PREVIEW_CHARS));
 	}
-	const summary = headline(name, fields(args), cwd).text;
-	return shellTools.has(name) ? `Shell · ${summary}` : summary;
+	const argFields = fields(parsed);
+	if (isShell) {
+		return { verb: "Shell", rest: "", shell, command: stripShellSummary(string(argFields.command)) };
+	}
+	const info = headline(name, argFields, cwd);
+	const text = singleLine(info.text);
+	const verb = info.verb || text.split(" ", 1)[0];
+	return { verb, rest: text.slice(verb.length) };
 }
 
 function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, cwd: string, background?: ThemeBg): Block[] {
@@ -638,8 +669,25 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, c
 		const time = number(call.durationMs);
 		const cost = number(call.cost);
 		const suffix = [time === undefined ? "" : duration(time), cost ? `$${cost.toPrecision(2)}` : ""].filter(Boolean).join(" · ");
-		const summary = singleLine(childHeadline(name, call.args, cwd));
-		blocks.push(block([`${marker} ${summary}`, suffix].filter(Boolean).join("  "), color, { rail: "borderMuted", lines: 1 }));
+		const info = childHeadline(name, call.args, cwd);
+		const spans: HeaderSpan[] = [
+			{ text: `${marker} `, color },
+			{ text: info.verb, color, bold: true },
+		];
+		if (info.command) {
+			spans.push({ text: " · ", color });
+			spans.push(
+				info.shell && color !== "dim"
+					? { text: info.command, color, shell: info.shell }
+					: { text: info.command, color },
+			);
+		} else if (info.rest) {
+			spans.push({ text: info.rest, color });
+		}
+		if (suffix) {
+			spans.push({ text: `  ${suffix}`, color });
+		}
+		blocks.push(block(spans.map((span) => span.text).join(""), color, { header: spans, rail: "borderMuted", lines: 1 }));
 		if (expanded && call.args) {
 			const args = typeof call.args === "string" ? call.args : JSON.stringify(call.args);
 			blocks.push(preview(args, "muted"));

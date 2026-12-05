@@ -377,13 +377,26 @@ test("Codemode surfaces live child states and keeps error details and script out
 	};
 	const value = { content: [text("Script failed\nWall time 1.3 seconds\nOutput:\n"), text("script output")], details };
 	const partial = code.result(value, { expanded: false, isPartial: true }, testTheme, context({ isPartial: true }));
-	assert.match(plain(partial.render(80)), /✓ Read ok\.txt.*4ms/);
-	assert.match(plain(partial.render(80)), /… Search/);
-	assert.match(plain(partial.render(80)), /⊘ Shell/);
-	assert.match(plain(partial.render(80)), /× Write/);
-	assert.doesNotMatch(plain(partial.render(80)), /\{"path"/);
-	assert.doesNotMatch(plain(partial.render(80)), /child failed|script output/);
-	assertDefaultBackground(partial.render(80));
+	const partialRows = partial.render(80);
+	assert.match(plain(partialRows), /✓ Read ok\.txt.*4ms/);
+	assert.match(plain(partialRows), /… Search/);
+	assert.match(plain(partialRows), /⊘ Shell/);
+	assert.doesNotMatch(plain(partialRows), /shell command/);
+	assert.match(plain(partialRows), /× Write/);
+	const [, readRow, searchRow, bashRow, writeRow] = partialRows;
+	assertStyle(readRow, "✓", { fg: testTheme.getFgAnsi("toolOutput"), bold: false });
+	assertStyle(readRow, "Read", { fg: testTheme.getFgAnsi("toolOutput"), bold: true });
+	assertStyle(readRow, "ok.txt", { fg: testTheme.getFgAnsi("toolOutput"), bold: false });
+	assertStyle(readRow, "4ms", { fg: testTheme.getFgAnsi("toolOutput"), bold: false });
+	assertStyle(searchRow, "…", { fg: testTheme.getFgAnsi("accent"), bold: false });
+	assertStyle(searchRow, "Search", { fg: testTheme.getFgAnsi("accent"), bold: true });
+	assertStyle(bashRow, "⊘", { fg: testTheme.getFgAnsi("dim"), bold: false });
+	assertStyle(bashRow, "Shell", { fg: testTheme.getFgAnsi("dim"), bold: true });
+	assertStyle(writeRow, "×", { fg: testTheme.getFgAnsi("error"), bold: false });
+	assertStyle(writeRow, "Write", { fg: testTheme.getFgAnsi("error"), bold: true });
+	assert.doesNotMatch(plain(partialRows), /\{"path"/);
+	assert.doesNotMatch(plain(partialRows), /child failed|script output/);
+	assertDefaultBackground(partialRows);
 	const final = code.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true, lastComponent: partial }));
 	const output = final.render(80).filter((line) => /child failed|script output/.test(plain([line])));
 	assert.deepEqual(visible(output), [`${gutter}child failed`, `${gutter}script output`]);
@@ -556,11 +569,104 @@ test("Codemode summarizes annotated scripts and nested tool arguments from saved
 	const view = (expanded: boolean) => {
 		const lines = code.result({ content: [], details }, { expanded, isPartial: false }, testTheme, context({ expanded })).render(80);
 		assertDefaultBackground(lines);
-		return plain(lines);
+		return { lines, text: plain(lines) };
 	};
-	assert.match(view(false), /✓ Write notes\.md\n.*… Search "release" in src\n.*✓ models\.classify · local\/demo/);
-	assert.doesNotMatch(view(false), /truncated/);
-	assert.match(view(true), /\{"path":"notes\.md","content":"truncated\.\.\./);
+	const collapsed = view(false);
+	assert.match(collapsed.text, /✓ Write notes\.md\n.*… Search "release" in src\n.*✓ models\.classify · local\/demo/);
+	assert.doesNotMatch(collapsed.text, /truncated/);
+	const [, writeLine, searchLine, customLine] = collapsed.lines;
+	assertStyle(writeLine, "Write", { fg: testTheme.getFgAnsi("toolOutput"), bold: true });
+	assertStyle(writeLine, "notes.md", { fg: testTheme.getFgAnsi("toolOutput"), bold: false });
+	assertStyle(searchLine, "Search", { fg: testTheme.getFgAnsi("accent"), bold: true });
+	assertStyle(customLine, "models.classify", { fg: testTheme.getFgAnsi("toolOutput"), bold: true });
+	assertStyle(customLine, "· local/demo", { fg: testTheme.getFgAnsi("toolOutput"), bold: false });
+	assert.match(view(true).text, /\{"path":"notes\.md","content":"truncated\.\.\./);
+});
+
+test("Codemode shell child calls display highlighted commands without summaries", () => {
+	const unsafe = "\x1b]52;c;hidden-command\x07\x1b[31m";
+	const details = {
+		calls: [
+			{
+				name: "bash",
+				status: "ok",
+				args: {
+					description: "隐蔽摘要",
+					summary: "legacy summary",
+					command: `\n# Summary: 头部摘要\nrg --context 2 'needle' sample.txt${unsafe}`,
+				},
+				durationMs: 12,
+			},
+			{
+				name: "powershell",
+				status: "running",
+				args: {
+					description: "pwsh summary",
+					command: 'Select-String -Context 2 "needle" sample.txt',
+				},
+			},
+			{
+				name: "bash",
+				status: "ok",
+				args: {
+					description: "只有摘要",
+					command: "# Summary: only summary",
+				},
+			},
+			{
+				name: "bash",
+				status: "ok",
+				args: '{"command":"# Summary: streaming\\ngit status --short',
+			},
+			{
+				name: "bash",
+				status: "cancelled",
+				args: {
+					description: "cancelled summary",
+					command: "git status --short",
+				},
+			},
+		],
+	};
+
+	for (const fullscreen of [true, false]) {
+		const code = renderer("codemode", () => fullscreen);
+		const rows = code.result({ content: [], details }, { expanded: false, isPartial: false }, testTheme, context()).render(120);
+		assertDefaultBackground(rows);
+		assert.doesNotMatch(rows.join("\n"), /hidden-command|\x1b\[31m|\x1b\]|隐蔽摘要|legacy summary|头部摘要|pwsh summary|只有摘要|only summary|streaming|cancelled summary/);
+		const prefix = fullscreen ? gutter : "  │ ";
+		const body = fullscreen ? rows.slice(1) : rows;
+		assert.deepEqual(visible(body), [
+			`${prefix}✓ Shell · rg --context 2 'needle' sample.txt  12ms`,
+			`${prefix}… Shell · Select-String -Context 2 "needle" sample.txt`,
+			`${prefix}✓ Shell`,
+			`${prefix}✓ Shell · git status --short`,
+			`${prefix}⊘ Shell · git status --short`,
+		]);
+		const [bashRow, pwshRow, summaryOnlyRow, , cancelledRow] = body;
+		assertStyle(bashRow, "Shell", { fg: testTheme.getFgAnsi("toolOutput"), bold: true });
+		assertStyle(bashRow, "rg", { fg: testTheme.getFgAnsi("syntaxFunction"), bold: false });
+		assertStyle(bashRow, "--", { fg: testTheme.getFgAnsi("syntaxOperator") });
+		assertStyle(bashRow, "context", { fg: testTheme.getFgAnsi("warning") });
+		assertStyle(bashRow, "needle", { fg: testTheme.getFgAnsi("syntaxString") });
+		assertStyle(bashRow, "12ms", { fg: testTheme.getFgAnsi("toolOutput"), bold: false });
+
+		assertStyle(pwshRow, "Shell", { fg: testTheme.getFgAnsi("accent"), bold: true });
+		assertStyle(pwshRow, "Select-String", { fg: testTheme.getFgAnsi("syntaxFunction") });
+		assertStyle(pwshRow, "Context", { fg: testTheme.getFgAnsi("warning") });
+		assertStyle(pwshRow, "needle", { fg: testTheme.getFgAnsi("syntaxString") });
+
+		assertStyle(summaryOnlyRow, "Shell", { fg: testTheme.getFgAnsi("toolOutput"), bold: true });
+
+		assertStyle(cancelledRow, "Shell", { fg: testTheme.getFgAnsi("dim"), bold: true });
+		assertStyle(cancelledRow, "git status --short", { fg: testTheme.getFgAnsi("dim"), bold: false });
+
+		const narrow = code.result({ content: [], details }, { expanded: false, isPartial: false }, testTheme, context()).render(30);
+		assertDefaultBackground(narrow);
+		for (const line of narrow) {
+			assert.ok(visibleWidth(line) <= 30, `narrow line exceeds width: ${JSON.stringify(line)}`);
+		}
+	}
 });
 
 test("image placeholder warnings survive the collapsed read view", () => {
