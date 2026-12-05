@@ -144,7 +144,14 @@ export default function (pi) {
           ? calls[index + 1]
           : undefined;
       const finished = index === calls.length - 1 && !last.isError;
-      const text = finished ? "PTY fixture finished" : `Unexpected fixture input: ${userText}`;
+      const stickyMatch = last?.role === "user" && userText.startsWith("PTY sticky ")
+        ? userText.split("\n")[0].slice("PTY sticky ".length).trim()
+        : undefined;
+      const text = stickyMatch
+        ? Array.from({ length: 55 }, (_, i) => `sticky-${stickyMatch}-line-${String(i + 1).padStart(2, "0")}`).join("\n\n")
+        : finished
+          ? "PTY fixture finished"
+          : `Unexpected fixture input: ${userText}`;
       const message = {
         role: "assistant",
         content: [],

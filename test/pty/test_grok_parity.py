@@ -522,10 +522,82 @@ def verify_reasoning(pi_bin: str):
         assert_cells(wk_cells, fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="worked for")
 
 
+def verify_sticky_prompt(pi_bin: str):
+    with PiPtySession(pi_bin) as s:
+        s.wait("sticky welcome", lambda t: "Resume session" in t.text())
+
+        # Turn 1: long reply forces auto-scroll past prompt 1 -> sticky header pinned at rows 0..2
+        s.send(b"PTY sticky one\r")
+        s.wait("sticky one finished", lambda t: "sticky-one-line-55" in t.text())
+
+        def assert_sticky_band(theme_name: str, row1_text: str, *, row2_text: str | None = None, row2_suffix: str | None = None):
+            ref = GROK_REF[theme_name]
+            bg = ref["bg_base"]
+            band_bg = ref["bg_light"]
+            # Top vpad row (row 0)
+            assert_cells(s.term.grid[0][:2], bg=bg, label=f"{theme_name} sticky top margin")
+            assert_cells(s.term.grid[0][2:98], bg=band_bg, label=f"{theme_name} sticky top vpad")
+            # Content row 1: ❯ + prompt text
+            r1, c1, chev_cells = s.term.find_span(f"❯ {row1_text}", row=1)
+            assert r1 == 1 and c1 == 5, f"sticky row1 col={c1}"
+            assert_cells(s.term.grid[1][:2], bg=bg, label=f"{theme_name} sticky row1 outer margin")
+            assert_cells(s.term.grid[1][2:5], bg=band_bg, label=f"{theme_name} sticky row1 inner pad")
+            assert_cells(chev_cells[:1], fg=ref["accent"], bg=band_bg, label=f"{theme_name} sticky chevron")
+            assert_cells(chev_cells[2:], fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky text")
+            if row2_text is not None:
+                _, c2, r2_cells = s.term.find_span(row2_text, row=2)
+                assert c2 == 5, f"sticky row2 col={c2}"
+                assert_cells(r2_cells, fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky row2 text")
+                if row2_suffix is not None:
+                    _, _, suf_cells = s.term.find_span(row2_suffix, row=2)
+                    assert_cells(suf_cells, fg=ref["muted"], bg=band_bg, label=f"{theme_name} sticky row2 suffix")
+                bot = 3
+            else:
+                bot = 2
+            assert_cells(s.term.grid[bot][:2], bg=bg, label=f"{theme_name} sticky bottom margin")
+            assert_cells(s.term.grid[bot][2:98], bg=band_bg, label=f"{theme_name} sticky bottom vpad")
+
+        assert_sticky_band("night", "PTY sticky one")
+
+        # Click sticky header at (x=10, y=1) -> 1-based SGR (11, 2) -> jumps back to prompt 1
+        s.send(b"\x1b[<0;11;2M\x1b[<0;11;2m")
+        s.wait("jumped to prompt one", lambda t: "sticky-one-line-01" in t.text() and "sticky-one-line-55" not in t.text())
+        # Prompt 1 must appear once without sticky duplication
+        prompt_rows = [r for r, line in enumerate(s.term.lines()) if "❯ PTY sticky one" in line]
+        assert len(prompt_rows) == 1, f"Expected single prompt row after jump, got {prompt_rows}:\n{s.term.text()}"
+
+        # Click native "Jump to latest message" indicator -> restores follow-end and pins prompt 1 again
+        r_jump, c_jump, _ = s.term.find_span("Jump to latest message")
+        s.send(f"\x1b[<0;{c_jump + 1};{r_jump + 1}M\x1b[<0;{c_jump + 1};{r_jump + 1}m".encode("ascii"))
+        s.wait("returned to bottom", lambda t: "sticky-one-line-55" in t.text())
+
+        # Turn 2: prompt 2 becomes active sticky header
+        s.send(b"PTY sticky two")
+        s.wait("sticky two typed", lambda t: "PTY sticky two" in t.text())
+        s.send(b"\r")
+        s.wait("sticky two finished", lambda t: "sticky-two-line-55" in t.text())
+        assert_sticky_band("night", "PTY sticky two")
+
+        # Switch to Day theme while scrolled down -> sticky header updates to Grok Day colors
+        s.send(b"/grok-theme grokday")
+        s.wait("day typed for sticky", lambda t: "/grok-theme grokday" in t.text())
+        s.send(b"\r")
+        s.wait("day applied for sticky", lambda t: t.grid[0][0][2] == GROK_REF["day"]["bg_base"])
+        assert_sticky_band("day", "PTY sticky two")
+
+        # Turn 3: 4-line prompt collapses to 2 lines with (+2 lines) suffix in muted on bg_light
+        s.send(b"PTY sticky multi  \x0aline-two  \x0aline-three  \x0aline-four")
+        s.wait("multiline sticky typed", lambda t: "line-four" in t.text())
+        s.send(b"\r")
+        s.wait("sticky multi finished", lambda t: "sticky-multi-line-55" in t.text())
+        assert_sticky_band("day", "PTY sticky multi", row2_text="line-two", row2_suffix="(+2 lines)")
+
+
 def main():
     pi_bin = os.path.abspath(shutil.which(os.environ.get("PI_BIN", "pi")) or str(PROJECT / "node_modules/.bin/pi"))
     verify_tools_and_slash(pi_bin)
     verify_reasoning(pi_bin)
+    verify_sticky_prompt(pi_bin)
     print("PASS grok 1.0.104 cell-level RGB/SGR/column parity for groknight and grokday")
 
 

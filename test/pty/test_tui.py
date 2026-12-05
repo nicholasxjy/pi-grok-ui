@@ -504,9 +504,15 @@ def verify_palette(term):
     ))
     assert_footer_shortcuts(screen, WIDE, (*SHORTCUTS[:2], "Ctrl+E:tools", SHORTCUTS[3]), usage="2 / 16.4k")
     term.key("C-e")
-    term.wait("Ctrl+E expands the restored tools", lambda screen: (
-        SCRIPT_DETAIL in screen and "pty-read-output" in screen
+    screen = term.wait("Ctrl+E expands the restored tools", lambda screen: (
+        SCRIPT_DETAIL in screen and f"❯ {PROMPT}" in screen
     ))
+    if "pty-read-output" not in screen:
+        assert screen.splitlines()[1].strip() == f"❯ {PROMPT}", screen
+        term.click(10, 2)
+        term.wait("clicking sticky prompt reveals expanded read output", lambda screen: (
+            "pty-read-output" in screen and SCRIPT_DETAIL in screen
+        ))
     term.key("C-e")
     term.wait("Ctrl+E collapses the restored tools", lambda screen: (
         "Code Mode" in screen and SCRIPT_DETAIL not in screen
