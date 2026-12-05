@@ -1,0 +1,47 @@
+{
+  "name": "pi-grok-ui",
+  "version": "0.1.0",
+  "description": "Grok Build-style interactive UI for Pi",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src",
+    "themes",
+    "README.md",
+    "DESIGN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "tui",
+    "grok"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "themes": [
+      "./themes"
+    ]
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test:pty": "python3 test/pty/test_tui.py",
+    "bench": "node --experimental-strip-types test/bench.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.8.0 <2",
+    "@earendil-works/pi-tui": ">=1.8.0 <2"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
+    "@types/node": "^22.19.0",
+    "typescript": "~6.0.0"
+  }
+}

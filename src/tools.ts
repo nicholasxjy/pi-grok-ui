@@ -1,0 +1,336 @@
+import { isAbsolute, relative, sep } from "node:path";
+import type {
+	AgentToolResult,
+	Theme,
+	ThemeColor,
+	ToolRendererResolver,
+	ToolRenderers,
+} from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { Component } from "@earendil-works/pi-tui";
+
+const PREVIEW_CHARS = 4096;
+const TITLE_CHARS = 512;
+const CODEMODE_HEADER = /^Script (?:completed|failed)\r?\nWall time [\d.]+ seconds\r?\nOutput:\r?\n/;
+
+type Fields = Record<string, unknown>;
+type Context = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
+type Block = {
+	text: string;
+	color: ThemeColor;
+	lines?: number;
+	rail?: boolean;
+	diff?: boolean;
+	bold?: boolean;
+	clipped?: boolean;
+	keepEnd?: boolean;
+};
+
+function fields(value: unknown): Fields {
+	return value && typeof value === "object" ? (value as Fields) : {};
+}
+
+function string(value: unknown): string {
+	return typeof value === "string" ? value : "";
+}
+
+function number(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export function terminalText(text: string): string {
+	return stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(/\t/g, "    ")
+		.replace(/\p{Cc}/gu, (character) => character === "\n" ? character : "");
+}
+
+export function singleLine(text: string): string {
+	return terminalText(text.slice(0, TITLE_CHARS)).replace(/\n+/g, " ").trim();
+}
+
+export function duration(ms: number): string {
+	return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+function pathLabel(path: string, cwd: string): string {
+	if (!isAbsolute(path)) return path;
+	const local = relative(cwd, path);
+	if (local === ".." || local.startsWith(`..${sep}`)) return path;
+	return local || ".";
+}
+
+function block(text: string, color: ThemeColor = "toolOutput", options: Omit<Block, "text" | "color"> = {}): Block {
+	return { text, color, ...options };
+}
+
+function preview(raw: string, color: ThemeColor, lines?: number, diff = false): Block {
+	const clipped = lines !== undefined && raw.length > PREVIEW_CHARS;
+	const text = terminalText(clipped ? raw.slice(0, PREVIEW_CHARS).toWellFormed() : raw);
+	return block(text, color, { rail: true, lines, diff, clipped });
+}
+
+function diffColor(line: string, fallback: ThemeColor): ThemeColor {
+	const first = line[0];
+	if (first === "+" && !line.startsWith("+++")) return "toolDiffAdded";
+	if (first === "-" && !line.startsWith("---")) return "toolDiffRemoved";
+	return fallback;
+}
+
+function drawBlock(row: Block, theme: Theme, width: number, prefix: string, hint: string): string[] {
+	const rendered: string[] = [];
+	const room = width - visibleWidth(prefix);
+	const limit = row.lines ?? Infinity;
+	let hidden = row.clipped ?? false;
+	const sourceLines = row.text.split("\n");
+	if (row.keepEnd) sourceLines.reverse();
+	for (const line of sourceLines) {
+		if (rendered.length === limit) {
+			hidden = true;
+			break;
+		}
+		const color = row.diff ? diffColor(line, row.color) : row.color;
+		// Oversample enough for wide graphemes and wrapping at word boundaries.
+		const budget = Math.max(64, room * (limit - rendered.length) * 4);
+		const bounded = row.rail === true && line.length > budget;
+		hidden ||= bounded;
+		let source = line;
+		if (bounded) source = (row.keepEnd ? line.slice(-budget) : line.slice(0, budget)).toWellFormed();
+		const parts = row.rail ? wrapTextWithAnsi(source, room) : [source];
+		if (row.keepEnd) parts.reverse();
+		for (const part of parts) {
+			if (rendered.length === limit) {
+				hidden = true;
+				break;
+			}
+			// A wide grapheme cannot fit a one-column viewport.
+			const fit = truncateToWidth(part, room);
+			rendered.push(prefix + theme.style(fit, { fg: color, bold: row.bold }));
+		}
+	}
+	if (hidden) rendered.push(prefix + theme.fg("dim", truncateToWidth(hint, room)));
+	if (row.keepEnd) rendered.reverse();
+	return rendered;
+}
+
+class ToolRows implements Component {
+	private width?: number;
+	private rendered: string[] = [];
+	private theme?: Theme;
+	private blocks: Block[] = [];
+	private pad = 0;
+	private hint = "";
+
+	update(theme: Theme, blocks: Block[], pad: number, hint: string): this {
+		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
+			const old = this.blocks[index];
+			return value.text === old.text && value.lines === old.lines && value.color === old.color &&
+				value.rail === old.rail && value.diff === old.diff && value.bold === old.bold &&
+				value.clipped === old.clipped && value.keepEnd === old.keepEnd;
+		});
+		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || !sameBlocks) this.invalidate();
+		this.theme = theme;
+		this.blocks = blocks;
+		this.pad = pad;
+		this.hint = hint;
+		return this;
+	}
+
+	invalidate(): void {
+		this.width = undefined;
+	}
+
+	render(width: number): string[] {
+		if (width === this.width) return this.rendered;
+		const theme = this.theme;
+		if (!theme || width < 1) return [];
+		const rendered: string[] = [];
+		const padding = " ".repeat(Math.min(this.pad, Math.max(0, width - 4)));
+		for (const row of this.blocks) {
+			const prefix = row.rail && width - padding.length > 2 ? `${padding}${theme.fg("borderMuted", "┃")} ` : padding;
+			for (const line of drawBlock(row, theme, width, prefix, this.hint)) rendered.push(line);
+		}
+		this.width = width;
+		this.rendered = rendered;
+		return rendered;
+	}
+}
+
+function rows(theme: Theme, context: Context, blocks: Block[]): Component {
+	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
+	const key = context.keyText("app.tools.expand");
+	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more");
+}
+
+const fileActions = new Map([
+	["read", "Read"], ["edit", "Edit"], ["write", "Write"], ["ls", "List"], ["glob", "Find"], ["find", "Find"],
+]);
+const queryActions = new Map([
+	["grep", "Search"], ["search", "Search"], ["web_search", "Search web"], ["web_fetch", "Fetch"],
+	["fetch_content", "Fetch"], ["tool_search", "Find tools"],
+]);
+const shellTools = new Set(["bash", "powershell"]);
+
+function headline(name: string, args: Fields, context: Context): string {
+	const path = pathLabel(string(args.path) || string(args.file_path), context.cwd);
+	const action = fileActions.get(name);
+	if (action) {
+		const range = name === "read" ? number(args.offset) : undefined;
+		const limit = name === "read" ? number(args.limit) : undefined;
+		const pattern = string(args.pattern);
+		const start = range ?? 1;
+		let lines = "";
+		if (limit) lines = ` · lines ${start}–${start + limit - 1}`;
+		else if (range) lines = ` · from line ${start}`;
+		return [action, pattern, path].filter(Boolean).join(" ") + lines;
+	}
+	const search = queryActions.get(name);
+	if (search) {
+		const values = args.queries ?? args.urls;
+		const query = string(args.pattern) || string(args.query) || string(args.url) ||
+			(Array.isArray(values) ? values.slice(0, 8).map(string).join(", ") : "");
+		return [search, query, path].filter(Boolean).join(" ");
+	}
+	if (shellTools.has(name)) {
+		const description = singleLine(string(args.description)) || singleLine(string(args.command)).split(/\s+/, 1)[0];
+		return `${context.isPartial || context.isError ? "Run" : "Ran"}${description ? ` ${description}` : ""}`;
+	}
+	if (name === "codemode") return "Code Mode";
+	const subject = path || string(args.query) || string(args.url) || string(args.name) || string(args.command);
+	const label = name.startsWith("mcp__") ? `MCP · ${name.slice(5).replace(/__/g, " / ")}` : name;
+	return subject ? `${label} · ${subject}` : label;
+}
+
+function getText(content: AgentToolResult<unknown>["content"], name: string, maxChars: number, keepEnd: boolean) {
+	const chunks: string[] = [];
+	let characters = 0;
+	let images = 0;
+	let clipped = false;
+	for (let i = 0; i < content.length; i++) {
+		const index = keepEnd ? content.length - 1 - i : i;
+		const item = content[index];
+		if (item.type === "image") {
+			images++;
+			continue;
+		}
+		if (item.type !== "text" || clipped) continue;
+		const value = index === 0 && name === "codemode" ? item.text.replace(CODEMODE_HEADER, "") : item.text;
+		if (!value) continue;
+		const separator = chunks.length ? 1 : 0;
+		const remaining = maxChars - characters - separator;
+		clipped = value.length > remaining;
+		if (remaining <= 0) continue;
+		let chunk = value;
+		if (clipped) chunk = (keepEnd ? value.slice(-remaining) : value.slice(0, remaining)).toWellFormed();
+		chunks.push(chunk);
+		characters += chunk.length + separator;
+	}
+	if (keepEnd) chunks.reverse();
+	return { text: chunks.join("\n"), images, clipped };
+}
+
+const CALL_STATUS: ReadonlyMap<string, readonly [string, ThemeColor]> = new Map([
+	["running", ["…", "accent"]], ["error", ["×", "error"]],
+	["cancelled", ["⊘", "dim"]], ["ok", ["✓", "toolOutput"]],
+]);
+
+function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean): Block[] {
+	if (!Array.isArray(details.calls)) return [];
+	const calls: unknown[] = details.calls;
+	// A live script can add hundreds of calls. Lay out a rolling window until it settles.
+	let window = 6;
+	if (expanded) window = isPartial ? 20 : calls.length;
+	const first = Math.max(0, calls.length - window);
+	const blocks: Block[] = [];
+	if (first) {
+		const suffix = expanded ? " · shown on completion" : "";
+		blocks.push(block(`… ${first} earlier ${first === 1 ? "call" : "calls"}${suffix}`, "dim", { rail: true }));
+	}
+	for (let index = first; index < calls.length; index++) {
+		const call = fields(calls[index]);
+		const name = singleLine(string(call.name));
+		if (!name) continue;
+		const [marker, color] = CALL_STATUS.get(string(call.status)) ?? ["·", "toolOutput"];
+		const time = number(call.durationMs);
+		const cost = number(call.cost);
+		const suffix = [time === undefined ? "" : duration(time), cost ? `$${cost.toPrecision(2)}` : ""].filter(Boolean).join(" · ");
+		const args = expanded ? terminalText(string(call.args)) : singleLine(string(call.args)).slice(0, 64);
+		const display = [`${marker} ${name}`, args, suffix].filter(Boolean).join("  ");
+		blocks.push(block(display, color, { rail: true, lines: expanded ? undefined : 1 }));
+		if (expanded && call.error) blocks.push(preview(string(call.error), "error"));
+	}
+	return blocks;
+}
+
+function renderers(name: string): ToolRenderers {
+	return {
+		renderShell: "self",
+		renderCall(value: unknown, theme, context: Context) {
+			const args = fields(value);
+			let color: ThemeColor = "toolTitle";
+			let symbol = "◆";
+			if (context.isError) {
+				color = "error";
+				symbol = "×";
+			} else if (context.isPartial) {
+				color = "accent";
+				symbol = "◇";
+			}
+			const time = context.durationMs;
+			const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? `  ·  ${duration(time)}` : "";
+			const title = singleLine(headline(name, args, context));
+			const blocks = [block(`${symbol} ${title}${suffix}`, color, { bold: true })];
+			if (shellTools.has(name) && args.command) {
+				blocks.push(preview(`$ ${string(args.command)}`, "warning", context.expanded ? undefined : 2));
+			} else if (context.expanded) {
+				const code = name === "codemode" ? string(args.code) : string(args.content);
+				if ((name === "codemode" || name === "write") && code) {
+					blocks.push(preview(code, "mdCode"));
+				} else if (!fileActions.has(name) && Object.keys(args).length) {
+					blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
+				}
+			}
+			return rows(theme, context, blocks);
+		},
+		renderResult(result, { expanded, isPartial }, theme, context: Context) {
+			const details = fields(result.details);
+			const color = context.isError ? "error" : "toolOutput";
+			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial) : [];
+			const hiddenRead = name === "read" && !context.isError && !expanded;
+			const hideOutput = hiddenRead || (name === "codemode" && isPartial);
+			const keepEnd = !expanded && (shellTools.has(name) || context.isError);
+			let maxChars = expanded ? Infinity : PREVIEW_CHARS;
+			if (hideOutput) maxChars = 0;
+			const output = getText(result.content, name, maxChars, keepEnd);
+			const diff = name === "edit" ? string(details.diff) : "";
+			if (diff && !context.isError) {
+				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, true));
+				if (expanded && output.text && output.text !== diff) blocks.push(preview(output.text, color));
+			} else if (output.text.trimEnd()) {
+				const lines = context.isError ? 4 : 5;
+				const body = preview(output.text.trimEnd(), color, expanded ? undefined : lines);
+				blocks.push({ ...body, clipped: body.clipped || output.clipped, keepEnd });
+			}
+			if (output.images) {
+				blocks.push(block(`${output.images} ${output.images === 1 ? "image" : "images"}`, "dim"));
+			}
+			const unsupported = singleLine(string(details.imageUnsupportedByModel));
+			if (unsupported) blocks.push(preview(`${unsupported} received an image placeholder`, "warning"));
+			const full = string(details.fullOutputPath);
+			const saveError = string(details.fullOutputError);
+			if (full) blocks.push(preview(`Full output · ${full}`, "warning"));
+			if (saveError) blocks.push(preview(`Could not save full output · ${saveError}`, "error", expanded ? undefined : 2));
+			if (fields(details.truncation).truncated) {
+				blocks.push(block("Output truncated by tool", "warning", { rail: true }));
+			}
+			return rows(theme, context, blocks);
+		},
+	};
+}
+
+const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "bash", "powershell", "codemode"]);
+
+export const resolveToolRenderer: ToolRendererResolver = (name, next) => {
+	if (styledPiTools.has(name)) return renderers(name);
+	const existing = next();
+	// A third-party renderer can have its own interactive controls, beyond drawing text.
+	return existing?.renderCall || existing?.renderResult ? existing : renderers(name);
+};
