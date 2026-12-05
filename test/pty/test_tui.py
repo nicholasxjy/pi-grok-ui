@@ -34,7 +34,7 @@ THOUGHT_DURATION = re.compile(r"◆ Thought for \d+\.\ds")
 ANSWER_START = "reasoning-answer-start"
 ANSWER_TAIL = "reasoning-answer-tail"
 ANSWER_FINISHED = "reasoning-answer-finished"
-REASONING_TOOL_OUTPUT = "│ reasoning-tool-output"
+REASONING_TOOL_OUTPUT = "reasoning-tool-output"
 STARTUP_ERROR = re.compile(
     r"failed to load extension|error loading extension|extension (?:issues|errors?)\b"
     r"|unexpected fixture input|rendered line exceeds terminal width|max(?:imum)? call stack size",
@@ -111,7 +111,7 @@ class PiTerminal:
 
     def screen(self, *, styled=False):
         # tmux interprets VT control sequences and returns the active grid.
-        flags = "-ep" if styled else "-p"
+        flags = "-eNp" if styled else "-p"
         return self.run("capture-pane", flags, "-t", self.target)
 
     def key(self, *keys):
@@ -357,23 +357,58 @@ def verify(term):
     assert any(re.search(rf"^\s*❯\s+{PROMPT}$", row.rstrip()) for row in screen.splitlines()), screen
     print("PASS resize, CJK editing and transcript prompt")
 
-    read = re.search(r"\bRead\b", screen)
-    bash = re.search(r"\bRan\b", screen)
-    code = re.search(r"\bCode Mode\b", screen)
-    assert read and bash and code and read.start() < bash.start() < code.start(), screen
-    assert "sample.txt" in screen[read.start():bash.start()], screen
-    bash_preview = screen[bash.start():code.start()]
-    assert "│ $ printf" in bash_preview and "│ pty-bash-output" in bash_preview, screen
-    code_preview = screen[code.start():]
-    nested = next((line for line in code_preview.splitlines() if "nested.txt" in line), "")
-    assert "Ran Print the fixture output" in bash_preview, screen
-    assert "Code Mode · Read the nested fixture" in screen, screen
-    assert re.search(r"✓\s+Read nested\.txt", nested) and "pty-code-output" in code_preview, screen
+    rows = screen.splitlines()
+    read = next(index for index, row in enumerate(rows) if "Read sample.txt" in row)
+    silent = next(index for index, row in enumerate(rows) if "Ran Run a silent command" in row)
+    literal = next(index for index, row in enumerate(rows) if "Ran Print a literal placeholder" in row)
+    bash = next(index for index, row in enumerate(rows) if "Ran Print the fixture output" in row)
+    code = next(index for index, row in enumerate(rows) if "Code Mode · Read the nested fixture" in row)
+    rail = re.match(r"^( +┃)  ◆ Read sample\.txt", rows[read])
+    assert rail and read < silent < literal < bash < code, screen
+    gutter = rail[1] + "  "
+    assert silent == read + 2 and not rows[read + 1].strip(), screen
+    assert [row.rstrip() for row in rows[silent:literal]] == [
+        gutter + "◆ Ran Run a silent command", gutter + "$ true", "",
+    ], screen
+    assert [row.rstrip() for row in rows[literal:bash]] == [
+        gutter + "◆ Ran Print a literal placeholder",
+        gutter + r"$ printf '%s\n' '(no output)'",
+        rail[1],
+        gutter + "(no output)",
+        "",
+    ], screen
+    assert [row.rstrip() for row in rows[bash:bash + 4]] == [
+        gutter + "◆ Ran Print the fixture output",
+        gutter + r"$ printf '%s%s\n' 'pty-bash-' 'output'",
+        rail[1],
+        gutter + "pty-bash-output",
+    ], screen
+    assert code == bash + 5 and not rows[bash + 4].strip(), screen
+    assert rows[code].startswith(gutter + "◆ Code Mode · Read the nested fixture"), screen
+    code_preview = rows[code + 1:]
+    assert code_preview[0].rstrip() == rail[1], screen
+    assert any(re.match(re.escape(gutter) + r"✓\s+Read nested\.txt", row) for row in code_preview), screen
+    assert any(row.rstrip() == gutter + "pty-code-output" for row in code_preview), screen
+    styled = term.screen(styled=True)
+    assert_backgrounds(styled, {
+        gutter + "◆ Ran Print the fixture output": None,
+        gutter + "$ printf": None,
+    })
+    assert_tool_background(styled, gutter + "(no output)", "night", WIDE)
+    assert_tool_background(styled, "pty-bash-output", "night", WIDE)
+    assert_tool_background(styled, "pty-code-output", "night", WIDE)
     assert SCRIPT_DETAIL not in screen, screen
+    expanded_height = HEIGHT + 8
+    term.resize(WIDE, expanded_height)
+    term.wait("taller viewport for expanded tool rows", lambda screen: len(screen.splitlines()) == expanded_height)
     term.key("C-o")
-    term.wait("Ctrl+O exposes the code script and read content", lambda screen: (
-        SCRIPT_DETAIL in screen and "pty-read-output" in screen
+    screen = term.wait("Ctrl+O exposes the code script and read content", lambda screen: (
+        "Read sample.txt" in screen and SCRIPT_DETAIL in screen and "pty-read-output" in screen
     ))
+    rows = screen.splitlines()
+    read = next(index for index, row in enumerate(rows) if "Read sample.txt" in row)
+    assert [row.rstrip() for row in rows[read + 1:read + 3]] == [rail[1], gutter + "1  pty-read-output"], screen
+    assert_tool_background(term.screen(styled=True), "pty-read-output", "night", WIDE)
     term.key("C-o")
     term.wait("Ctrl+O hides the script again", lambda screen: (
         "Code Mode" in screen and SCRIPT_DETAIL not in screen and FINISHED in screen
@@ -501,7 +536,7 @@ def live_preview(screen):
     return body[1:]
 
 
-def assert_backgrounds(styled, expected_colors):
+def terminal_backgrounds(styled):
     # tmux uses incremental SGR, so a row can inherit the previous row's background.
     parts = re.split(r"\x1b\[([0-9;]*)m", styled)
     text = parts[0]
@@ -516,9 +551,27 @@ def assert_backgrounds(styled, expected_colors):
         text += chunk
         backgrounds.extend([background] * len(chunk))
 
+    return text, backgrounds
+
+
+def assert_backgrounds(styled, expected_colors):
+    text, backgrounds = terminal_backgrounds(styled)
     for marker, expected in expected_colors.items():
         start = text.index(marker)
         assert set(backgrounds[start:start + len(marker)]) == {expected}, (marker, expected, styled)
+
+
+def assert_tool_background(styled, marker, palette, width):
+    text, backgrounds = terminal_backgrounds(styled)
+    start = text.index(marker)
+    row_start = text.rfind("\n", 0, start) + 1
+    row_end = text.index("\n", start)
+    row = text[row_start:row_end]
+    prefix = re.match(r"^ *┃  ", row)
+    assert prefix and len(row) == width, (marker, row, styled)
+    fill = theme_color(palette, "toolPendingBg", background=True)
+    expected = [None] * prefix.end() + [fill] * (width - prefix.end() - 2) + [None] * 2
+    assert backgrounds[row_start:row_end] == expected, (marker, row, styled)
 
 
 def assert_reasoning_backgrounds(styled, palette):
@@ -527,10 +580,10 @@ def assert_reasoning_backgrounds(styled, palette):
         "reasoning-begin": None,
         ANSWER_START + " bold " + ANSWER_TAIL: None,
         "Ran Print reasoning fixture output": None,
-        "│ $ printf": None,
+        "┃  $ printf": None,
         "Worked for": None,
-        REASONING_TOOL_OUTPUT: theme_color(palette, "toolPendingBg", background=True),
     })
+    assert_tool_background(styled, REASONING_TOOL_OUTPUT, palette, WIDE)
 
 
 def new_then_resume(term, *, before_resume=None):
@@ -767,6 +820,13 @@ def verify_regular(term):
         and "Code Mode" in screen and "pty-bash-output" in screen
     ))
     assert "sample.txt" in screen and not composer(screen, WIDE), screen
+    lines = screen.splitlines()
+    title = next(index for index, row in enumerate(lines) if "Ran Print the fixture output" in row)
+    assert [row.strip() for row in lines[title:title + 3]] == [
+        "◆ Ran Print the fixture output", r"│ $ printf '%s%s\n' 'pty-bash-' 'output'", "│ pty-bash-output",
+    ], screen
+    assert_backgrounds(term.screen(styled=True), {"│ pty-bash-output": None})
+    assert sum(row.strip() == "│ (no output)" for row in lines) == 2, screen
     print("PASS installed package discovery, minimal prompt and regular-mode tool output with context usage")
 
 

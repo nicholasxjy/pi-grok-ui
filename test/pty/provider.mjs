@@ -13,6 +13,18 @@ const calls = [
   { type: "toolCall", id: "pty-read", name: "read", arguments: { path: "sample.txt" } },
   {
     type: "toolCall",
+    id: "pty-silent-bash",
+    name: "bash",
+    arguments: { command: "# Summary: Run a silent command\ntrue" },
+  },
+  {
+    type: "toolCall",
+    id: "pty-literal-bash",
+    name: "bash",
+    arguments: { command: "# Summary: Print a literal placeholder\nprintf '%s\\n' '(no output)'" },
+  },
+  {
+    type: "toolCall",
     id: "pty-bash",
     name: "bash",
     arguments: { command: "# Summary: Print the fixture output\nprintf '%s%s\\n' 'pty-bash-' 'output'" },

@@ -6,7 +6,7 @@ import { footer, formatUsage, grokTheme, themeNames, workspacePath } from "./app
 import { ThinkingTranscript } from "./thinking.ts";
 import { SessionHeader } from "./header.ts";
 import { GrokEditor } from "./editor.ts";
-import { duration, resolveToolRenderer, singleLine } from "./tools.ts";
+import { duration, markEmptyShellOutput, resolveToolRenderer, singleLine } from "./tools.ts";
 
 const WORK_ENTRY = "pi-grok-ui:work-duration";
 const DEFAULT_THEMES = new Set([undefined, "system", "dark", "light"]);
@@ -48,6 +48,7 @@ export default function grokUI(pi: ExtensionAPI): void {
 	}
 
 	pi.registerToolRenderer((name, next) => resolveToolRenderer(name, next, () => tui?.mode !== "regular"));
+	pi.on("tool_result", (event, ctx) => ctx.mode === "tui" ? markEmptyShellOutput(event) : undefined);
 	pi.on("before_agent_start", (event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		event.systemPromptOptions.promptGuidelines.push(

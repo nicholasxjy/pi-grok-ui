@@ -5,11 +5,13 @@ import type {
 	Theme,
 	ThemeBg,
 	ThemeColor,
+	ToolResultEvent,
 	ToolRendererResolver,
 	ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Component } from "@earendil-works/pi-tui";
+import { highlightCommand } from "./shell-highlight.ts";
 
 const PREVIEW_CHARS = 4096;
 const TITLE_CHARS = 512;
@@ -25,7 +27,8 @@ type Block = {
 	rail?: ThemeColor;
 	background?: ThemeBg;
 	diff?: boolean;
-	bold?: boolean;
+	marker?: string;
+	shell?: "bash" | "powershell";
 	clipped?: boolean;
 	keepEnd?: boolean;
 };
@@ -67,7 +70,7 @@ function block(text: string, color: ThemeColor = "toolOutput", options: Omit<Blo
 }
 
 function preview(
-	raw: string, color: ThemeColor, lines?: number, style: Pick<Block, "rail" | "background" | "diff"> = {},
+	raw: string, color: ThemeColor, lines?: number, style: Pick<Block, "rail" | "background" | "diff" | "shell"> = {},
 ): Block {
 	const clipped = lines !== undefined && raw.length > PREVIEW_CHARS;
 	const text = terminalText(clipped ? raw.slice(0, PREVIEW_CHARS).toWellFormed() : raw);
@@ -81,17 +84,33 @@ function diffColor(line: string, fallback: ThemeColor): ThemeColor {
 	return fallback;
 }
 
+function drawCommand(source: string, shell: "bash" | "powershell", theme: Theme, room: number): string[] {
+	const command = theme.fg("dim", "$") + " " + highlightCommand(source, shell, theme);
+	return wrapTextWithAnsi(command, room);
+}
+
 function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: string): string[] {
+	if (row.marker) {
+		const action = row.text.startsWith("Code Mode ·") ? "Code Mode" : row.text.split(" ", 1)[0];
+		const title = row.marker + " " + theme.style(action, { fg: row.color, bold: true }) + theme.fg(row.color, row.text.slice(action.length));
+		return [truncateToWidth(title, width)];
+	}
 	const rendered: string[] = [];
 	const room = width - visibleWidth(rail);
 	const limit = row.lines ?? Infinity;
 	function formatLine(text: string, color: ThemeColor, background?: ThemeBg): string {
 		// Pi's truncation ellipsis adds a reset. Strip it before styling the whole row.
 		const fit = stripTerminalSequences(truncateToWidth(text, room));
-		const styled = rail + theme.style(fit, { fg: color, bold: row.bold });
+		const styled = rail + theme.fg(color, fit);
 		if (!background) return styled;
 		const fill = " ".repeat(room - visibleWidth(fit));
 		return theme.bg(background, styled + fill);
+	}
+	if (row.shell) {
+		const wrapped = drawCommand(row.text, row.shell, theme, room);
+		for (const line of wrapped.slice(0, limit)) rendered.push(rail + truncateToWidth(line, room) + "\x1b[39m");
+		if (row.clipped || wrapped.length > limit) rendered.push(formatLine(hint, "dim"));
+		return rendered;
 	}
 	let hidden = row.clipped ?? false;
 	const sourceLines = row.text.split("\n");
@@ -134,15 +153,20 @@ class ToolRows implements Component {
 	private blocks: Block[] = [];
 	private pad = 0;
 	private hint = "";
+	private frame?: ThemeColor;
+	private separateResult = false;
 
-	update(theme: Theme, blocks: Block[], pad: number, hint: string): this {
+	update(theme: Theme, blocks: Block[], pad: number, hint: string, frame: ThemeColor | undefined, separateResult: boolean): this {
 		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
 			const old = this.blocks[index];
 			return value.text === old.text && value.lines === old.lines && value.color === old.color &&
 				value.rail === old.rail && value.background === old.background && value.diff === old.diff &&
-				value.bold === old.bold && value.clipped === old.clipped && value.keepEnd === old.keepEnd;
+				value.marker === old.marker && value.shell === old.shell && value.clipped === old.clipped && value.keepEnd === old.keepEnd;
 		});
-		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || !sameBlocks) this.invalidate();
+		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || this.frame !== frame ||
+			this.separateResult !== separateResult || !sameBlocks) this.invalidate();
+		this.frame = frame;
+		this.separateResult = separateResult;
 		this.theme = theme;
 		this.blocks = blocks;
 		this.pad = pad;
@@ -160,10 +184,17 @@ class ToolRows implements Component {
 		if (!theme || width < 1) return [];
 		const rendered: string[] = [];
 		const padding = " ".repeat(Math.min(this.pad, Math.max(0, width - 4)));
-		const panelWidth = width - padding.length;
+		const innerWidth = width - padding.length;
+		const bar = this.frame && innerWidth >= 4 ? theme.fg(this.frame, "┃") : "";
+		const gutter = bar ? `${bar}  ` : "";
+		const afterGutter = innerWidth - visibleWidth(gutter);
+		const rightMargin = this.frame ? Math.min(2, afterGutter - 1) : 0;
+		const bodyWidth = afterGutter - rightMargin;
+		const prefix = padding + gutter;
+		if (this.frame && this.separateResult && this.blocks.length) rendered.push(padding + bar);
 		for (const row of this.blocks) {
-			const rail = row.rail && panelWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
-			for (const line of drawBlock(row, theme, panelWidth, rail, this.hint)) rendered.push(padding + line);
+			const rail = !this.frame && row.rail && bodyWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
+			for (const line of drawBlock(row, theme, bodyWidth, rail, this.hint)) rendered.push(prefix + line);
 		}
 		this.width = width;
 		this.rendered = rendered;
@@ -171,10 +202,11 @@ class ToolRows implements Component {
 	}
 }
 
-function rows(theme: Theme, context: Context, blocks: Block[]): Component {
+function rows(theme: Theme, context: Context, blocks: Block[], fullscreen: boolean, separateResult = false): Component {
 	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
 	const key = context.keyText("app.tools.expand");
-	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more");
+	const frame = fullscreen ? statusColor(context) : undefined;
+	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", frame, separateResult);
 }
 
 const fileActions = new Map([
@@ -186,7 +218,19 @@ const queryActions = new Map([
 ]);
 const shellTools = new Set(["bash", "powershell"]);
 
-function shellRail({ isError, isPartial }: Context): ThemeColor {
+function hasEmptyShellPlaceholder(content: AgentToolResult<unknown>["content"]): boolean {
+	return content.length === 1 && content[0].type === "text" && content[0].text === "(no output)";
+}
+
+// Pi exposes the actual stdout/stderr here, but only passes content and details to renderResult.
+export function markEmptyShellOutput(event: ToolResultEvent) {
+	if (event.parentToolCallId || event.isError || !shellTools.has(event.toolName)) return;
+	if (fields(event.structuredContent).output === "" && hasEmptyShellPlaceholder(event.content)) {
+		return { details: { ...fields(event.details), grokEmptyShellOutput: true } };
+	}
+}
+
+function statusColor({ isError, isPartial }: Context): ThemeColor {
 	return isError ? "error" : isPartial ? "accent" : "success";
 }
 
@@ -374,11 +418,11 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? `  ·  ${duration(time)}` : "";
 			const summary = headline(name, args, context.cwd);
 			const title = singleLine(shellTools.has(name) ? `${context.isPartial ? "Run" : "Ran"} ${summary}` : summary);
-			const blocks = [block(`${symbol} ${title}${suffix}`, color, { bold: true })];
+			const blocks = [block(`${title}${suffix}`, color, { marker: theme.fg(statusColor(context), symbol) })];
 			if (shellTools.has(name) && args.command) {
 				const command = string(args.command);
-				blocks.push(preview(`$ ${context.expanded ? command : scriptHeader(command, false).rest}`, "mdCode", context.expanded ? undefined : 2, {
-					rail: shellRail(context),
+				blocks.push(preview(context.expanded ? command : scriptHeader(command, false).rest, "mdCode", context.expanded ? undefined : 2, {
+					rail: statusColor(context), shell: name === "powershell" ? "powershell" : "bash",
 				}));
 			} else if (context.expanded) {
 				const code = name === "codemode" ? string(args.code) : string(args.content);
@@ -388,15 +432,17 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 					blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
 				}
 			}
-			return rows(theme, context, blocks);
+			return rows(theme, context, blocks, fullscreen());
 		},
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
-			const color = context.isError ? "error" : "toolOutput";
-			const background = fullscreen() ? "toolPendingBg" : undefined;
+			const framed = fullscreen();
+			const color = context.isError ? "error" : framed ? "text" : "toolOutput";
+			const background = framed ? "toolPendingBg" : undefined;
 			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background) : [];
 			const hiddenRead = name === "read" && !context.isError && !expanded;
-			const hideOutput = hiddenRead || (name === "codemode" && isPartial);
+			const emptyShell = framed && details.grokEmptyShellOutput === true && shellTools.has(name) && hasEmptyShellPlaceholder(result.content);
+			const hideOutput = emptyShell || hiddenRead || (name === "codemode" && isPartial);
 			const keepEnd = !expanded && (shellTools.has(name) || context.isError);
 			let maxChars = expanded ? Infinity : PREVIEW_CHARS;
 			if (hideOutput) maxChars = 0;
@@ -410,11 +456,11 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			} else if (output.text.trimEnd()) {
 				const lines = context.isError ? 4 : 5;
 				const style: Pick<Block, "rail" | "background"> = { background };
-				if (shellTools.has(name)) style.rail = shellRail(context);
+				if (shellTools.has(name)) style.rail = statusColor(context);
 				if (name === "read" && !context.isError && output.images && output.text.startsWith("Read image file [image/")) {
 					style.background = undefined;
 				}
-				const body = preview(output.text.trimEnd(), color, expanded ? undefined : lines, style);
+				const body = preview(output.text.replace(/\r?\n$/, ""), color, expanded ? undefined : lines, style);
 				if (body.text.trimEnd()) blocks.push({ ...body, clipped: body.clipped || output.clipped, keepEnd });
 			}
 			if (output.images) {
@@ -429,7 +475,7 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			if (fields(details.truncation).truncated) {
 				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
-			return rows(theme, context, blocks);
+			return rows(theme, context, blocks, framed, true);
 		},
 	};
 }
