@@ -67,9 +67,13 @@ const reasoningCall = {
   name: "bash",
   arguments: { command: "# Summary: Print reasoning fixture output\nprintf '%s%s\\n' 'reasoning-tool-' 'output'" },
 };
-const reasoningText = [
-  "fixture-source-marker",
-  ...Array.from({ length: 36 }, (_, index) => `reasoning-${String(index + 1).padStart(2, "0")}`),
+const reasoningStart = "fixture-source-marker";
+const reasoningMiddle = [
+  ...Array.from({ length: 24 }, (_, index) => `reasoning-${String(index + 1).padStart(2, "0")}`),
+  "reasoning-mid",
+].join(" ");
+const reasoningTail = [
+  ...Array.from({ length: 24 }, (_, index) => `reasoning-${index + 25}`),
   "reasoning-tail",
 ].join(" ");
 
@@ -102,15 +106,27 @@ async function streamReasoning(stream, message, last, userText, signal) {
     const thinking = { type: "thinking", thinking: "" };
     message.content.push(thinking);
     push("thinking_start", 0);
-    if (first) await waitForGate("start-preview", signal);
-    if (silent) {
+    function appendThinking(delta) {
+      thinking.thinking += delta;
+      push("thinking_delta", 0, { delta });
+    }
+
+    if (first) {
+      await waitForGate("start-preview", signal);
+      appendThinking(reasoningStart);
+      await waitForGate("continue-preview", signal);
+      appendThinking(` ${reasoningMiddle}`);
+      await waitForGate("finish-preview", signal);
+      appendThinking(` ${reasoningTail}`);
+      await waitForGate("finish-thinking", signal);
+    } else if (silent) {
       await waitForGate("finish-silent-thinking", signal);
     } else {
-      thinking.thinking = first ? reasoningText : second ? "reasoning-second" : "reasoning-cancelled";
-      push("thinking_delta", 0, { delta: thinking.thinking });
+      appendThinking(second ? "reasoning-second" : "reasoning-cancelled");
+      if (cancelled) await waitForGate("finish-cancelled-thinking", signal);
     }
-    if (first || cancelled) await waitForGate(first ? "finish-thinking" : "finish-cancelled-thinking", signal);
     push("thinking_end", 0, { content: thinking.thinking });
+    if (first) await waitForGate("start-answer", signal);
 
     const answer = { type: "text", text: "" };
     message.content.push(answer);

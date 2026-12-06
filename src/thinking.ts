@@ -83,7 +83,7 @@ class ThinkingBlock implements Component {
 		this.cache = undefined;
 	}
 
-	private get open() { return this.expanded ?? ((this.active || this.tui.mode === "regular") && !this.hidden()); }
+	private get open() { return this.expanded ?? (this.active && !this.hidden()); }
 
 	setExpanded(expanded?: boolean) {
 		this.expanded = expanded ?? !this.open;
@@ -129,7 +129,7 @@ class ThinkingBlock implements Component {
 		if (open) {
 			let body = this.body?.render(room + 2 * this.pad) ?? [];
 			if (!minimal) lines.push("");
-			if (!minimal && this.active && this.expanded !== true && body.length > 3) {
+			if (this.active && this.expanded !== true && body.length > 3) {
 				lines.push(theme.fg("dim", "…"));
 				body = body.slice(-3);
 			}

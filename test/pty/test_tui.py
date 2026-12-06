@@ -640,10 +640,10 @@ def verify_palette(term):
     print("PASS palettes and the reloaded Ctrl+E binding")
 
 
-def live_preview(screen):
+def live_thought_body(screen):
     rows = screen.splitlines()
     header = next((index for index, line in enumerate(rows) if LIVE_THOUGHT in line), None)
-    assert header is not None and re.fullmatch(r"\s*┃\s+◆ Thinking…\s*", rows[header]), screen
+    assert header is not None and re.fullmatch(r"\s*(?:┃\s+)?◆ Thinking…\s*", rows[header]), screen
     body = []
     for row in rows[header + 1:]:
         rail = re.fullmatch(r"\s*┃\s*(.*?)\s*", row)
@@ -651,11 +651,62 @@ def live_preview(screen):
             break
         if rail[1]:
             body.append(rail[1])
+    assert ANSWER_START not in screen, screen
+    return body
+
+
+def live_preview(screen, tail="reasoning-tail"):
+    body = live_thought_body(screen)
     assert len(body) == 4 and body[0] == "…", screen
     assert all(row.startswith("reasoning-") for row in body[1:]), screen
-    assert body[-1].endswith("reasoning-tail") and "reasoning-begin" not in screen, screen
-    assert ANSWER_START not in screen, screen
+    assert body[-1].endswith(tail) and "reasoning-begin" not in screen, screen
     return body[1:]
+
+
+def stream_thinking_preview(term):
+    term.type(REASONING_PROMPT)
+    term.key("Enter")
+    screen = term.wait("thinking header before the first text delta", lambda s: LIVE_THOUGHT in s)
+    assert not live_thought_body(screen), screen
+    if term.mode == "fullscreen":
+        assert re.search(r"(?m)^ *┃ +◆ Thinking… *$", screen), screen
+    assert any(re.search(r"Thinking… \d+(?:\.\d+)?s", row) for row in screen.splitlines()), screen
+
+    (term.workspace / "start-preview").touch()
+    screen = term.wait("first thinking delta", lambda s: LIVE_THOUGHT in s and "reasoning-begin" in s)
+    assert live_thought_body(screen) == ["reasoning-begin"], screen
+
+    (term.workspace / "continue-preview").touch()
+    screen = term.wait("middle thinking delta", lambda s: LIVE_THOUGHT in s and "reasoning-mid" in s)
+    live_preview(screen, "reasoning-mid")
+    assert "reasoning-tail" not in screen, screen
+
+    (term.workspace / "finish-preview").touch()
+    screen = term.wait("final thinking delta", lambda s: LIVE_THOUGHT in s and "reasoning-tail" in s)
+    assert "reasoning-mid" not in screen, screen
+    return live_preview(screen)
+
+
+def assert_collapsed_thought(screen, label):
+    assert [line.strip() for line in screen.splitlines() if "◆ Thought" in line] == [label], screen
+    assert LIVE_THOUGHT not in screen and not re.search(r"reasoning-(?:begin|mid|tail|\d+)", screen), screen
+
+
+def start_reasoning_answer(term):
+    (term.workspace / "finish-thinking").touch()
+    screen = term.wait("thought label immediately after thinking ends", lambda s: THOUGHT_DURATION.search(s))
+    match = THOUGHT_DURATION.search(screen)
+    assert match is not None, screen
+    label = match[0]
+    assert_collapsed_thought(screen, label)
+    assert ANSWER_START not in screen, screen
+
+    (term.workspace / "start-answer").touch()
+    screen = term.wait("first answer delta after thinking ends", lambda s: ANSWER_START in s)
+    assert_collapsed_thought(screen, label)
+    assert screen.index(label) < screen.index(ANSWER_START), screen
+    assert ANSWER_TAIL not in screen and "Worked for" not in screen, screen
+    return label
 
 
 def terminal_backgrounds(styled):
@@ -714,7 +765,10 @@ def assert_reasoning_backgrounds(styled, palette):
 def new_then_resume(term, *, finished=ANSWER_FINISHED, before_resume=None):
     term.type("/new")
     term.key("Enter")
-    wait_for_welcome(term)
+    if term.mode == "fullscreen":
+        wait_for_welcome(term)
+    else:
+        term.wait("new regular session", lambda screen: "Grok UI" in screen and finished not in screen)
     if before_resume:
         before_resume()
     term.type("/resume")
@@ -722,7 +776,8 @@ def new_then_resume(term, *, finished=ANSWER_FINISHED, before_resume=None):
     term.wait("resume lists the saved session", lambda screen: "Resume Session" in screen and SESSION_NAME in screen)
     term.key("Enter")
     return term.wait("resuming restores the transcript", lambda screen: (
-        finished in screen and "Resumed session" in screen and empty_composer(screen, WIDE)
+        finished in screen and "Resumed session" in screen
+        and (term.mode == "regular" or empty_composer(screen, WIDE))
     ))
 
 
@@ -821,25 +876,15 @@ def verify_skill(term):
 def verify_reasoning(term):
     screen = wait_for_welcome(term)
     assert any("╰" in row and REASONING_MODEL in row for row in screen.splitlines()), screen
-    term.type(REASONING_PROMPT)
-    term.key("Enter")
-    screen = term.wait("thinking header before the first text delta", lambda s: LIVE_THOUGHT in s)
-    assert "reasoning-tail" not in screen, screen
-    assert any(re.search(r"Thinking… \d+(?:\.\d+)?s", row) for row in screen.splitlines()), screen
-    (term.root / "workspace" / "start-preview").touch()
-
-    def live(screen):
-        return LIVE_THOUGHT in screen and "reasoning-tail" in screen
+    wide_preview = stream_thinking_preview(term)
 
     def live_at_width(screen, width):
         # Match the empty draft at the new width even during a status animation.
-        return live(screen) and any(
+        return LIVE_THOUGHT in screen and "reasoning-tail" in screen and any(
             width - 3 <= len(row) <= width and re.fullmatch(r"\s*│\s*❯\s*│", row)
             for row in screen.splitlines()
         )
 
-    screen = term.wait("gated live thinking preview", live)
-    wide_preview = live_preview(screen)
     canvas_night = theme_canvas_bg("night")
     assert_backgrounds(term.screen(styled=True), {LIVE_THOUGHT: canvas_night, "reasoning-tail": canvas_night})
 
@@ -856,16 +901,8 @@ def verify_reasoning(term):
     assert live_preview(screen) == wide_preview, screen
     print("PASS live thinking rail, ellipsis and three wrapped lines across resizes", flush=True)
 
-    (term.root / "workspace" / "finish-thinking").touch()
-    screen = term.wait("collapsed thought while answer is still streaming", lambda screen: (
-        ANSWER_START in screen and THOUGHT_DURATION.search(screen)
-    ))
-    assert all(text not in screen for text in (LIVE_THOUGHT, "reasoning-tail", ANSWER_TAIL, "Worked for")), screen
-    duration_match = THOUGHT_DURATION.search(screen)
-    assert duration_match, screen
-    first_label = duration_match[0]
-    assert screen.index(first_label) < screen.index(ANSWER_START), screen
-    (term.root / "workspace" / "finish-answer").touch()
+    first_label = start_reasoning_answer(term)
+    (term.workspace / "finish-answer").touch()
     screen = term.wait("both completed thoughts and intervening tool output", lambda screen: (
         ANSWER_FINISHED in screen and REASONING_TOOL_OUTPUT in screen and "Worked for" in screen
         and len(THOUGHT_DURATION.findall(screen)) == 2 and empty_composer(screen, WIDE)
@@ -996,21 +1033,29 @@ def verify_regular_reasoning(term):
     term.wait("thinking level beside the model name in the regular footer", lambda screen: (
         screen.rstrip().rpartition("\n")[2].lstrip().startswith(REASONING_MODEL + " · ")
     ))
-    term.type(REASONING_PROMPT)
-    term.key("Enter")
-    term.wait("regular thinking starts", lambda screen: LIVE_THOUGHT in screen)
-    for gate in ("start-preview", "finish-thinking", "finish-answer"):
-        (term.root / "workspace" / gate).touch()
-        if gate == "start-preview":
-            screen = term.wait("regular thinking retains the full live body", lambda screen: "reasoning-tail" in screen)
-            assert "┃ reasoning-begin" in screen, screen
-        if gate == "finish-thinking":
-            screen = term.wait("regular completed thinking beside the streaming answer", lambda screen: ANSWER_START in screen)
-            assert THOUGHT_DURATION.search(screen) and "┃ reasoning-begin" in screen and "reasoning-tail" in screen, screen
-    term.wait("regular reasoning turn settles", lambda screen: "Worked for" in screen and ANSWER_FINISHED in screen)
+    stream_thinking_preview(term)
+    label = start_reasoning_answer(term)
+
     term.key("C-e")
-    term.wait("regular latest thought collapses on request", lambda screen: "reasoning-second" not in screen)
-    print("PASS regular thinking retains the full body through completion and supports collapse")
+    screen = term.wait("Ctrl+E expands the thought while the regular answer streams", lambda s: "reasoning-begin" in s)
+    assert all(marker in screen for marker in (label, "reasoning-mid", "reasoning-tail", ANSWER_START)), screen
+    assert ANSWER_TAIL not in screen, screen
+    term.key("C-e")
+    screen = term.wait("Ctrl+E collapses the thought while the regular answer streams", lambda s: "reasoning-tail" not in s)
+    assert_collapsed_thought(screen, label)
+
+    (term.workspace / "finish-answer").touch()
+    screen = term.wait("regular reasoning turn settles", lambda s: "Worked for" in s and ANSWER_FINISHED in s)
+    labels = THOUGHT_DURATION.findall(screen)
+    assert len(labels) == 2 and labels[0] == label and ANSWER_TAIL in screen, screen
+    assert not any(marker in screen for marker in ("reasoning-begin", "reasoning-tail", "reasoning-second")), screen
+    print("PASS regular live preview, auto-collapse, stable duration and Ctrl+E during the answer", flush=True)
+
+    screen = new_then_resume(term)
+    assert THOUGHT_DURATION.findall(screen) == labels and "reasoning-second" not in screen, screen
+    term.key("C-e")
+    term.wait("Ctrl+E expands the restored regular thought", lambda screen: "reasoning-second" in screen)
+    print("PASS regular resume preserves collapsed durations and expansion", flush=True)
 
 
 def verify_regular(term):
