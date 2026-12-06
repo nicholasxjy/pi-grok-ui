@@ -33,6 +33,22 @@ const calls = [
   { type: "toolCall", id: "pty-code", name: "codemode", arguments: { code: script } },
 ];
 
+const transcriptPrompt = "PTY exercise plugin transcript";
+const transcriptCalls = [
+  {
+    type: "toolCall",
+    id: "pty-transcript-reference",
+    name: "bash",
+    arguments: { command: "# Summary: Print the transcript reference\nprintf '%s%s\\n' 'pty-transcript-' 'reference'" },
+  },
+  ...[true, false].map((padded) => ({
+    type: "toolCall",
+    id: `pty-transcript-${padded ? "padded" : "plain"}`,
+    name: "pty_transcript",
+    arguments: { padded },
+  })),
+];
+
 const reasoningPrompt = "PTY exercise reasoning";
 const reasoningCall = {
   type: "toolCall",
@@ -138,13 +154,16 @@ export default function (pi) {
       const userText = typeof last?.content === "string"
         ? last.content
         : last?.content.filter((block) => block.type === "text").map((block) => block.text).join("");
-      const index = calls.findIndex((call) => call.id === last?.toolCallId);
-      const call = last?.role === "user" && userText === prompt
-        ? calls[0]
+      const activeCalls = userText === transcriptPrompt || transcriptCalls.some((call) => call.id === last?.toolCallId)
+        ? transcriptCalls
+        : calls;
+      const index = activeCalls.findIndex((call) => call.id === last?.toolCallId);
+      const call = last?.role === "user" && (userText === prompt || userText === transcriptPrompt)
+        ? activeCalls[0]
         : last?.role === "toolResult" && !last.isError && index !== -1
-          ? calls[index + 1]
+          ? activeCalls[index + 1]
           : undefined;
-      const finished = index === calls.length - 1 && !last.isError;
+      const finished = index === activeCalls.length - 1 && !last.isError;
       const stickyMatch = last?.role === "user" && userText.startsWith("PTY sticky ")
         ? userText.split("\n")[0].slice("PTY sticky ".length).trim()
         : undefined;

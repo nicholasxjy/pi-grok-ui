@@ -518,7 +518,7 @@ test("live agent activity and workflow trees redraw within the shared result pan
 		let activity = "准备中";
 		let previous: unknown;
 		let invalidations = 0;
-		const native = { invalidate() {}, render: () => [activity + "\x1b]52;c;hidden\x07"] };
+		const native = { invalidate() {}, render: () => ["  " + activity + "\x1b]52;c;hidden\x07", "    └─ child"] };
 		const resolved = resolveToolRenderer(name, () => ({ renderResult: (_result, _options, _theme, ctx) => {
 			assert.equal(ctx.lastComponent, previous);
 			previous = native;
@@ -531,10 +531,10 @@ test("live agent activity and workflow trees redraw within the shared result pan
 		const options = { expanded: false, isPartial: name === "Agent" };
 		const ctx = context({ ...options, invalidate() { invalidations++; } });
 		const first = render(result, options, testTheme, ctx);
-		assert.deepEqual(visible(first.render(60)), [gap, gutter + activity]);
+		assert.deepEqual(visible(first.render(60)), [gap, gutter + activity, gutter + "  └─ child"]);
 		activity = "└─ updated";
 		const next = render(result, options, testTheme, { ...ctx, lastComponent: first });
-		assert.deepEqual(visible(next.render(60)), [gap, gutter + activity]);
+		assert.deepEqual(visible(next.render(60)), [gap, gutter + activity, gutter + "  └─ child"]);
 		assert.ok(!next.render(60).join("").includes("hidden"));
 		assert.ok(next.render(5).every(line => visibleWidth(line) <= 5));
 		assert.equal(invalidations, 2);

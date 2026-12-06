@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real Pi TUI inside an isolated tmux PTY."""
 
+import argparse
 import contextlib
 import json
 import os
@@ -53,7 +54,10 @@ STARTUP_ERROR = re.compile(
 
 
 class PiTerminal:
-    def __init__(self, root, pi, tmux, extension, *, mode="fullscreen", package=None, reasoning=False, skill=False):
+    def __init__(
+        self, root, pi, tmux, extension, *, mode="fullscreen", package=None,
+        reasoning=False, skill=False, plugin_transcript=False,
+    ):
         self.root = root
         self.pi = pi
         self.tmux = [tmux, "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
@@ -62,6 +66,7 @@ class PiTerminal:
         self.mode = mode
         self.package = package
         self.reasoning = reasoning
+        self.plugin_transcript = plugin_transcript
         self.env = {
             "PATH": os.environ["PATH"],
             "HOME": str(root / "home"),
@@ -114,10 +119,15 @@ class PiTerminal:
             ";", "set-option", "-s", "extended-keys", "on",
             ";", "set-option", "-s", "extended-keys-format", "csi-u",
         )
+        if self.plugin_transcript:
+            extensions += ["-e", str(HERE / "plugin-transcript.mjs")]
+        tools = "read,bash,codemode"
+        if self.plugin_transcript:
+            tools += ",pty_transcript"
         self.run(
             "respawn-pane", "-k", "-t", self.target, "--",
             self.pi, *extensions, "-e", str(HERE / "provider.mjs"),
-            "-e", "builtin:codemode", "--tools", "read,bash,codemode",
+            "-e", "builtin:codemode", "--tools", tools,
             "--model", "pty-fixture/pty-reasoning" if self.reasoning else "pty-fixture/pty-model",
             "--thinking", "low" if self.reasoning else "off",
             "--agent-dir", str(self.root / "agent"), "--session-dir", str(self.root / "sessions"),
@@ -961,6 +971,74 @@ def verify_regular(term):
     print("PASS installed package discovery, minimal prompt and regular-mode tool output with context usage")
 
 
+def plugin_transcript_columns(term):
+    term.resize(WIDE, 66)
+    if term.mode == "fullscreen":
+        wait_for_welcome(term)
+    else:
+        term.wait("regular composer", lambda screen: MODEL in screen)
+    term.type("PTY exercise plugin transcript")
+    term.key("Enter")
+    term.wait("direct plugin tool results", lambda screen: FINISHED in screen and "pty-tool-plain-end" in screen)
+    term.type("/pty-transcript")
+    term.key("Enter")
+    labels = [
+        f"pty-{kind}-{variant}"
+        for kind in ("tool", "message", "entry")
+        for variant in ("padded", "plain")
+    ]
+    screen = term.wait("plugin transcript outputs", lambda screen: all(f"{label}-end" in screen for label in labels))
+    lines = screen.splitlines()
+    styled = term.screen(styled=True).splitlines()
+
+    def locate(marker):
+        matches = [(row, line.index(marker) + 1) for row, line in enumerate(lines, 1) if marker in line]
+        assert len(matches) == 1, screen
+        return matches[0]
+
+    reference_row, reference = locate("pty-transcript-reference")
+    assert lines[reference_row - 1][:reference - 1].strip() in ("┃", "│"), screen
+    columns = {notice: locate(notice)[1] for notice in (
+        "pty-plugin-info", "Warning: pty-plugin-warning", "Error: pty-plugin-error",
+    )}
+    for label in labels:
+        row, start = locate(f"{label}-start")
+        indent_row, indent = locate(f"{label}-indent")
+        end_row, end = locate(f"{label}-end")
+        assert indent_row == row + 2 and end_row == row + 3 and not lines[row].strip(), screen
+        assert indent == start + 4 and end == start, screen
+        # Capture the bold styling on the first body line.
+        prefix = styled[row - 1].split(f"{label}-start", 1)[0]
+        assert re.search(r"\x1b\[[\d;]*\b1(?:;\d+)*m", prefix), styled[row - 1]
+        columns[label] = start
+    print(f"{term.mode} first visible columns (1-based), built-in tool body={reference}: {columns}", flush=True)
+
+    if term.mode == "fullscreen":
+        marker = "pty-tool-padded-indent"
+        row, column = locate(marker)
+        term.click(column, row)
+        term.wait("clicking the plugin tool body expands the result", lambda screen: "pty-tool-padded-expanded" in screen)
+        term.click(column, row)
+        term.wait("clicking the plugin tool body again collapses it", lambda screen: "pty-tool-padded-expanded" not in screen)
+        print(f"PASS fullscreen tool body click at column {column}, row {row}", flush=True)
+    return reference, columns
+
+
+def verify_plugin_transcript(pi, tmux):
+    with terminal(pi, tmux, EXTENSION, mode="fullscreen", plugin_transcript=True) as term:
+        fullscreen_reference, fullscreen_columns = plugin_transcript_columns(term)
+    with terminal(pi, tmux, EXTENSION, mode="regular", plugin_transcript=True) as term:
+        regular_reference, regular_columns = plugin_transcript_columns(term)
+
+    assert regular_reference == 4 and all(
+        column == regular_reference for column in regular_columns.values()
+    ), (regular_reference, regular_columns)
+    assert fullscreen_reference == 6 and all(
+        column == fullscreen_reference for column in fullscreen_columns.values()
+    ), (fullscreen_reference, fullscreen_columns)
+    print("PASS plugin bodies align with built-in tool output in fullscreen and regular modes", flush=True)
+
+
 def executable(name):
     path = shutil.which(name)
     if path is None:
@@ -969,6 +1047,9 @@ def executable(name):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plugin-transcript", action="store_true", help="Run only the plugin transcript scenario")
+    args = parser.parse_args()
     pi = executable(os.environ.get("PI_BIN", "pi"))
     tmux = executable("tmux")
     version = subprocess.check_output([pi, "--version"], text=True, timeout=10).strip()
@@ -976,6 +1057,9 @@ def main():
         raise SystemExit(f"These tests require Pi 1.8.0, found {version}")
     if not EXTENSION.is_file():
         raise SystemExit(f"Extension entrypoint is missing: {EXTENSION}")
+    verify_plugin_transcript(pi, tmux)
+    if args.plugin_transcript:
+        return
     with terminal(pi, tmux, EXTENSION) as term:
         verify_welcome(term)
         verify(term)

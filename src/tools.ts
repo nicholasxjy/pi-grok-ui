@@ -62,6 +62,16 @@ export function terminalText(text: string): string {
 		.replace(/\p{Cc}/gu, (character) => character === "\n" ? character : "");
 }
 
+export function commonInset(lines: readonly string[]): number {
+	let inset = Infinity;
+	for (const line of lines) {
+		const first = stripTerminalSequences(line).search(/[^ ]/);
+		if (first === 0) return 0;
+		if (first > 0) inset = Math.min(inset, first);
+	}
+	return Number.isFinite(inset) ? inset : 0;
+}
+
 export function singleLine(text: string): string {
 	return terminalText(text.slice(0, TITLE_CHARS)).replace(/\n+/g, " ").trim();
 }
@@ -250,7 +260,9 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 		return paintPanelLine(rail, theme.fg(color, fit), visibleWidth(fit), room, theme, background);
 	}
 	if (row.component) {
-		return row.component.render(room).map(line => formatLine(terminalText(line).replace(/\n/g, " ").trimEnd(), row.color, row.background));
+		const lines = row.component.render(room).map(line => terminalText(line).replace(/\n/g, " ").trimEnd());
+		const inset = commonInset(lines);
+		return lines.map(line => formatLine(line.slice(inset), row.color, row.background));
 	}
 	if (row.shell) {
 		const wrapped = drawCommand(row.text, row.shell, theme, room);
@@ -320,7 +332,7 @@ export function toolRowLayout(width: number, fullscreen: boolean, pad: number, f
 	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth };
 }
 
-class ToolRows implements Component {
+export class ToolRows implements Component {
 	private width?: number;
 	private rendered: string[] = [];
 	private theme?: Theme;

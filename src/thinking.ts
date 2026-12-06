@@ -1,9 +1,10 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageComponent, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, type DefaultTextStyle, Markdown, type MarkdownTheme, MouseRegion, Spacer, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, type DefaultTextStyle, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { decorateSkill } from "./skill.ts";
+import { alignNotice, alignPluginRecord, isPluginRecord } from "./plugin-output.ts";
 import { fgAnsiFor, fgSlot, grokExtra } from "./palette.ts";
 
 interface MarkdownInternals {
@@ -326,16 +327,14 @@ export class ThinkingTranscript {
 		return true;
 	}
 
-	prepare() {
-		// Both Pi renderers mount the document's header and chat under the same container.
-		if (!this.chat) {
-			for (const root of this.tui.children) {
-				if (!(root instanceof Container)) continue;
-				const chat = root.children.find(child =>
-					child instanceof Container &&
-					child.children.some(item => item instanceof AssistantMessageComponent || item instanceof UserMessageComponent || item instanceof SkillInvocationMessageComponent));
-				if (chat instanceof Container) { this.chat = chat; break; }
-			}
+	prepare(header: Component | undefined) {
+		// In both modes Pi's document contains the header, loaded resources, then the chat.
+		// Locate it by our mounted header even when the very first chat row is a plugin notice.
+		if (!this.chat && header) {
+			const document = this.tui.children.find(root => root instanceof Container &&
+				root.children[0] instanceof Container && root.children[0].children.includes(header));
+			const chat = document instanceof Container ? document.children[2] : undefined;
+			if (chat instanceof Container) this.chat = chat;
 		}
 		if (!this.chat) return;
 		const children = this.chat.children;
@@ -354,6 +353,11 @@ export class ThinkingTranscript {
 			else if (child instanceof UserMessageComponent) this.decorateUser(child);
 			else if (child instanceof SkillInvocationMessageComponent) {
 				this.mounted.set(child, decorateSkill(child, this.theme, () => this.tui.mode === "fullscreen"));
+			} else if (child instanceof Text) {
+				this.mounted.set(child, alignNotice(child, () => this.tui.mode === "fullscreen", () => this.pi.getSettings().outputPad ?? 1));
+			} else if (isPluginRecord(child)) {
+				const restore = alignPluginRecord(child, () => this.tui.mode === "fullscreen");
+				if (restore) this.mounted.set(child, restore);
 			}
 		}
 		this.last = children.at(-1);

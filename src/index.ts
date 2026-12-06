@@ -94,7 +94,7 @@ export default function grokUI(pi: ExtensionAPI): void {
       header = new SessionHeader(instance, theme, {
         beforeRender: () => {
           stickyPrompt?.sync();
-          transcript?.prepare();
+          transcript?.prepare(header);
         },
         location: () => ({ branch: singleLine(footerData?.getGitBranch() ?? ""), directory }),
         usage: () => contextUsage,
