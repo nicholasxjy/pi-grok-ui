@@ -74,7 +74,7 @@ interface AltScreenInternals {
 	requestViewRender?(): void;
 	compositeScrollToEndIndicator?(screen: string[], layout: LayoutFrame, width: number): string[];
 	handleScrollToEndIndicatorMouseEvent?(event: AltScreenMouseRaw): boolean;
-	[STICKY_HOOK]?: boolean;
+	[STICKY_HOOK]?: object;
 }
 
 export interface FormatCacheEntry {
@@ -347,6 +347,8 @@ function cacheRefsMatch(refs: readonly ChildLinesLayout[], documentRoot: Compone
 
 export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyPromptController {
 	let active = true;
+	// Pi hands extension factories a Proxy over the live TUI, so identify our hook by owner rather than presence.
+	const owner = {};
 	const hookedInstances = new Set<AltScreenInternals>();
 	const formatCache: FormatCache = new WeakMap();
 	let promptCache: { width: number; refs: ChildLinesLayout[]; prompts: PromptSpan[] } | undefined;
@@ -370,14 +372,14 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 	const sync = () => {
 		if (!active || tui.mode !== "fullscreen") return;
 		const alt = tui as unknown as AltScreenInternals;
-		if (alt[STICKY_HOOK]) return;
+		if (alt[STICKY_HOOK] === owner) return;
 
 		const proto = Object.getPrototypeOf(tui) as AltScreenInternals | null;
 		const originalComposite = proto?.compositeScrollToEndIndicator;
 		const originalMouse = proto?.handleScrollToEndIndicatorMouseEvent;
 		if (typeof originalComposite !== "function" || typeof originalMouse !== "function") return;
 
-		alt[STICKY_HOOK] = true;
+		alt[STICKY_HOOK] = owner;
 
 		alt.compositeScrollToEndIndicator = function (
 			this: AltScreenInternals,
@@ -472,9 +474,16 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 		const targets = new Set<AltScreenInternals>(hookedInstances);
 		if (tui.mode === "fullscreen") targets.add(tui as unknown as AltScreenInternals);
 		for (const instance of targets) {
+			if (instance[STICKY_HOOK] !== owner) continue;
 			delete instance.compositeScrollToEndIndicator;
 			delete instance.handleScrollToEndIndicatorMouseEvent;
 			delete instance[STICKY_HOOK];
+			if (instance[STICKY_HOOK] !== owner) continue;
+			// Pi's TUI Proxy has no deleteProperty trap; restore the prototype methods through its set trap.
+			const proto = Object.getPrototypeOf(instance) as AltScreenInternals | null;
+			instance.compositeScrollToEndIndicator = proto?.compositeScrollToEndIndicator;
+			instance.handleScrollToEndIndicatorMouseEvent = proto?.handleScrollToEndIndicatorMouseEvent;
+			instance[STICKY_HOOK] = undefined;
 		}
 		hookedInstances.clear();
 		if (tui.mode === "fullscreen") tui.requestRender();

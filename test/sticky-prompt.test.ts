@@ -277,3 +277,41 @@ test("installStickyPrompt composites into TuiAltScreen, preserves scrollbar & ov
 	assert.equal(Object.hasOwn(tui, "compositeScrollToEndIndicator"), false);
 	assert.equal(Object.hasOwn(tui, "handleScrollToEndIndicatorMouseEvent"), false);
 });
+
+// Mirrors Pi's createInteractiveTuiReference(): extension factories receive this Proxy, which forwards
+// get/set/has/getPrototypeOf to the live TUI but has no deleteProperty or ownKeys trap.
+function piTuiReference(getTui: () => TuiAltScreen): TuiAltScreen {
+	return new Proxy({} as TuiAltScreen, {
+		get: (_target, property) => {
+			const tui = getTui();
+			const value = Reflect.get(tui, property, tui);
+			return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, tui, args) : value;
+		},
+		set: (_target, property, value) => Reflect.set(getTui(), property, value, getTui()),
+		has: (_target, property) => Reflect.has(getTui(), property),
+		getPrototypeOf: () => Reflect.getPrototypeOf(getTui()),
+	});
+}
+
+test("installStickyPrompt pins again after reinstall through Pi's TUI reference proxy", () => {
+	initTheme();
+	const tui = new TuiAltScreen(new MockTerminal(), false);
+	(tui as unknown as { altScreenActive: boolean }).altScreenActive = true;
+	const ref = piTuiReference(() => tui);
+
+	const doc = new Container();
+	doc.addChild(new UserMessageComponent("reinstalled prompt", getMarkdownTheme(), 3, [(md) => `❯ ${md}`]));
+	for (let i = 1; i <= 30; i++) doc.addChild(new Text(`body-line-${i}`, 2, 0));
+	tui.setLayoutRoot(new VStack([{ component: new ScrollView(doc, { follow: "end", primary: true }), basis: 0, grow: 1, shrink: 1, minSize: 1 }]));
+
+	// Another extension wrapping the editor factory makes Pi call ours again before the first frame.
+	installStickyPrompt(ref, () => testTheme).dispose();
+	const controller = installStickyPrompt(ref, () => testTheme);
+	tui.renderNow();
+	const screen = tui.getScreenLines().map(stripTerminalSequences);
+	assert.ok(screen[1].includes("❯ reinstalled prompt"), screen.join("\n"));
+
+	controller.dispose();
+	tui.renderNow();
+	assert.ok(!tui.getScreenLines().map(stripTerminalSequences)[1].includes("❯ reinstalled prompt"));
+});
