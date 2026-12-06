@@ -6,7 +6,6 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TerminalColorMode, TUI } from "@earendil-works/pi-tui";
 import day from "../themes/grok-ui-day.json" with { type: "json" };
 import night from "../themes/grok-ui-night.json" with { type: "json" };
-import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 import { aligned, statusInset } from "./header.ts";
 
@@ -71,7 +70,6 @@ interface FooterState {
 	working(): boolean;
 	completing(): boolean;
 	usage(): string;
-	showUsage(): boolean;
 	model(): string;
 	syncPalette(): void;
 }
@@ -92,7 +90,6 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 		interrupt: string | undefined;
 		statuses: string;
 		context: string;
-		dockedUsage: string;
 		model: string;
 	} | undefined;
 	let lines: string[] = [];
@@ -112,10 +109,9 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 			const welcome = state.welcome();
 			const working = state.working();
 			const compact = tui.terminal.rows < 14;
-			const context = state.usage();
+			const context = mode === "regular" ? state.usage() : "";
 			const model = state.model();
 			if (mode === "regular" && state.completing()) return statuses ? [theme.fg("muted", truncateToWidth(statuses, width))] : [];
-			const dockedUsage = state.showUsage() ? context : "";
 			const themeName = theme.name;
 			const colorMode = theme.getColorMode();
 			const themeColors = theme.colors;
@@ -135,14 +131,13 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 				cached.interrupt === interrupt &&
 				cached.statuses === statuses &&
 				cached.context === context &&
-				cached.dockedUsage === dockedUsage &&
 				cached.model === model
 			) {
 				return lines;
 			}
 			cached = {
 				themeName, colorMode, themeColors, width, mode, welcome, working, compact,
-				submit, newline, expand, interrupt, statuses, context, dockedUsage, model,
+				submit, newline, expand, interrupt, statuses, context, model,
 			};
 			if (mode === "regular") {
 				const details = [model, context, expand && `${expand} tools`, statuses].filter(Boolean).join(" · ");
@@ -151,17 +146,10 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 			}
 			const inset = statusInset(width);
 			const room = width - 2 * inset;
-			const extra = grokExtra(theme);
-			let right = "";
+			let right = statuses ? theme.fg("muted", statuses) : "";
 			if (welcome) {
 				const version = theme.style("Pi  ", { fg: "text", bold: true }) + theme.fg("muted", VERSION);
-				right = statuses
-					? theme.fg("muted", statuses) + theme.style("  │  ", { fg: "muted", dim: true }) + version
-					: version;
-			} else {
-				const divider = fgSlot(theme, extra?.statusDivider, "dim", "  │  ");
-				const parts = [statuses && theme.fg("muted", statuses), dockedUsage && theme.fg("muted", dockedUsage)].filter(Boolean);
-				right = parts.join(divider);
+				right = right ? right + theme.style("  │  ", { fg: "muted", dim: true }) + version : version;
 			}
 			const hints = working ? [[interrupt, "cancel"], [expand, "tools"]] : [[submit, "send"], [newline, "newline"], [expand, "tools"], ["/hotkeys", "shortcuts"]];
 			let left = "";

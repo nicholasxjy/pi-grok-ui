@@ -16,7 +16,6 @@ export interface GrokExtraPalette {
 	readonly bgLight: string;
 	readonly bgHighlight: string;
 	readonly welcomeBorder: string;
-	readonly statusDivider: string;
 	readonly grayBright: string;
 	readonly grayBrightUnfocused: string;
 	readonly unfocusedChevron: string;
@@ -38,7 +37,6 @@ const NIGHT_EXTRA: GrokExtraPalette = {
 	bgLight: "#242424",
 	bgHighlight: "#363636",
 	welcomeBorder: "#333333",
-	statusDivider: "#414141",
 	grayBright: "#808080",
 	grayBrightUnfocused: "#5C5C5C",
 	unfocusedChevron: "#414141",
@@ -60,7 +58,6 @@ const DAY_EXTRA: GrokExtraPalette = {
 	bgLight: "#DEDEDE",
 	bgHighlight: "#C6C6C6",
 	welcomeBorder: "#CDCDCD",
-	statusDivider: "#BEBEBE",
 	grayBright: "#888888",
 	grayBrightUnfocused: "#AAAAAA",
 	unfocusedChevron: "#BEBEBE",

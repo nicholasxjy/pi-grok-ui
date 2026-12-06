@@ -220,7 +220,6 @@ test("SessionHeader and footer refresh when live theme Proxy changes colorMode a
 		working: () => false,
 		completing: () => false,
 		usage: () => "1k / 100k",
-		showUsage: () => true,
 		model: () => "m · p",
 		syncPalette() {},
 	});

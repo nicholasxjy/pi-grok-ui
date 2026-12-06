@@ -390,18 +390,13 @@ def verify_fixed_topbar(term):
     print("PASS fixed topbar through streaming, wheel scrolling, narrow resize, sticky click and /new", flush=True)
 
 
-def assert_footer_shortcuts(screen, width, shortcuts, usage=None):
+def assert_footer_shortcuts(screen, width, shortcuts):
     lines = screen.splitlines()
     frame = composer(screen, width)
     assert frame, screen
     after_frame = lines[lines.index(frame[1]) + 1:]
     content = [line.strip() for line in after_frame if line.strip()]
-    assert len(content) == 1, screen
-    footer = content[0]
-    if usage:
-        assert footer.endswith(usage), screen
-        footer = footer.removesuffix(usage).rstrip()
-    assert footer == HINT_SEPARATOR.join(shortcuts), screen
+    assert content == [HINT_SEPARATOR.join(shortcuts)], screen
 
 
 def selected_command(screen, command):
@@ -561,6 +556,7 @@ def verify(term):
     ))
     screen = term.wait("restored turn duration", lambda screen: "Worked for" in screen)
     assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS)
     print("PASS /new restores welcome and /resume restores the transcript")
 
 
@@ -609,7 +605,7 @@ def verify_palette(term):
     screen = term.wait("reload completed with night palette and updated shortcut hint", lambda screen: (
         "Reloaded keybindings" in screen and "Ctrl+E:tools" in screen and night in term.screen(styled=True)
     ))
-    assert_footer_shortcuts(screen, WIDE, (*SHORTCUTS[:2], "Ctrl+E:tools", SHORTCUTS[3]), usage="2 / 16.4k")
+    assert_footer_shortcuts(screen, WIDE, (*SHORTCUTS[:2], "Ctrl+E:tools", SHORTCUTS[3]))
     term.key("C-e")
     screen = term.wait("Ctrl+E expands the restored tools", lambda screen: (
         SCRIPT_DETAIL in screen and f"❯ {PROMPT}" in screen

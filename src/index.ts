@@ -32,7 +32,6 @@ export default function grokUI(pi: ExtensionAPI): void {
   let editor: GrokEditor | undefined;
   let canvas: CanvasBackgroundController | undefined;
   let stickyPrompt: StickyPromptController | undefined;
-  let showUsageInFooter = false;
   let contextUsage = "";
   let editorKeys: KeybindingsManager | undefined;
   let started: number | undefined;
@@ -80,7 +79,6 @@ export default function grokUI(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui") return;
     const populated = hasTranscript(ctx);
     const welcome = (event.reason === "startup" || event.reason === "new") && !populated;
-    showUsageInFooter = populated;
     started = undefined;
     syncDefaultPalette(pi, ctx);
     ctx.ui.setWorkingIndicator({ frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], intervalMs: 80 });
@@ -181,7 +179,7 @@ export default function grokUI(pi: ExtensionAPI): void {
       return footer(instance, theme, data, {
         keys: () => editorKeys, welcome: () => header?.isWelcome ?? false,
         working: () => started !== undefined, completing: () => editor?.isShowingCommandMenu() ?? false,
-        usage: () => contextUsage, showUsage: () => showUsageInFooter, model,
+        usage: () => contextUsage, model,
         syncPalette: restorePaletteAfterHostReload,
       });
     });
@@ -216,7 +214,6 @@ export default function grokUI(pi: ExtensionAPI): void {
   pi.on("agent_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
     header?.setWelcome(false);
-    showUsageInFooter = true;
     started ??= performance.now();
     tui?.requestRender();
   });
@@ -232,8 +229,7 @@ export default function grokUI(pi: ExtensionAPI): void {
   });
   pi.on("session_tree", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
-    showUsageInFooter = hasTranscript(ctx);
-    header?.setWelcome(!showUsageInFooter && !editor?.getText());
+    header?.setWelcome(!hasTranscript(ctx) && !editor?.getText());
     refreshContext(ctx);
   });
   pi.on("session_compact", (_event, ctx) => refreshContext(ctx));
