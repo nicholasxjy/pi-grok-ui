@@ -66,16 +66,18 @@ interface HeaderLocation {
 	diff: string;
 }
 
-function formatLocation({ directory, branch, diff }: HeaderLocation, width: number): string {
+function formatLocation({ directory, branch, diff }: HeaderLocation, width: number) {
 	const leaf = basename(directory) || directory;
 	let git = branch ? ` · ${branch}` : "";
-	if (git && diff && visibleWidth(`${leaf}${git} ${diff}`) <= width) git += ` ${diff}`;
 	if (visibleWidth(leaf + git) > width) git = "";
-	const pathWidth = width - visibleWidth(git);
-	if (visibleWidth(directory) <= pathWidth) return directory + git;
-	const shortPath = `…/${leaf}`;
-	const path = visibleWidth(shortPath) <= pathWidth ? shortPath : truncateToWidth(leaf, pathWidth, "…");
-	return path + git;
+	const counts = git && diff && visibleWidth(`${leaf}${git} ${diff}`) <= width ? ` ${diff}` : "";
+	const pathWidth = width - visibleWidth(git + counts);
+	let path = directory;
+	if (visibleWidth(directory) > pathWidth) {
+		const shortPath = `…/${leaf}`;
+		path = visibleWidth(shortPath) <= pathWidth ? shortPath : truncateToWidth(leaf, pathWidth, "…");
+	}
+	return { label: path + git, counts };
 }
 
 interface HeaderData {
@@ -216,7 +218,8 @@ export class SessionHeader implements Component {
 
 	private renderRegular(width: number, location: HeaderLocation, model: string) {
 		const boxed = this.regularCard && width >= 12;
-		const text = this.theme.fg("muted", formatLocation(location, boxed ? width - 3 : width));
+		const { label, counts } = formatLocation(location, boxed ? width - 3 : width);
+		const text = this.theme.fg("muted", label + counts);
 		if (!boxed) {
 			this.regularLocationRow = text;
 			this.rows.push(text);
@@ -294,8 +297,11 @@ export class SessionHeader implements Component {
 	renderTopbar(width: number): string {
 		if (width < 1) return "";
 		const inset = statusInset(width);
-		const location = formatLocation(this.data.location(), width - 2 * inset);
-		return " ".repeat(inset) + this.theme.fg(this.welcome ? "dim" : "accent", location);
+		const { label, counts } = formatLocation(this.data.location(), width - 2 * inset);
+		const coloredCounts = counts.replace(/\+\d+|−\d+/g, count =>
+			this.theme.fg(count.startsWith("+") ? "toolDiffAdded" : "toolDiffRemoved", count),
+		);
+		return " ".repeat(inset) + this.theme.fg(this.welcome ? "dim" : "accent", label) + coloredCounts;
 	}
 
 	render(width: number): string[] {

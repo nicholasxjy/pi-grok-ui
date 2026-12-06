@@ -76,6 +76,19 @@ test("fullscreen topbar shows only the directory and whole Git fields that fit",
 	assert.equal(row(100), location.directory);
 });
 
+test("fullscreen topbar uses the theme's diff colors for Git counts", () => {
+	for (const appearance of ["dark", "light"] as const) {
+		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
+		const { header, location } = setup("fullscreen", theme);
+		location.diff = "+23 −12";
+		const counts = `${theme.fg("toolDiffAdded", "+23")} ${theme.fg("toolDiffRemoved", "−12")}`;
+		const path = `${location.directory} · main`;
+		assert.equal(header.renderTopbar(80), `  ${theme.fg("dim", path)} ${counts}`);
+		header.setWelcome(false);
+		assert.equal(header.renderTopbar(80), `  ${theme.fg("accent", path)} ${counts}`);
+	}
+});
+
 test("topbar preserves unrestricted host output and detaches from nested layouts", () => {
 	class TestRenderer extends TuiAltScreen {
 		get root() { return this.getMountedRoots()[0]; }
