@@ -10,9 +10,10 @@ import type {
 	ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { Component } from "@earendil-works/pi-tui";
+import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { fgSlot, grokExtra } from "./palette.ts";
 import { highlightCommand } from "./shell-highlight.ts";
+import { isInlineImageRow, NativeToolBody } from "./tool-body.ts";
 
 const PREVIEW_CHARS = 4096;
 const TITLE_CHARS = 512;
@@ -37,7 +38,7 @@ type Block = {
 	rail?: ThemeColor;
 	background?: ThemeBg;
 	diff?: boolean;
-	component?: Component;
+	native?: NativeToolBody;
 	numbered?: boolean;
 	header?: readonly HeaderSpan[];
 	shell?: "bash" | "powershell";
@@ -127,7 +128,9 @@ function paintPanelLine(rail: string, styledBody: string, bodyWidth: number, roo
 	if (!background || theme.getBgAnsi(background) === "\x1b[49m") return line;
 	const fill = " ".repeat(Math.max(0, room - bodyWidth));
 	const bgAnsi = theme.getBgAnsi(background);
-	const reapplied = line.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
+	const reapplied = line.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`)
+		.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`)
+		.replaceAll("\x1b[m", `\x1b[m${bgAnsi}`);
 	return `${bgAnsi}${reapplied}${fill}\x1b[49m`;
 }
 
@@ -136,7 +139,6 @@ function drawDiffRow(
 	theme: Theme,
 	room: number,
 	rail: string,
-	fallbackColor: ThemeColor,
 	fullscreen: boolean,
 ): string | undefined {
 	const hasAddBg = fullscreen && theme.getBgAnsi("toolSuccessBg") !== "\x1b[49m";
@@ -259,11 +261,6 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 		const fit = stripTerminalSequences(truncateToWidth(text, room));
 		return paintPanelLine(rail, theme.fg(color, fit), visibleWidth(fit), room, theme, background);
 	}
-	if (row.component) {
-		const lines = row.component.render(room).map(line => terminalText(line).replace(/\n/g, " ").trimEnd());
-		const inset = commonInset(lines);
-		return lines.map(line => formatLine(line.slice(inset), row.color, row.background));
-	}
 	if (row.shell) {
 		const wrapped = drawCommand(row.text, row.shell, theme, room);
 		for (const line of wrapped.slice(0, limit)) rendered.push(rail + truncateToWidth(line, room) + "\x1b[39m");
@@ -279,7 +276,7 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 			break;
 		}
 		if (row.diff) {
-			const diffLine = drawDiffRow(line, theme, room, rail, row.color, fullscreen);
+			const diffLine = drawDiffRow(line, theme, room, rail, fullscreen);
 			if (diffLine !== undefined) {
 				rendered.push(diffLine);
 				continue;
@@ -332,7 +329,7 @@ export function toolRowLayout(width: number, fullscreen: boolean, pad: number, f
 	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth };
 }
 
-export class ToolRows implements Component {
+class ToolRows implements Component {
 	private width?: number;
 	private rendered: string[] = [];
 	private theme?: Theme;
@@ -342,6 +339,9 @@ export class ToolRows implements Component {
 	private frame?: ThemeColor;
 	private fullscreen = false;
 	private separateResult = false;
+	nativeBody?: NativeToolBody;
+	private nativeBounds?: { x: number; y: number; width: number; height: number };
+	private nativeLines?: readonly string[];
 
 	update(
 		theme: Theme,
@@ -351,10 +351,11 @@ export class ToolRows implements Component {
 		frame: ThemeColor | undefined,
 		fullscreen: boolean,
 		separateResult: boolean,
+		nativeBody?: NativeToolBody,
 	): this {
 		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
 			const old = this.blocks[index];
-			return !value.component && !old.component && value.text === old.text && value.lines === old.lines &&
+			return value.native === old.native && value.text === old.text && value.lines === old.lines &&
 				value.headLines === old.headLines && value.tailLines === old.tailLines &&
 				value.color === old.color && value.rail === old.rail &&
 				value.background === old.background && value.diff === old.diff &&
@@ -373,20 +374,33 @@ export class ToolRows implements Component {
 		this.blocks = blocks;
 		this.pad = pad;
 		this.hint = hint;
+		this.nativeBody = nativeBody;
 		return this;
 	}
 
 	invalidate(): void {
 		this.width = undefined;
-		for (const row of this.blocks) row.component?.invalidate();
+		this.nativeBounds = undefined;
+		this.nativeBody?.invalidate();
 	}
 
-	get childComponent(): Component | undefined {
-		return this.blocks[0]?.component;
+	handleMouse(event: TuiMouseEvent) {
+		const bounds = this.nativeBounds;
+		if (!bounds) return undefined;
+		const x = event.x - bounds.x;
+		const y = event.y - bounds.y;
+		if (x < 0 || x >= bounds.width || y < 0 || y >= bounds.height) return undefined;
+		return this.nativeBody?.handleMouse({ ...event, x, y, width: bounds.width, height: bounds.height });
 	}
 
 	render(width: number): string[] {
-		if (width === this.width) return this.rendered;
+		// Native controls can redraw on input without a tool update. Reuse the panel when their lines are unchanged.
+		let updatedBody: readonly string[] | undefined;
+		if (width === this.width) {
+			if (!this.nativeBounds) return this.rendered;
+			updatedBody = this.nativeBody?.render(this.nativeBounds.width);
+			if (updatedBody === this.nativeLines) return this.rendered;
+		}
 		const theme = this.theme;
 		if (!theme || width < 1) return [];
 		const rendered: string[] = [];
@@ -395,10 +409,24 @@ export class ToolRows implements Component {
 		if (this.fullscreen && this.separateResult && this.blocks.length) {
 			rendered.push(separator);
 		}
+		this.nativeBounds = undefined;
 		for (const row of this.blocks) {
 			const rail = !this.fullscreen && row.rail && bodyWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
-			for (const line of drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen)) rendered.push(prefix + line);
+			if (row.native) {
+				const railWidth = visibleWidth(rail);
+				const room = bodyWidth - railWidth;
+				const lines = updatedBody ?? row.native.render(room);
+				this.nativeLines = lines;
+				this.nativeBounds = { x: visibleWidth(prefix) + railWidth, y: rendered.length, width: room, height: lines.length };
+				for (const line of lines) {
+					if (isInlineImageRow(line)) rendered.push(prefix + rail + line);
+					else rendered.push(prefix + paintPanelLine(rail, theme.fg(row.color, line), visibleWidth(line) + railWidth, bodyWidth, theme, row.background));
+				}
+			} else {
+				for (const line of drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen)) rendered.push(prefix + line);
+			}
 		}
+		if (this.nativeBounds?.height === 0 && this.separateResult && rendered.length === 1 && rendered[0] === separator) rendered.pop();
 		this.width = width;
 		this.rendered = rendered;
 		return rendered;
@@ -421,11 +449,23 @@ function rows(
 	hasRail: boolean,
 	separateResult = false,
 	frameColor = statusColor(context),
+	nativeBody?: NativeToolBody,
 ): Component {
 	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
 	const key = context.keyText("app.tools.expand");
 	const frame = fullscreen && hasRail ? frameColor : undefined;
-	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", frame, fullscreen, separateResult);
+	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", frame, fullscreen, separateResult, nativeBody);
+}
+
+function renderNativeBody(context: Context, render: (context: Context) => Component): NativeToolBody | undefined {
+	const previous = context.lastComponent instanceof ToolRows ? context.lastComponent.nativeBody : undefined;
+	try {
+		const component = render({ ...context, lastComponent: previous?.component });
+		return previous?.component === component ? previous : new NativeToolBody(component);
+	} catch {
+		// Match Pi's native renderer fallback, using the Grok layout for the raw arguments or result.
+		return undefined;
+	}
 }
 
 const fileActions = new Map([
@@ -778,17 +818,23 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, c
 	return blocks;
 }
 
-function renderers(name: string, fullscreen: () => boolean, nativeResult?: ToolRenderers["renderResult"]): ToolRenderers {
+function renderers(name: string, fullscreen: () => boolean, native?: ToolRenderers): ToolRenderers {
 	const shell = commandShells.get(name);
 	const executionStyle = executionTools.has(name);
 	const hasRail = executionStyle || name === "codemode";
+	const agent = name === "Agent" || name === "SubagentWorkflow";
+	const { renderCall: nativeCall, renderResult: nativeResult } = native ?? {};
 	return {
 		renderShell: "self",
 		renderCall(value: unknown, theme, context: Context) {
 			const args = fields(value);
-			const header = buildCallHeader(name, args, theme, context);
+			const body = nativeCall && renderNativeBody(context, ctx => nativeCall(value, theme, ctx));
+			// Custom call renderers control which arguments are safe to display.
+			const header = buildCallHeader(name, body ? {} : args, theme, context);
 			const blocks = [block(header.map((s) => s.text).join(""), "toolTitle", { header })];
-			if (shell && args.command) {
+			if (body) {
+				blocks.push(block("", "toolOutput", { native: body, rail: "borderMuted" }));
+			} else if (shell && args.command) {
 				const command = string(args.command);
 				blocks.push(preview(context.expanded ? command : scriptHeader(command, false).rest, "mdCode", context.expanded ? undefined : 2, {
 					rail: statusColor(context), shell,
@@ -810,7 +856,7 @@ function renderers(name: string, fullscreen: () => boolean, nativeResult?: ToolR
 					blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
 				}
 			}
-			return rows(theme, context, blocks, fullscreen(), hasRail);
+			return rows(theme, context, blocks, fullscreen(), hasRail, false, statusColor(context), body);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
@@ -820,10 +866,13 @@ function renderers(name: string, fullscreen: () => boolean, nativeResult?: ToolR
 			const color: ThemeColor = failed ? "error" : "toolOutput";
 			const background = framed && !(executionStyle && failed) ? "toolPendingBg" : undefined;
 			// Only the provider can draw its live workflow tree and foreground handoff hint.
-			if (nativeResult && !failed && (status === "running" || (name === "SubagentWorkflow" && string(details.taskId)))) {
-				const lastComponent = context.lastComponent instanceof ToolRows ? context.lastComponent.childComponent : undefined;
-				const component = nativeResult(result, { expanded, isPartial }, theme, { ...context, lastComponent });
-				return rows(theme, context, [block("", color, { component, rail: statusColor(context), background })], framed, hasRail, true);
+			const liveAgent = !failed && (status === "running" || (name === "SubagentWorkflow" && string(details.taskId)));
+			const body = nativeResult && (!agent || liveAgent) &&
+				renderNativeBody(context, ctx => nativeResult(result, { expanded, isPartial }, theme, ctx));
+			if (body) {
+				const railColor = statusColor(context);
+				const blocks = [block("", color, { native: body, rail: agent ? railColor : "borderMuted", background })];
+				return rows(theme, context, blocks, framed, hasRail, true, railColor, body);
 			}
 			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background) : [];
 			const callBlockCount = blocks.length;
@@ -886,10 +935,8 @@ function renderers(name: string, fullscreen: () => boolean, nativeResult?: ToolR
 
 const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "codemode", ...executionTools]);
 
-export function resolveToolRenderer(name: string, next: Parameters<ToolRendererResolver>[1], fullscreen = () => true): ToolRenderers | undefined {
-	if (name === "Agent" || name === "SubagentWorkflow") return renderers(name, fullscreen, next()?.renderResult);
+export function resolveToolRenderer(name: string, next: Parameters<ToolRendererResolver>[1], fullscreen = () => true): ToolRenderers {
+	if (name === "Agent" || name === "SubagentWorkflow") return renderers(name, fullscreen, { renderResult: next()?.renderResult });
 	if (styledPiTools.has(name)) return renderers(name, fullscreen);
-	const existing = next();
-	// A third-party renderer can have its own interactive controls, beyond drawing text.
-	return existing?.renderCall || existing?.renderResult ? existing : renderers(name, fullscreen);
+	return renderers(name, fullscreen, next());
 }

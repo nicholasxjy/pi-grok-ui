@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
-EXTENSION = PROJECT / "src" / "index.ts"
+EXTENSION = Path(os.environ.get("GROK_EXTENSION", PROJECT / "src" / "index.ts")).resolve()
 WIDE = 100
 NARROW = 38
 HEIGHT = 40
@@ -57,7 +57,7 @@ STARTUP_ERROR = re.compile(
 class PiTerminal:
     def __init__(
         self, root, pi, tmux, extension, *, mode="fullscreen", package=None,
-        reasoning=False, skill=False, plugin_transcript=False, workspace_name="workspace",
+        reasoning=False, skill=False, plugin_transcript=False, render_hooks=False, workspace_name="workspace",
     ):
         self.root = root
         self.workspace = root / workspace_name
@@ -69,6 +69,7 @@ class PiTerminal:
         self.package = package
         self.reasoning = reasoning
         self.plugin_transcript = plugin_transcript
+        self.render_hooks = render_hooks
         self.env = {
             "PATH": os.environ["PATH"],
             "HOME": str(root / "home"),
@@ -106,29 +107,31 @@ class PiTerminal:
         return result.stdout
 
     def start(self):
-        extensions = ["-e", str(self.extension)] if self.extension else []
         if self.package:
             subprocess.run(
                 [self.pi, "--agent-dir", str(self.root / "agent"), "install", str(self.package)],
                 cwd=self.workspace, env=self.env, check=True, capture_output=True, timeout=10,
             )
-        else:
-            extensions = ["-ne", *extensions]
         self.run(
             "new-session", "-d", "-s", "pty", "-x", str(WIDE), "-y", str(HEIGHT),
             "-c", str(self.workspace), ";", "set-option", "remain-on-exit", "on",
             ";", "set-option", "-s", "extended-keys", "on",
             ";", "set-option", "-s", "extended-keys-format", "csi-u",
         )
-        if self.plugin_transcript:
+        self.launch()
+
+    def launch(self, *, fixture=True):
+        extensions = ["-e", str(self.extension)] if self.extension else []
+        if not self.package:
+            extensions.insert(0, "-ne")
+        tools = ["read", "bash", "codemode"]
+        if fixture and (self.plugin_transcript or self.render_hooks):
             extensions += ["-e", str(HERE / "plugin-transcript.mjs")]
-        tools = "read,bash,codemode"
-        if self.plugin_transcript:
-            tools += ",pty_transcript"
+            tools.extend(["spindle_dial", "spindle_stamp", "spindle_plain"] if self.render_hooks else ["pty_transcript"])
         self.run(
             "respawn-pane", "-k", "-t", self.target, "--",
             self.pi, *extensions, "-e", str(HERE / "provider.mjs"),
-            "-e", "builtin:codemode", "--tools", tools,
+            "-e", "builtin:codemode", "--tools", ",".join(tools),
             "--model", "pty-fixture/pty-reasoning" if self.reasoning else "pty-fixture/pty-model",
             "--thinking", "xhigh" if self.reasoning else "off",
             "--agent-dir", str(self.root / "agent"), "--session-dir", str(self.root / "sessions"),
@@ -1011,7 +1014,8 @@ def plugin_transcript_columns(term):
         row, start = locate(f"{label}-start")
         indent_row, indent = locate(f"{label}-indent")
         end_row, end = locate(f"{label}-end")
-        assert indent_row == row + 2 and end_row == row + 3 and not lines[row].strip(), screen
+        blank = "│" if term.mode == "regular" and label.startswith("pty-tool-") else ""
+        assert indent_row == row + 2 and end_row == row + 3 and lines[row].strip() == blank, screen
         assert indent == start + 4 and end == start, screen
         # Capture the bold styling on the first body line.
         prefix = styled[row - 1].split(f"{label}-start", 1)[0]
@@ -1043,6 +1047,174 @@ def verify_plugin_transcript(pi, tmux):
         column == fullscreen_reference for column in fullscreen_columns.values()
     ), (fullscreen_reference, fullscreen_columns)
     print("PASS plugin bodies align with built-in tool output in fullscreen and regular modes", flush=True)
+
+
+def verify_render_hooks(pi, tmux, *, probe=False):
+    checks = []
+    for mode in ("fullscreen", "regular"):
+        try:
+            with terminal(pi, tmux, EXTENSION, mode=mode, render_hooks=True) as term:
+                render_hooks_scenario(term, checks, probe=probe)
+        except AssertionError as error:
+            if not probe:
+                raise
+            checks.append(str(error))
+            print(f"MISS {mode} scenario could not continue\n{error}", flush=True)
+    failures = [check for check in checks if check]
+    if failures and not probe:
+        raise AssertionError("\n\n".join(failures))
+    if not failures:
+        print("PASS third-party render hooks, component input, and resume without the fixture", flush=True)
+
+
+def render_hooks_scenario(term, checks, *, probe):
+    fullscreen = term.mode == "fullscreen"
+    title = "Call spindle_dial"
+    target = "pty-dial-target"
+    raw_tail = "pty-raw-dial-tail"
+    frame_markers = ("spindle_", "pty-dial-", "pty-stamp-", "pty-raw-", "Resume Session", "Resumed session")
+
+    def evidence_rows(screen):
+        return "\n".join(f"{i}: {line.rstrip()!r}" for i, line in enumerate(screen.splitlines(), 1)
+                         if any(marker in line for marker in frame_markers) and "pty-raw-dial-line-" not in line)
+
+    def record(label, ok, evidence):
+        label = f"{term.mode} {label}"
+        if probe:
+            print(f"{'OK' if ok else 'MISS'} {label}", flush=True)
+        if not ok:
+            if isinstance(evidence, str):
+                evidence = evidence_rows(evidence) or evidence.strip()
+            checks.append(f"{label}\n{evidence}")
+
+    def frame(label, ready):
+        try:
+            screen = term.wait(label, ready, timeout=2 if probe else 8)
+        except AssertionError:
+            screen = term.screen()
+            record(f"wait for {label}", False, screen)
+        styled = term.screen(styled=True)
+        if probe:
+            print(f"{term.mode} {label}\n" + (evidence_rows(styled) or "(no matching rows)"), flush=True)
+        return screen, styled
+
+    def submit(text):
+        term.type(text)
+        term.key("Enter")
+
+    def active_draft(screen):
+        if fullscreen:
+            return has_prompt(screen, WIDE, "x")
+        return bool(re.search(r"(?m)^❯ x *$", screen))
+
+    term.resize(WIDE, 66)
+    term.wait("render-hooks startup", lambda screen: len(screen.splitlines()) == 66 and MODEL in screen)
+    submit("PTY exercise render hooks")
+    partial = "pty-dial-partial"
+    screen, styled = frame("partial", lambda s: partial in s or "pty-raw-dial-partial" in s)
+    record("partial update uses the custom body", partial in screen and "pty-raw-dial-partial" not in screen, screen)
+    record("pending common title", f"◇ {title}" in screen, screen)
+    if partial in screen:
+        row = next(line for line in styled.splitlines() if partial in line)
+        record("initial custom body keeps bold ANSI", bool(re.search(
+            r"\x1b\[[\d;]*\b1(?:;\d+)*m", row.split(partial, 1)[0],
+        )), row)
+    if fullscreen:
+        record("common title and body share the fullscreen main column", bool(re.search(
+            rf"(?m)^     ◇ {title}.*\n(?:^ *\n)?^     {partial}", screen,
+        )), screen)
+        try:
+            assert_tool_background(styled, partial, "night", WIDE, railed=False)
+        except (AssertionError, ValueError):
+            record("custom body uses the fullscreen tool panel background", False, styled)
+        else:
+            record("custom body uses the fullscreen tool panel background", True, styled)
+
+    term.key("C-o")
+    screen, _ = frame("partial expanded", lambda s: target in s or '"fail": false' in s)
+    record("Ctrl+O expands the live component", target in screen, screen)
+
+    mouse_state = None
+    if fullscreen:
+        hit = next(((i, line) for i, line in enumerate(screen.splitlines(), 1) if target in line), None)
+        if hit:
+            row, line = hit
+            width = re.search(r"paint=(\d+)", line)
+            term.click(line.index(target) + 4, row)
+            screen, _ = frame("mouse", lambda s: "mouse=3,1," in s or target not in s)
+            mouse_state = f"mouse=3,1,{width[1]}" if width else None
+            record("body click uses component-local x, y and render width", mouse_state and mouse_state in screen, screen)
+            term.key("x")
+            screen, _ = frame("input", lambda s: "keys=1" in s or active_draft(s))
+            record("clicked component receives focus and keyboard input", "focus=1 keys=1" in screen, screen)
+        else:
+            record("body click uses component-local x, y and render width", False, screen)
+            record("clicked component receives focus and keyboard input", False, screen)
+
+    (term.workspace / "finish-dial").touch()
+    screen, _ = frame("success", lambda s: FINISHED in s)
+    record("success keeps the custom body and expanded state", all(
+        marker in screen for marker in ("pty-dial-success", target)
+    ) and "pty-raw-dial-success" not in screen, screen)
+    record("success common title", f"◆ {title}" in screen, screen)
+    if fullscreen:
+        record("component state survives partial-to-success redraw", mouse_state and bool(re.search(
+            rf"{mouse_state} focus=[01] keys=1", screen,
+        )), screen)
+        # Return focus to the editor before sending the next fixture prompt.
+        editor = next(((i, line) for i, line in reversed(list(enumerate(screen.splitlines(), 1)))
+                       if re.match(r"^\s*│\s*❯", line)), None)
+        if editor:
+            row, line = editor
+            term.click(line.index("❯") + 3, row)
+        if active_draft(screen):
+            term.key("C-u")
+
+    submit("PTY exercise render failure")
+    screen, styled = frame("failure and fallback tools", lambda s: s.count(FINISHED) == 2)
+    failure_screen = screen.partition("PTY exercise render failure")[2]
+    failure_style = styled.partition("PTY exercise render failure")[2]
+    record("failure uses the custom body", "pty-dial-failure" in failure_screen and
+           "pty-raw-dial-error" not in failure_screen, screen)
+    error_color = theme_color("night", "error")
+    record("failed common title uses the error color", any(
+        f"◆ {title}" in re.sub(r"\x1b\[[\d;]*m", "", line) and error_color in line
+        for line in failure_style.splitlines()
+    ), styled)
+    record("call-only tool keeps its custom call and raw result", all(
+        marker in failure_screen for marker in ("pty-stamp-custom", "pty-raw-stamp")
+    ), screen)
+    stamp = failure_screen.partition("◆ Call spindle_stamp")[2].partition("◆ Call spindle_plain")[0]
+    stamp_body = stamp.partition("pty-stamp-custom")[2]
+    record("expanded custom call sits between the common title and generic result", "pty-raw-stamp" in stamp_body, screen)
+    plain = failure_screen.partition("◆ Call spindle_plain")[2]
+    record("hook-free tool uses the common title and raw result", "pty-raw-plain" in plain, screen)
+
+    messages = [entry["message"] for path in (term.root / "sessions").glob("*.jsonl")
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if (entry := json.loads(line)).get("type") == "message" and entry["message"]["role"] == "toolResult"]
+    raw_messages = {message["toolCallId"]: "\n".join(
+        block["text"] for block in message["content"] if block["type"] == "text"
+    ) for message in messages}
+    record("session stores raw final tool results", all(marker in raw_messages.get(call_id, "") for call_id, marker in (
+        ("pty-dial-success", raw_tail), ("pty-dial-failure", "pty-raw-dial-error"),
+        ("pty-stamp", "pty-raw-stamp"), ("pty-plain", "pty-raw-plain"),
+    )) and all("pty-dial-partial" not in text and "pty-raw-dial-partial" not in text
+               for text in raw_messages.values()), raw_messages)
+
+    term.launch(fixture=False)
+    term.wait("Pi restarted without the tool fixture", lambda s: MODEL in s and FINISHED not in s)
+    submit("/resume")
+    frame("resume picker", lambda s: "Resume Session" in s and SESSION_NAME in s)
+    term.key("Enter")
+    screen, _ = frame("resumed", lambda s: FINISHED in s and "Resumed session" in s)
+    record("resume uses saved raw results without the fixture", all(
+        marker in screen for marker in ("pty-raw-dial-success", "pty-raw-dial-error", "pty-raw-stamp", "pty-raw-plain")
+    ) and all(marker not in screen for marker in ("pty-dial-success", "pty-dial-failure", "pty-stamp-custom")), screen)
+    record("resumed raw result starts collapsed", raw_tail not in screen, screen)
+    term.key("C-o")
+    screen, _ = frame("resumed expanded", lambda s: raw_tail in s)
+    record("Ctrl+O expands raw saved history", raw_tail in screen, screen)
 
 
 def git(term, *args):
@@ -1119,9 +1291,11 @@ def executable(name):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Set GROK_EXTENSION to test another extension entrypoint.")
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--plugin-transcript", action="store_true", help="Run only the plugin transcript scenario")
+    options.add_argument("--render-hooks", action="store_true", help="Run only the interactive tool render scenario")
+    options.add_argument("--probe-hooks", action="store_true", help="Print render-hook checks and raw ANSI rows without failing on visual mismatches")
     options.add_argument("--git-header", action="store_true", help="Run only the Git header scenario")
     args = parser.parse_args()
     pi = executable(os.environ.get("PI_BIN", "pi"))
@@ -1131,12 +1305,16 @@ def main():
         raise SystemExit(f"These tests require Pi 1.8.0, found {version}")
     if not EXTENSION.is_file():
         raise SystemExit(f"Extension entrypoint is missing: {EXTENSION}")
+    if args.render_hooks or args.probe_hooks:
+        verify_render_hooks(pi, tmux, probe=args.probe_hooks)
+        return
     if args.git_header:
         verify_git_header(pi, tmux)
         return
     verify_plugin_transcript(pi, tmux)
     if args.plugin_transcript:
         return
+    verify_render_hooks(pi, tmux)
     verify_git_header(pi, tmux)
     with terminal(pi, tmux, EXTENSION) as term:
         verify_welcome(term)

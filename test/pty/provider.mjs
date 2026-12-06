@@ -49,6 +49,17 @@ const transcriptCalls = [
   })),
 ];
 
+const dialPrompt = "PTY exercise render hooks";
+const dialFailurePrompt = "PTY exercise render failure";
+const dialSuccessCalls = [
+  { type: "toolCall", id: "pty-dial-success", name: "spindle_dial", arguments: { fail: false } },
+];
+const dialFailureCalls = [
+  { type: "toolCall", id: "pty-dial-failure", name: "spindle_dial", arguments: { fail: true } },
+  { type: "toolCall", id: "pty-stamp", name: "spindle_stamp", arguments: {} },
+  { type: "toolCall", id: "pty-plain", name: "spindle_plain", arguments: {} },
+];
+
 const reasoningPrompt = "PTY exercise reasoning";
 const reasoningCall = {
   type: "toolCall",
@@ -154,16 +165,22 @@ export default function (pi) {
       const userText = typeof last?.content === "string"
         ? last.content
         : last?.content.filter((block) => block.type === "text").map((block) => block.text).join("");
-      const activeCalls = userText === transcriptPrompt || transcriptCalls.some((call) => call.id === last?.toolCallId)
-        ? transcriptCalls
-        : calls;
+      const fixtureCalls = [
+        [transcriptPrompt, transcriptCalls],
+        [dialPrompt, dialSuccessCalls],
+        [dialFailurePrompt, dialFailureCalls],
+        [prompt, calls],
+      ];
+      const [fixturePrompt, activeCalls] = fixtureCalls.find(([input, toolCalls]) => (
+        input === userText || toolCalls.some(({ id }) => id === last?.toolCallId)
+      )) ?? [prompt, calls];
       const index = activeCalls.findIndex((call) => call.id === last?.toolCallId);
-      const call = last?.role === "user" && (userText === prompt || userText === transcriptPrompt)
+      const expectedError = activeCalls[index]?.id === "pty-dial-failure";
+      const validResult = last?.role === "toolResult" && index !== -1 && Boolean(last.isError) === expectedError;
+      const call = last?.role === "user" && userText === fixturePrompt
         ? activeCalls[0]
-        : last?.role === "toolResult" && !last.isError && index !== -1
-          ? activeCalls[index + 1]
-          : undefined;
-      const finished = index === activeCalls.length - 1 && !last.isError;
+        : validResult ? activeCalls[index + 1] : undefined;
+      const finished = validResult && index === activeCalls.length - 1;
       const stickyMatch = last?.role === "user" && userText.startsWith("PTY sticky ")
         ? userText.split("\n")[0].slice("PTY sticky ".length).trim()
         : undefined;

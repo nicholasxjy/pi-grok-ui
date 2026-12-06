@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Theme } from "@earendil-works/pi-coding-agent";
+import type { ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { grokTheme } from "../src/appearance.ts";
 import { resolveToolRenderer, terminalText } from "../src/tools.ts";
 import night from "../themes/grok-ui-night.json" with { type: "json" };
@@ -451,13 +453,39 @@ test("tool errors remain visible and terminal controls do not enter the transcri
 	assert.deepEqual(visible(expanded.render(50)), ["", `${indent}failed`, `${indent}permission denied`]);
 });
 
-test("custom interactive renderers are retained and unregistered MCP calls still have UI", () => {
-	const tools = renderer("read");
-	const original = { renderCall: tools.call, renderResult: tools.result };
+test("custom tool hooks share the Grok shell and unregistered MCP calls still have UI", () => {
+	const customCall = { render: () => ["plugin call detail"], invalidate() {} };
+	const customResult = { render: () => ["\x1b[1mcustom body\x1b[0m plain tail"], invalidate() {} };
 	for (const fullscreen of [true, false]) {
-		for (const name of ["interactive", "fetch_content", "web_search"]) {
-			assert.strictEqual(resolveToolRenderer(name, () => original, () => fullscreen), original);
-		}
+		const native: ToolRenderers = {
+			renderCall: () => customCall,
+			renderResult(_result, _options, _theme, ctx) {
+				assert.equal(ctx.lastComponent, ctx.isPartial ? undefined : customResult);
+				return customResult;
+			},
+		};
+		const resolved = resolveToolRenderer("new_plugin_tool", () => native, () => fullscreen);
+		assert.equal(resolved.renderShell, "self");
+		const call = resolved.renderCall!;
+		const renderResult = resolved.renderResult!;
+		const args = { query: "redacted-query", token: "redacted-token" };
+		const collapsed = call(args, testTheme, context({ isPartial: true }));
+		assert.deepEqual(visible(collapsed.render(60)), [
+			`${fullscreen ? indent : "  "}◇ Call new_plugin_tool`,
+			`${fullscreen ? indent : "  │ "}plugin call detail`,
+		]);
+		const expanded = call(args, testTheme, context({ expanded: true, lastComponent: collapsed }));
+		assert.match(plain(expanded.render(60)), /plugin call detail/);
+		assert.doesNotMatch(plain(expanded.render(60)), /redacted-(?:query|token)/);
+		const payload = { content: [text("raw result")], details: {} };
+		const partial = renderResult(payload, { expanded: false, isPartial: true }, testTheme, context({ isPartial: true }));
+		const settled = renderResult(payload, { expanded: false, isPartial: false }, testTheme, context({ lastComponent: partial }));
+		assert.strictEqual(settled, partial);
+		const body = settled.render(60).find(line => line.includes("custom body"))!;
+		const bg = fullscreen ? testTheme.getBgAnsi("toolPendingBg") : "";
+		assertStyle(body, "custom body", { bg, bold: true });
+		assertStyle(body, "plain tail", { bg, bold: false });
+		assert.ok(settled.render(5).every(line => visibleWidth(line) <= 5));
 	}
 	const mcp = renderer("mcp__demo__lookup");
 	const args = { query: "example" };
@@ -465,6 +493,29 @@ test("custom interactive renderers are retained and unregistered MCP calls still
 	const expanded = mcp.call(args, testTheme, context({ expanded: true })).render(60);
 	assert.match(plain(expanded), /"query": "example"/);
 	assertDefaultBackground(expanded);
+});
+
+test("a plugin control's own horizontal layout is preserved", () => {
+	const bordered = {
+		paddingX: 1,
+		invalidate() {},
+		render: (width: number) => [`[${"x".repeat(width - 2)}]`],
+	};
+	const resolved = resolveToolRenderer("bordered_tool", () => ({ renderResult: () => bordered }));
+	const result = resolved.renderResult!({ content: [], details: {} }, { expanded: false, isPartial: false }, testTheme, context());
+	assert.match(plain(result.render(24)), /\[x+\]/);
+});
+
+test("a failing plugin renderer falls back to Grok arguments and raw results", () => {
+	const broken = () => { throw new Error("broken plugin renderer"); };
+	const resolved = resolveToolRenderer("plugin_failure", () => ({ renderCall: broken, renderResult: broken }));
+	const args = { name: "name from caller" };
+	const ctx = context({ expanded: true, args });
+	const call = resolved.renderCall!(args, testTheme, ctx).render(60);
+	assert.match(plain(call), /◆ plugin_failure · name from caller/);
+	assert.match(plain(call), /"name": "name from caller"/);
+	const result = resolved.renderResult!({ content: [text("raw result")], details: {} }, { expanded: true, isPartial: false }, testTheme, ctx);
+	assert.match(plain(result.render(60)), /raw result/);
 });
 
 test("agent calls identify the task and target, and expand the original multiline input", () => {
@@ -513,31 +564,85 @@ test("stored agent results distinguish dispatch, completion and failure, with ra
 	assert.deepEqual(visible(render({ status: "future" }, "Saved result")), [gap, `${gutter}Saved result`]);
 });
 
-test("live agent activity and workflow trees redraw within the shared result panel", () => {
+test("live Agent drops complete OSC 52 requests and keeps the surrounding ANSI styling", () => {
+	const options = { expanded: false, isPartial: true };
+	const ctx = context(options);
+	let request = "";
+	const agent = resolveToolRenderer("Agent", () => ({
+		renderResult: () => ({ render: () => [`\x1b[31m\x1b[1mBefore${request}After\x1b[0m`], invalidate() {} }),
+	}));
+	for (const introducer of ["\x1b]", "\u009d"]) {
+		for (const terminator of ["\x07", "\x1b\\", "\u009c"]) {
+			for (const payload of ["fixture-clipboard", "?"]) {
+				request = `${introducer}52;c;${payload}${terminator}`;
+				const result = agent.renderResult!({ content: [], details: { status: "running" } }, options, testTheme, ctx);
+				const row = result.render(80)[1];
+				assert.equal(visible([row])[0], gutter + "BeforeAfter", JSON.stringify(request));
+				assert.ok(!row.includes("52;c;"));
+				assertStyle(row, "BeforeAfter", { fg: "\x1b[31m", bold: true });
+			}
+		}
+	}
+});
+
+test("live agent and workflow components preserve styling and receive component-local mouse events", () => {
 	for (const [name, details] of [["Agent", { status: "running" }], ["SubagentWorkflow", { taskId: "wf_123456" }]] as const) {
-		let activity = "准备中";
-		let previous: unknown;
-		let invalidations = 0;
-		const native = { invalidate() {}, render: () => ["  " + activity + "\x1b]52;c;hidden\x07", "    └─ child"] };
-		const resolved = resolveToolRenderer(name, () => ({ renderResult: (_result, _options, _theme, ctx) => {
-			assert.equal(ctx.lastComponent, previous);
-			previous = native;
-			ctx.invalidate();
-			return native;
-		} }));
-		assert.equal(resolved?.renderShell, "self");
-		const render = resolved!.renderResult!;
-		const result = { content: [text("Launch message")], details };
-		const options = { expanded: false, isPartial: name === "Agent" };
-		const ctx = context({ ...options, invalidate() { invalidations++; } });
-		const first = render(result, options, testTheme, ctx);
-		assert.deepEqual(visible(first.render(60)), [gap, gutter + activity, gutter + "  └─ child"]);
-		activity = "└─ updated";
-		const next = render(result, options, testTheme, { ...ctx, lastComponent: first });
-		assert.deepEqual(visible(next.render(60)), [gap, gutter + activity, gutter + "  └─ child"]);
-		assert.ok(!next.render(60).join("").includes("hidden"));
-		assert.ok(next.render(5).every(line => visibleWidth(line) <= 5));
-		assert.equal(invalidations, 2);
+		for (const fullscreen of [true, false]) {
+			let activity = "准备中";
+			const link = "\x1b]8;;https://example.test\x1b\\";
+			const unlink = "\x1b]8;;\x1b\\";
+			let previous: unknown;
+			let invalidations = 0;
+			let bodyWidth = 0;
+			let hit: TuiMouseEvent | undefined;
+			const native = {
+				invalidate() {},
+				render(width: number) {
+					bodyWidth = width;
+					return [`  \x1b[31m\x1b[1m${activity}\x1b[0m\x1b]52;c;hidden\x07`, `    ${link}└─ child${unlink}\x1b[10G`];
+				},
+				handleMouse(event: TuiMouseEvent) {
+					hit = event;
+					return { focus: true, capture: true };
+				},
+			};
+			const resolved = resolveToolRenderer(name, () => ({ renderResult: (_result, _options, _theme, ctx) => {
+				assert.equal(ctx.lastComponent, previous);
+				previous = native;
+				ctx.invalidate();
+				return native;
+			} }), () => fullscreen);
+			assert.equal(resolved.renderShell, "self");
+			const render = resolved.renderResult!;
+			const result = { content: [text("Launch message")], details };
+			const options = { expanded: false, isPartial: name === "Agent" };
+			const ctx = context({ ...options, invalidate() { invalidations++; } });
+			const first = render(result, options, testTheme, ctx);
+			const firstRow = fullscreen ? 1 : 0;
+			const prefix = fullscreen ? gutter : "  │ ";
+			const lines = first.render(60);
+			assert.deepEqual(visible(lines), [...(fullscreen ? [gap] : []), prefix + "  " + activity, prefix + "    └─ child"]);
+			assertStyle(lines[firstRow], activity, { fg: "\x1b[31m", bold: true });
+			assert.ok(lines[firstRow + 1].includes(link));
+			assert.ok(!lines.join("").includes("hidden"));
+			assert.ok(!lines[firstRow + 1].includes("\x1b[10G"));
+
+			activity = "└─ updated";
+			const next = render(result, options, testTheme, { ...ctx, lastComponent: first });
+			for (const width of [44, 31]) {
+				assert.match(plain(next.render(width)), /└─ updated/);
+				const event: TuiMouseEvent = {
+					type: "press", button: "left", x: prefix.length + 4, y: firstRow + 1,
+					screenX: 17, screenY: 9, width, height: firstRow + 2, shift: false, alt: false, ctrl: false,
+				};
+				const dispatch = next.handleMouse?.(event);
+				assert.equal(dispatch?.focus, true);
+				assert.equal(dispatch?.capture, true);
+				assert.deepEqual(hit, { ...event, x: 4, y: 1, width: bodyWidth, height: 2 });
+			}
+			assert.ok(next.render(5).every(line => visibleWidth(line) <= 5));
+			assert.equal(invalidations, 2);
+		}
 	}
 });
 

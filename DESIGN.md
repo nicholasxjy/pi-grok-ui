@@ -7,7 +7,7 @@
 | 顺位 | 术语 | 含义及它命名的需求 | 可以直接交给 agent 的任务 | 采用这个术语的系统 |
 | --- | --- | --- | --- | --- |
 | 1 | 展示层扩展 | 通过宿主的公开接口替换交互组件与输出呈现。它命名了「给 Pi 做一套 Grok 界面」。 | 用 Pi 扩展接口改造编辑器、页首、页脚和工具记录，并沿用宿主操作。 | [Pi Extensions](https://docs.pi.dev/latest/extensions) |
-| 2 | 工具渲染器解析器（tool renderer resolver） | 它根据工具名决定谁渲染调用和结果。它命名了内置工具、历史 MCP 工具和第三方工具如何共用布局。 | 通过 `registerToolRenderer` 接入文件、Shell 和 Codemode，给普通工具加回退渲染，保留带交互的自有组件。 | [Pi `registerToolRenderer`](https://docs.pi.dev/latest/extensions#piregistertoolrendererresolver) |
+| 2 | 工具渲染器解析器（tool renderer resolver） | 它根据工具名决定谁渲染调用和结果。它命名了内置工具、历史 MCP 工具和第三方工具如何共用布局。 | 通过 `registerToolRenderer` 统一工具记录的标题、状态和输出布局，在公共布局内组合插件组件，并为无渲染器的历史调用呈现保存的参数和结果。 | [Pi `registerToolRenderer`](https://docs.pi.dev/latest/extensions#piregistertoolrendererresolver) |
 | 3 | 逐步披露（progressive disclosure） | 默认给最重要的信息，用户主动展开时提供细节。它命名了「像 Grok 那样显示工具输出」。 | 默认压缩读取和长结果，保留展开键、错误与截断提示。 | [Nielsen Norman Group](https://www.nngroup.com/articles/progressive-disclosure/) |
 | 4 | 父子 Span | 每个 Span 是一次带时间和状态的操作，子 Span 让读者看出它归属于哪个操作。它命名了 Codemode 脚本与嵌套调用的关系。 | 在脚本下呈现子调用、状态、耗时、错误和输出，并在恢复会话时重建。 | [OpenTelemetry Traces](https://opentelemetry.io/docs/concepts/signals/traces/) |
 | 5 | 状态栏（status line） | 在固定位置显示当前会话信息。它命名了路径、分支、上下文使用和模型标签。 | 输入框下边框显示模型、provider 和推理级别。全屏会话的记录顶部显示分支、目录和上下文用量，输入框下方显示按键提示。首轮开始或恢复已有会话后，页脚也显示用量，长记录滚过页首时仍能查看。普通模式在启动卡片中显示目录，在页脚显示模型和上下文用量。 | [Grok Build Status Line](https://raw.githubusercontent.com/xai-org/grok-build/main/crates/codegen/xai-grok-pager/docs/user-guide/25-status-line.md) |
