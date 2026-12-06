@@ -814,6 +814,7 @@ function renderers(name: string, fullscreen: () => boolean, nativeResult?: ToolR
 				return rows(theme, context, [block("", color, { component, rail: statusColor(context), background })], framed, hasRail, true);
 			}
 			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background) : [];
+			const callBlockCount = blocks.length;
 			const summary = name === "Agent" && !context.isError ? agentStatusBlock(details, expanded) : undefined;
 			if (summary) blocks.push(summary);
 			const hiddenRead = name === "read" && !context.isError && !expanded;
@@ -856,6 +857,7 @@ function renderers(name: string, fullscreen: () => boolean, nativeResult?: ToolR
 			if (output.images) {
 				blocks.push(block(`${output.images} ${output.images === 1 ? "image" : "images"}`, "dim"));
 			}
+			if (callBlockCount > 0 && blocks.length > callBlockCount) blocks.splice(callBlockCount, 0, block(""));
 			const unsupported = singleLine(string(details.imageUnsupportedByModel));
 			if (unsupported) blocks.push(preview(`${unsupported} received an image placeholder`, "warning"));
 			const full = string(details.fullOutputPath);

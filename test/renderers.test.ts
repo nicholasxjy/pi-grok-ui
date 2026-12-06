@@ -370,6 +370,26 @@ test("diff additions and removals retain signs and foreground with empty backgro
 	}
 });
 
+test("Codemode separates its tool list from visible script output by one blank row", () => {
+	const calls = [{ name: "read", status: "ok" }];
+	for (const fullscreen of [true, false]) {
+		const code = renderer("codemode", () => fullscreen);
+		for (const expanded of [false, true]) {
+			const render = (children: typeof calls, output: string, isPartial = false) => visible(code.result(
+				{ content: [text(output)], details: { calls: children } }, { expanded, isPartial }, testTheme,
+				context({ expanded, isPartial }),
+			).render(80));
+			const prefix = fullscreen ? gutter : "  │ ";
+			const leading = fullscreen ? [gap] : [];
+			const list = [...leading, prefix + "✓ Read"];
+			assert.deepEqual(render(calls, "result"), [...list, fullscreen ? gap : "", prefix + "result"]);
+			assert.deepEqual(render(calls, "Script completed\nWall time 1.0 seconds\nOutput:\n"), list);
+			assert.deepEqual(render(calls, "result", true), list);
+			assert.deepEqual(render([], "result"), [...leading, prefix + "result"]);
+		}
+	}
+});
+
 test("Codemode surfaces live child states and keeps error details and script output on expansion", () => {
 	const code = renderer("codemode");
 	const details = {

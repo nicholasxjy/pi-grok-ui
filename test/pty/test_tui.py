@@ -415,8 +415,8 @@ def verify(term):
     assert rows[code].startswith(gutter + "◆ Code Mode · Read the nested fixture"), screen
     code_preview = rows[code + 1:]
     assert code_preview[0].rstrip() == rail[1], screen
-    assert any(re.match(re.escape(gutter) + r"✓\s+Read nested\.txt", row) for row in code_preview), screen
-    assert any(row.rstrip() == gutter + "pty-code-output" for row in code_preview), screen
+    assert re.match(re.escape(gutter) + r"✓\s+Read nested\.txt", code_preview[1]), screen
+    assert [row.rstrip() for row in code_preview[2:4]] == [rail[1], gutter + "pty-code-output"], screen
     styled = term.screen(styled=True)
     canvas = theme_canvas_bg("night")
     assert_backgrounds(styled, {
