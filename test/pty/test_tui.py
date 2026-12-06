@@ -35,6 +35,16 @@ ANSWER_START = "reasoning-answer-start"
 ANSWER_TAIL = "reasoning-answer-tail"
 ANSWER_FINISHED = "reasoning-answer-finished"
 REASONING_TOOL_OUTPUT = "reasoning-tool-output"
+SKILL_NAME = "pty-skill"
+SKILL_TITLE = f"◆ Skill · {SKILL_NAME}"
+SKILL_REQUEST = "PTY skill request"
+SKILL_FINISHED = "PTY skill finished"
+SKILL_RAIL = "  ┃  "
+SKILL_PARAGRAPH = (
+    "skill-source-marker starts a paragraph long enough to wrap at 38 columns, "
+    "and confirms that the skill body reaches skill-paragraph-end."
+)
+SKILL_TAIL = "skill-code-tail"
 STARTUP_ERROR = re.compile(
     r"failed to load extension|error loading extension|extension (?:issues|errors?)\b"
     r"|unexpected fixture input|rendered line exceeds terminal width|max(?:imum)? call stack size",
@@ -43,7 +53,7 @@ STARTUP_ERROR = re.compile(
 
 
 class PiTerminal:
-    def __init__(self, root, pi, tmux, extension, *, mode="fullscreen", package=None, reasoning=False):
+    def __init__(self, root, pi, tmux, extension, *, mode="fullscreen", package=None, reasoning=False, skill=False):
         self.root = root
         self.pi = pi
         self.tmux = [tmux, "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
@@ -66,6 +76,15 @@ class PiTerminal:
             directory.mkdir()
         (workspace / "sample.txt").write_text("pty-read-output\n", encoding="utf-8")
         (workspace / "nested.txt").write_text("pty-nested-output\n", encoding="utf-8")
+        self.skill_path = None
+        if skill:
+            self.skill_path = agent / "skills" / SKILL_NAME / "SKILL.md"
+            self.skill_path.parent.mkdir(parents=True)
+            self.skill_path.write_text(
+                f"---\nname: {SKILL_NAME}\ndescription: Offline PTY skill fixture\n---\n\n"
+                f"{SKILL_PARAGRAPH}\n\n```text\n{SKILL_TAIL}\n```\n",
+                encoding="utf-8",
+            )
         settings: dict[str, bool | int] = {"quietStartup": True}
         if mode == "fullscreen":
             settings["editorPaddingX"] = 3
@@ -102,7 +121,8 @@ class PiTerminal:
             "--model", "pty-fixture/pty-reasoning" if self.reasoning else "pty-fixture/pty-model",
             "--thinking", "low" if self.reasoning else "off",
             "--agent-dir", str(self.root / "agent"), "--session-dir", str(self.root / "sessions"),
-            "--name", SESSION_NAME, "--offline", "--no-approve", "--no-mcp", "--no-skills",
+            "--name", SESSION_NAME, "--offline", "--no-approve", "--no-mcp",
+            *([] if self.skill_path else ["--no-skills"]),
             "--no-prompt-templates", "--no-context-files", "--tui-mode", self.mode,
         )
 
@@ -604,7 +624,7 @@ def assert_reasoning_backgrounds(styled, palette):
     assert_tool_background(styled, REASONING_TOOL_OUTPUT, palette, WIDE)
 
 
-def new_then_resume(term, *, before_resume=None):
+def new_then_resume(term, *, finished=ANSWER_FINISHED, before_resume=None):
     term.type("/new")
     term.key("Enter")
     wait_for_welcome(term)
@@ -612,11 +632,103 @@ def new_then_resume(term, *, before_resume=None):
         before_resume()
     term.type("/resume")
     term.key("Enter")
-    term.wait("resume lists the reasoning session", lambda screen: "Resume Session" in screen and SESSION_NAME in screen)
+    term.wait("resume lists the saved session", lambda screen: "Resume Session" in screen and SESSION_NAME in screen)
     term.key("Enter")
-    return term.wait("resuming restores the reasoning transcript", lambda screen: (
-        ANSWER_FINISHED in screen and "Resumed session" in screen and empty_composer(screen, WIDE)
+    return term.wait("resuming restores the transcript", lambda screen: (
+        finished in screen and "Resumed session" in screen and empty_composer(screen, WIDE)
     ))
+
+
+def verify_skill(term):
+    fullscreen = term.mode == "fullscreen"
+    title = SKILL_RAIL + SKILL_TITLE if fullscreen else SKILL_TITLE
+    transformed = SKILL_PARAGRAPH.replace("skill-source-marker", "skill-transformed")
+
+    def wait_for_skill(action, *, expanded=False, width=WIDE):
+        def ready(screen):
+            return (
+                SKILL_TITLE in screen and SKILL_FINISHED in screen and f"❯ {SKILL_REQUEST}" in screen
+                and "Worked for" in screen.partition(SKILL_FINISHED)[2]
+                and (not fullscreen or empty_composer(screen, width))
+                and (SKILL_TAIL in screen) == expanded
+            )
+
+        screen = term.wait(action, ready)
+        lines = [line.rstrip() for line in screen.splitlines()]
+        if fullscreen:
+            assert lines.count(title) == 1, screen
+            header = lines.index(title)
+        else:
+            headers = [index for index, line in enumerate(lines) if line.strip() == title]
+            assert len(headers) == 1, screen
+            header = headers[0]
+        user = [index for index, line in enumerate(lines) if line.strip() == f"❯ {SKILL_REQUEST}"]
+        assert len(user) == 1 and header < user[0], screen
+        assert "[skill]" not in screen and "<skill" not in screen and "skill-source-marker" not in screen, screen
+        body = [line for line in lines[header + 1:user[0]] if line]
+        if expanded:
+            if fullscreen:
+                assert all(line.startswith(SKILL_RAIL.rstrip()) for line in body), screen
+                body = [line.removeprefix(SKILL_RAIL).strip() for line in body if line != SKILL_RAIL.rstrip()]
+            else:
+                body = [line.strip().removeprefix("│ ").strip() for line in body]
+            assert transformed in " ".join(body) and SKILL_TAIL in body, screen
+            if width == WIDE:
+                assert any(str(term.skill_path) in line for line in body), screen
+                if fullscreen:
+                    assert_backgrounds(term.screen(styled=True), {
+                        title: theme_canvas_bg("night"),
+                        SKILL_TAIL: theme_canvas_bg("night"),
+                    })
+        else:
+            assert not body, screen
+            if fullscreen and width == WIDE:
+                assert_backgrounds(term.screen(styled=True), {title: theme_canvas_bg("night")})
+        return screen
+
+    def click_skill(screen):
+        row = next(index for index, line in enumerate(screen.splitlines(), 1) if line.rstrip() == title)
+        term.click(title.index("◆") + 1, row)
+
+    if fullscreen:
+        wait_for_welcome(term)
+    term.type(f"/skill:{SKILL_NAME} {SKILL_REQUEST}")
+    term.key("Enter")
+    wait_for_skill("collapsed skill invocation")
+    term.key("C-o")
+    wait_for_skill("Ctrl+O expands the skill", expanded=True)
+    if not fullscreen:
+        term.key("C-o")
+        wait_for_skill("Ctrl+O collapses the regular-mode skill")
+        print("PASS regular-mode skill title and Ctrl+O toggling", flush=True)
+        return
+
+    term.resize(NARROW)
+    wait_for_skill("expanded skill body wraps at 38 columns", expanded=True, width=NARROW)
+    term.key("C-o")
+    wait_for_skill("collapsed skill at 38 columns", width=NARROW)
+    term.resize(WIDE)
+    screen = wait_for_skill("wide collapsed skill after resize")
+    click_skill(screen)
+    screen = wait_for_skill("click expands the skill", expanded=True)
+    click_skill(screen)
+    wait_for_skill("click collapses the skill")
+
+    new_then_resume(term, finished=SKILL_FINISHED)
+    screen = wait_for_skill("restored skill is collapsed")
+    click_skill(screen)
+    screen = wait_for_skill("click expands the restored skill", expanded=True)
+    click_skill(screen)
+    wait_for_skill("click collapses the restored skill")
+    term.key("C-o")
+    wait_for_skill("Ctrl+O expands the restored skill", expanded=True)
+    term.type("/grok-theme day")
+    term.key("Enter")
+    term.wait("expanded skill uses the day palette", lambda _screen: theme_canvas_bg("day") in term.screen(styled=True))
+    assert_backgrounds(term.screen(styled=True), {title: theme_canvas_bg("day"), SKILL_TAIL: theme_canvas_bg("day")})
+    term.key("C-o")
+    term.wait("Ctrl+O collapses the restored skill in day mode", lambda screen: title in screen and SKILL_TAIL not in screen)
+    print("PASS fullscreen skill title, rail, source, transformed body, resize, palette and restored toggles", flush=True)
 
 
 def verify_reasoning(term):
@@ -868,8 +980,11 @@ def main():
         verify_welcome(term)
         verify(term)
         verify_palette(term)
-    with terminal(pi, tmux, None, mode="regular", package=PROJECT) as term:
+    with terminal(pi, tmux, None, mode="regular", package=PROJECT, skill=True) as term:
         verify_regular(term)
+        verify_skill(term)
+    with terminal(pi, tmux, EXTENSION, skill=True) as term:
+        verify_skill(term)
     with terminal(pi, tmux, EXTENSION) as term:
         verify_clipped_editor(term)
     with terminal(pi, tmux, EXTENSION, reasoning=True) as term:

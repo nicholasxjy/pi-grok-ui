@@ -308,6 +308,18 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 	return rendered;
 }
 
+export function toolRowLayout(width: number, fullscreen: boolean, pad: number, frame: string) {
+	const desiredPad = fullscreen ? (frame ? 2 : 5) : pad;
+	const padding = " ".repeat(Math.min(desiredPad, Math.max(0, width - 4)));
+	const innerWidth = width - padding.length;
+	const bar = innerWidth >= 4 ? frame : "";
+	const gutter = bar ? `${bar}  ` : "";
+	const afterGutter = innerWidth - visibleWidth(gutter);
+	const desiredRight = fullscreen ? (frame ? 2 : 4) : 0;
+	const bodyWidth = afterGutter - Math.min(desiredRight, Math.max(0, afterGutter - 1));
+	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth };
+}
+
 class ToolRows implements Component {
 	private width?: number;
 	private rendered: string[] = [];
@@ -366,18 +378,10 @@ class ToolRows implements Component {
 		const theme = this.theme;
 		if (!theme || width < 1) return [];
 		const rendered: string[] = [];
-		const desiredPad = this.fullscreen ? (this.frame ? 2 : 5) : this.pad;
-		const padding = " ".repeat(Math.min(desiredPad, Math.max(0, width - 4)));
-		const innerWidth = width - padding.length;
-		const bar = this.frame && innerWidth >= 4 ? theme.fg(this.frame, "┃") : "";
-		const gutter = bar ? `${bar}  ` : "";
-		const afterGutter = innerWidth - visibleWidth(gutter);
-		const desiredRight = this.fullscreen ? (this.frame ? 2 : 4) : 0;
-		const rightMargin = this.fullscreen ? Math.min(desiredRight, Math.max(0, afterGutter - 1)) : 0;
-		const bodyWidth = afterGutter - rightMargin;
-		const prefix = padding + gutter;
+		const frame = this.frame ? theme.fg(this.frame, "┃") : "";
+		const { prefix, separator, bodyWidth } = toolRowLayout(width, this.fullscreen, this.pad, frame);
 		if (this.fullscreen && this.separateResult && this.blocks.length) {
-			rendered.push(bar ? padding + bar : "");
+			rendered.push(separator);
 		}
 		for (const row of this.blocks) {
 			const rail = !this.fullscreen && row.rail && bodyWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";

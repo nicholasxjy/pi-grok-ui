@@ -1,8 +1,9 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { AssistantMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, type DefaultTextStyle, Markdown, type MarkdownTheme, MouseRegion, Spacer, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
+import { decorateSkill } from "./skill.ts";
 import { fgAnsiFor, fgSlot, grokExtra } from "./palette.ts";
 
 interface MarkdownInternals {
@@ -332,7 +333,7 @@ export class ThinkingTranscript {
 				if (!(root instanceof Container)) continue;
 				const chat = root.children.find(child =>
 					child instanceof Container &&
-					child.children.some(item => item instanceof AssistantMessageComponent || item instanceof UserMessageComponent));
+					child.children.some(item => item instanceof AssistantMessageComponent || item instanceof UserMessageComponent || item instanceof SkillInvocationMessageComponent));
 				if (chat instanceof Container) { this.chat = chat; break; }
 			}
 		}
@@ -351,6 +352,9 @@ export class ThinkingTranscript {
 			if (this.mounted.has(child)) continue;
 			if (child instanceof AssistantMessageComponent) this.decorate(child);
 			else if (child instanceof UserMessageComponent) this.decorateUser(child);
+			else if (child instanceof SkillInvocationMessageComponent) {
+				this.mounted.set(child, decorateSkill(child, this.theme, () => this.tui.mode === "fullscreen"));
+			}
 		}
 		this.last = children.at(-1);
 	}

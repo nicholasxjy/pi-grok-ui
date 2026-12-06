@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 const prompt = "PTY exercise 界中語";
+const skillInvocation = /^<skill name="pty-skill" location="[^"\n]+\/pty-skill\/SKILL\.md">\n.*\bskill-source-marker\b.*\bskill-code-tail\b.*\n<\/skill>\n\nPTY skill request$/s;
 const script = [
   "// Summary: Read the nested fixture",
   "// pty-script-detail",
@@ -114,9 +115,9 @@ async function streamReasoning(stream, message, last, userText, signal) {
 }
 
 export default function (pi) {
-  pi.registerMarkdownTransformer(text => text.replace("fixture-source-marker", "reasoning-begin"), {
-    messageTypes: ["assistant-thinking"],
-  });
+  pi.registerMarkdownTransformer((text, { messageType }) => messageType === "custom"
+    ? text.replace("skill-source-marker", "**skill-transformed**")
+    : text.replace("fixture-source-marker", "reasoning-begin"), { messageTypes: ["custom", "assistant-thinking"] });
   pi.registerProvider("pty-fixture", {
     baseUrl: "http://127.0.0.1:1",
     apiKey: "fixture",
@@ -147,11 +148,14 @@ export default function (pi) {
       const stickyMatch = last?.role === "user" && userText.startsWith("PTY sticky ")
         ? userText.split("\n")[0].slice("PTY sticky ".length).trim()
         : undefined;
+      const skill = last?.role === "user" && skillInvocation.test(userText);
       const text = stickyMatch
         ? Array.from({ length: 55 }, (_, i) => `sticky-${stickyMatch}-line-${String(i + 1).padStart(2, "0")}`).join("\n\n")
-        : finished
-          ? "PTY fixture finished"
-          : `Unexpected fixture input: ${userText}`;
+        : skill
+          ? "PTY skill finished"
+          : finished
+            ? "PTY fixture finished"
+            : `Unexpected fixture input: ${userText}`;
       const message = {
         role: "assistant",
         content: [],
