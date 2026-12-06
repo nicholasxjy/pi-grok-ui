@@ -315,3 +315,32 @@ test("installStickyPrompt pins again after reinstall through Pi's TUI reference 
 	tui.renderNow();
 	assert.ok(!tui.getScreenLines().map(stripTerminalSequences)[1].includes("❯ reinstalled prompt"));
 });
+
+test("formatStickyPromptLines preserves background across short SGR reset and resolveStickyPrompt invalidates on colorMode/themeColors change", () => {
+	const nightTruecolor = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const night256 = grokTheme({ appearance: "dark", getColorMode: () => "256color" });
+	const bgTrue = nightTruecolor.getBgAnsi("userMessageBg");
+	const source = makeRenderedPrompt(["❯ line 1\x1b[mrest", "line 2", "line 3"], 60, nightTruecolor);
+	const formatted = formatStickyPromptLines(source, 60, nightTruecolor, false);
+	// Line 2 of formatted prompt (index 1 is top pad, index 1+1=2 is line 2, wait: index 1 is line 1!)
+	// Wait: the 3-line prompt keeps lines 1..2 with (+1 line) on line 2, or let's put \x1b[m on line 2 which goes through rebuildBandLine!
+	const sourceWithResetOnLine2 = makeRenderedPrompt(["❯ line 1", "before\x1b[mafter", "line 3"], 60, nightTruecolor);
+	const formatted2 = formatStickyPromptLines(sourceWithResetOnLine2, 60, nightTruecolor, false);
+	assert.ok(formatted2[2].includes(`\x1b[m${bgTrue}`), `short SGR \\x1b[m must restore bg: ${JSON.stringify(formatted2[2])}`);
+	void formatted;
+
+	const cache = new WeakMap();
+	const spans: PromptSpan[] = [{
+		component: {} as UserMessageComponent,
+		startRow: 0,
+		endRow: sourceWithResetOnLine2.length,
+		lines: sourceWithResetOnLine2,
+	}];
+	const first = resolveStickyPrompt(spans, 10, 20, 60, nightTruecolor, cache);
+	assert.ok(first && first.lines[2].includes(bgTrue));
+
+	const second = resolveStickyPrompt(spans, 10, 20, 60, night256, cache);
+	assert.ok(second);
+	assert.ok(second.lines[2].includes(night256.getBgAnsi("userMessageBg")), "colorMode change must invalidate FormatCache");
+	assert.notEqual(second.lines[2], first.lines[2]);
+});

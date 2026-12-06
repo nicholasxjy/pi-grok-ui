@@ -254,37 +254,72 @@ export class GrokEditor extends CustomEditor {
 		const padding = this.getPaddingX();
 		const startCol = padding + leadSpaces;
 		const endCol = startCol + tokenWidth;
-		// Walk string skipping CURSOR_MARKER and ANSI CSI escapes; stop before cursorAtEnd.
+		// Walk string skipping CURSOR_MARKER and ANSI/OSC/APC/DCS escapes; stop before cursorAtEnd.
 		let col = 0;
 		let startIdx = -1;
 		let endIdx = -1;
 		let i = 0;
-		while (i < line.length) {
-			if (line.startsWith(CURSOR_MARKER, i)) {
-				i += CURSOR_MARKER.length;
-				continue;
+		let segments: Intl.Segments | undefined;
+		const len = line.length;
+		while (i < len) {
+			if (line.charCodeAt(i) === 0x1b) {
+				if (line.startsWith(CURSOR_MARKER, i)) {
+					i += CURSOR_MARKER.length;
+					continue;
+				}
+				if (line.startsWith(cursorAtEnd, i)) {
+					if (col >= startCol && endIdx < 0) endIdx = i;
+					break;
+				}
+				const next = line.charCodeAt(i + 1);
+				if (next === 91 /* [ */) {
+					let j = i + 2;
+					while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
+					if (j < len) {
+						i = j + 1;
+						continue;
+					}
+				} else if (next === 93 /* ] */ || next === 95 /* _ */) {
+					const bel = line.indexOf("\x07", i + 2);
+					const st = line.indexOf("\x1b\\", i + 2);
+					if (bel !== -1 && (st === -1 || bel < st)) {
+						i = bel + 1;
+						continue;
+					}
+					if (st !== -1) {
+						i = st + 2;
+						continue;
+					}
+				}
 			}
-			if (line.startsWith(cursorAtEnd, i)) {
-				if (col >= startCol && endIdx < 0) endIdx = i;
-				break;
+			const code = line.charCodeAt(i);
+			if (code >= 0x20 && code <= 0x7e) {
+				const next = i + 1 < len ? line.charCodeAt(i + 1) : 0x20;
+				if ((next >= 0x20 && next <= 0x7e) || next === 0x1b) {
+					if (col === startCol && startIdx < 0) startIdx = i;
+					col += 1;
+					if (col >= endCol) {
+						endIdx = i + 1;
+						break;
+					}
+					i += 1;
+					continue;
+				}
 			}
-			if (line[i] === "\x1b" && line[i + 1] === "[") {
-				let j = i + 2;
-				while (j < line.length && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
-				i = Math.min(line.length, j + 1);
-				continue;
-			}
-			const g = graphemes.segment(line.slice(i)).containing(0)?.segment ?? line[i];
+			segments ??= graphemes.segment(line);
+			const seg = segments.containing(i);
+			const g = seg?.segment ?? line[i];
+			const gEnd = seg ? seg.index + g.length : i + g.length;
 			const w = visibleWidth(g);
 			if (w > 0) {
 				if (col === startCol && startIdx < 0) startIdx = i;
 				col += w;
 				if (col >= endCol) {
-					endIdx = i + g.length;
+					endIdx = gEnd;
 					break;
 				}
 			}
-			i += g.length;
+			i = gEnd;
 		}
 		if (startIdx < 0 || endIdx <= startIdx) return line;
 		return line.slice(0, startIdx) + fgAnsi + line.slice(startIdx, endIdx) + "\x1b[39m" + line.slice(endIdx);
@@ -306,13 +341,14 @@ export class GrokEditor extends CustomEditor {
 		const marker = CURSOR_MARKER + cursorAtEnd;
 		const offset = line.indexOf(marker);
 		if (offset < 0) return line;
-		const remaining = line.length - offset - marker.length + 1;
-		const ghost = truncateToWidth(suffix, remaining - this.getPaddingX(), "");
+		const after = line.slice(offset + marker.length);
+		const remaining = (after.includes("\x1b") ? visibleWidth(after) : after.length) + 1;
+		const ghost = truncateToWidth(suffix, Math.max(0, remaining - this.getPaddingX()), "");
 		const first = graphemes.segment(ghost).containing(0)?.segment;
 		if (!first || !visibleWidth(first)) return line;
 		// Keep the native cursor cell and only change the text painted inside it.
 		const hint = cursorAtEnd.replace(" ", () => first) + ghost.slice(first.length);
-		return line.slice(0, offset) + CURSOR_MARKER + this.activeTheme().fg("dim", hint) + " ".repeat(remaining - visibleWidth(ghost));
+		return line.slice(0, offset) + CURSOR_MARKER + this.activeTheme().fg("dim", hint) + " ".repeat(Math.max(0, remaining - visibleWidth(ghost)));
 	}
 
 	private renderCommandMenu(menu: Row[], items: readonly AutocompleteItem[], width: number): {
@@ -329,7 +365,7 @@ export class GrokEditor extends CustomEditor {
 		const selectedIndex = /^\s*\((\d+)\//u.exec(scroll ?? "")?.[1];
 		let firstIndex: number | undefined;
 		if (scroll === undefined) firstIndex = 0;
-		else if (selectedIndex) firstIndex = Number(selectedIndex) - 1 - selectedRow;
+		else if (selectedIndex && selectedRow >= 0) firstIndex = Math.max(0, Number(selectedIndex) - 1 - selectedRow);
 		const margin = this.tui.mode === "regular" ? "" : FRAME_MARGIN;
 		const menuWidth = width - margin.length * 2;
 		const theme = this.activeTheme();
@@ -350,7 +386,19 @@ export class GrokEditor extends CustomEditor {
 		const innerPadRight = this.framed ? 1 : 0;
 		const innerWidth = Math.max(1, rowWidth - outerIndent - innerPadRight);
 		const room = Math.max(1, innerWidth - 2);
-		const widest = items.reduce((max, item) => Math.max(max, visibleWidth(commandLabel(singleLine(item.label || item.value)))), 0);
+		let widest = 0;
+		for (let i = 0; i < items.length; i++) {
+			const raw = items[i].label || items[i].value;
+			let ascii = raw.length > 0 && raw.length <= 512 && raw.charCodeAt(0) !== 32 && raw.charCodeAt(raw.length - 1) !== 32;
+			if (ascii) {
+				for (let k = 0; k < raw.length; k++) {
+					const c = raw.charCodeAt(k);
+					if (c < 0x20 || c > 0x7e) { ascii = false; break; }
+				}
+			}
+			const w = ascii ? raw.length + (raw.charCodeAt(0) === 47 ? 0 : 1) : visibleWidth(commandLabel(singleLine(raw)));
+			if (w > widest) widest = w;
+		}
 		const descriptionStart = Math.min(room - 10, 32, Math.max(12, widest + 2));
 
 		let thumbStart = 0;

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import type { KeybindingsManager, ReadonlyFooterDataProvider, Theme } from "@earendil-works/pi-coding-agent";
 import { ProcessTerminal, stripTerminalSequences, Text, TuiAltScreen, visibleWidth, VStack } from "@earendil-works/pi-tui";
 import type { TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
-import { grokTheme } from "../src/appearance.ts";
+import { footer, grokTheme } from "../src/appearance.ts";
 import { installTopbar, SessionHeader } from "../src/header.ts";
 import { testTheme } from "./fixtures.ts";
 
@@ -145,4 +145,74 @@ test("wide welcome card matches Grok 1.0.104 side-by-side layout and header/menu
 		header.setWelcome(false);
 		assert.ok(header.renderTopbar(100).includes(accentHex));
 	}
+});
+
+test("SessionHeader and footer refresh when live theme Proxy changes colorMode and disposed header ignores late releaseNotes", async () => {
+	let current = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const proxyTheme = new Proxy({}, {
+		get(_t, prop) {
+			const val = Reflect.get(current, prop, current);
+			return typeof val === "function" ? val.bind(current) : val;
+		},
+	}) as Theme;
+
+	let renders = 0;
+	const tui = {
+		mode: "fullscreen",
+		terminal: { rows: 40, columns: 100 },
+		requestRender() { renders++; },
+		getScreenLines: () => [],
+	} as unknown as TUI;
+	const header = new SessionHeader(tui, proxyTheme, {
+		location: () => ({ branch: "main", directory: "~/work", diff: "" }),
+		keys: () => ({ getKeys: () => [], matches: () => false }),
+		model: () => "model · provider",
+		canNavigate: () => false,
+		open() {},
+	}, true);
+
+	const truecolorRows = header.render(100);
+	assert.ok(truecolorRows.some((r) => r.includes("\x1b[38;2;")));
+
+	current = grokTheme({ appearance: "dark", getColorMode: () => "256color" });
+	const color256Rows = header.render(100);
+	assert.notDeepEqual(color256Rows, truecolorRows);
+	assert.ok(color256Rows.some((r) => r.includes("\x1b[38;5;")));
+
+	// Disposed header must not trigger requestRender() when releaseNotes resolves.
+	let disposedRenders = 0;
+	const disposedTui = {
+		mode: "fullscreen",
+		terminal: { rows: 40, columns: 100 },
+		requestRender() { disposedRenders++; },
+		getScreenLines: () => [],
+	} as unknown as TUI;
+	const disposedHeader = new SessionHeader(disposedTui, proxyTheme, {
+		location: () => ({ branch: "main", directory: "~/work", diff: "" }),
+		keys: () => ({ getKeys: () => [], matches: () => false }),
+		model: () => "model · provider",
+		canNavigate: () => false,
+		open() {},
+	}, true);
+	disposedHeader.dispose();
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(disposedRenders, 0, "disposed header must not call tui.requestRender() after async releaseNotes");
+
+	// Footer also refreshes on colorMode change behind live theme Proxy.
+	current = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const footerData = { getExtensionStatuses: () => new Map<string, string>() } as unknown as ReadonlyFooterDataProvider;
+	const f = footer(tui, proxyTheme, footerData, {
+		keys: () => ({ getKeys: () => ["enter"] } as unknown as KeybindingsManager),
+		welcome: () => false,
+		working: () => false,
+		completing: () => false,
+		usage: () => "1k / 100k",
+		showUsage: () => true,
+		model: () => "m · p",
+		syncPalette() {},
+	});
+	const fTrue = f.render(100);
+	current = grokTheme({ appearance: "dark", getColorMode: () => "256color" });
+	const f256 = f.render(100);
+	assert.notDeepEqual(f256, fTrue);
 });

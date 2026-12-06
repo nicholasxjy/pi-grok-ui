@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Theme } from "@earendil-works/pi-coding-agent";
-import type { ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { Theme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, type TUI, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { grokTheme } from "../src/appearance.ts";
 import { resolveToolRenderer, terminalText } from "../src/tools.ts";
@@ -963,4 +963,275 @@ test("an expanded live Codemode call is bounded and reveals earlier calls upon c
 	const final = code.result(result, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, lastComponent: live }));
 	assert.equal(final.render(80).length, 301);
 	assert.match(plain(final.render(80)), /child-0\b/);
+});
+
+test("live theme Proxy switches theme name and colorMode without explicit invalidate()", () => {
+	let active = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const proxyTheme = new Proxy({}, {
+		get(_t, prop) {
+			const val = Reflect.get(active, prop, active);
+			return typeof val === "function" ? val.bind(active) : val;
+		},
+	}) as Theme;
+
+	const bash = renderer("bash");
+	const value = { content: [text("line1\nline2")], details: {} };
+	const ctx = context();
+	const comp = bash.result(value, { expanded: false, isPartial: false }, proxyTheme, ctx);
+	const nightLines = comp.render(80);
+	assert.ok(nightLines[1].includes(active.getBgAnsi("toolPendingBg")));
+
+	// Switch the underlying theme behind the singleton Proxy (day theme has different bg + fg)
+	active = grokTheme({ appearance: "light", getColorMode: () => "256color" });
+	ctx.lastComponent = comp;
+	const comp2 = bash.result(value, { expanded: false, isPartial: false }, proxyTheme, ctx);
+	const dayLines = comp2.render(80);
+	assert.notEqual(dayLines[1], nightLines[1]);
+	assert.ok(dayLines[1].includes(active.getBgAnsi("toolPendingBg")));
+});
+
+test("multi-chunk head-tail clipping preserves surrogate pairs and fits all widths", () => {
+	const bash = renderer("bash");
+	const bigHead = `${"A".repeat(4095)}👩‍💻${"B".repeat(5000)}`;
+	const bigTail = `${"C".repeat(5000)}🚀${"D".repeat(4095)}`;
+	const chunks = [text(bigHead), text("middle\n".repeat(100)), text(bigTail)];
+	const comp = bash.result({ content: chunks, details: {} }, { expanded: false, isPartial: false }, testTheme, context());
+	for (const w of [1, 2, 5, 12, 38, 80, 120]) {
+		const out = comp.render(w);
+		for (const line of out) {
+			assert.ok(visibleWidth(line) <= w, `width=${w} exceeded by ${JSON.stringify(line)}`);
+			assert.ok(!line.includes("\uFFFD"), `replacement char at width=${w}`);
+		}
+	}
+	const fullOut = plain(comp.render(100));
+	assert.match(fullOut, /AAAA/);
+	assert.match(fullOut, /DDDD/);
+	assert.doesNotMatch(fullOut, /middle/);
+});
+
+test("collapsed bash strips OSC 8 hyperlinks whose opening sequence crosses the 4096-char cut", () => {
+	const bash = renderer("bash");
+	const url = `https://example.com/${"a".repeat(8200)}`;
+	const output = `\x1b]8;;${url}\x07label\x1b]8;;\x07`;
+	const lines = bash.result({ content: [text(output)], details: {} }, { expanded: false, isPartial: false }, testTheme, context()).render(80);
+	const rendered = plain(lines);
+	assert.doesNotMatch(rendered, /\]8;;/);
+	assert.doesNotMatch(rendered, /https:\/\/example\.com/);
+	assert.match(rendered, /label/);
+});
+
+test("tool wrapping keeps Japanese NFD decomposed kana together at narrow and line-end widths", () => {
+	const lsRegular = renderer("ls", () => false);
+	const nfd = "\u304b\u3099\u304b\u3099";
+	const narrow = lsRegular.result({ content: [text(nfd)], details: {} }, { expanded: false, isPartial: false }, testTheme, context({ outputPad: 0 })).render(4);
+	assert.deepEqual(visible(narrow), ["│ \u304b\u3099", "│ \u304b\u3099"]);
+
+	const boundary = lsRegular.result(
+		{ content: [text(`abcd${nfd}\nabcde\u304b\u3099`)], details: {} },
+		{ expanded: false, isPartial: false },
+		testTheme,
+		context({ outputPad: 0 }),
+	).render(8);
+	assert.deepEqual(visible(boundary), [
+		"│ abcd\u304b\u3099",
+		"│ \u304b\u3099",
+		"│ abcde",
+		"│ \u304b\u3099",
+	]);
+});
+
+test("Codemode reuses blocks across cloned live snapshots and bounds retained cache after collapse", () => {
+	const code = renderer("codemode");
+	const baseCalls = Array.from({ length: 20 }, (_, i) => ({
+		name: "read",
+		args: `{"path":"f${i}.ts"}`,
+		status: "ok",
+		durationMs: 2,
+	}));
+	const ctx = context({ expanded: true, isPartial: true });
+	const first = code.result({ content: [], details: { calls: baseCalls.slice(0, 10).map((c) => ({ ...c })) } }, { expanded: true, isPartial: true }, testTheme, ctx);
+	const lines1 = first.render(100);
+
+	ctx.lastComponent = first;
+	const second = code.result({ content: [], details: { calls: baseCalls.slice(0, 11).map((c) => ({ ...c })) } }, { expanded: true, isPartial: true }, testTheme, ctx);
+	const lines2 = second.render(100);
+	assert.strictEqual(second, first);
+	// Unchanged cloned calls in the rolling window reuse their exact rendered row strings
+	for (let i = 1; i < lines1.length; i++) {
+		assert.strictEqual(lines2[i], lines1[i], `row ${i} should be reused across cloned call snapshot`);
+	}
+
+	// Collapsing after expansion must shrink the per-component codemode cache to the collapsed window
+	const collapsed = code.result({ content: [], details: { calls: baseCalls } }, { expanded: false, isPartial: false }, testTheme, ctx);
+	collapsed.render(100);
+	const internal = collapsed as unknown as { codemodeCache?: { byKey: Map<string, unknown> }; blockCache: Map<unknown, unknown> };
+	assert.equal(internal.codemodeCache?.byKey.size, 6);
+	assert.equal(internal.blockCache.size, 7);
+});
+
+test("same-name theme hot-reload with invalidate() updates Codemode child colors", () => {
+	let active = new Theme(night.colors, night.colors, "truecolor", { name: "custom", appearance: "dark" });
+	const proxyTheme = new Proxy({}, {
+		get(_t, prop) {
+			const val = Reflect.get(active, prop, active);
+			return typeof val === "function" ? val.bind(active) : val;
+		},
+	}) as Theme;
+	const code = renderer("codemode");
+	const val = { content: [], details: { calls: [{ name: "read", args: "{\"path\":\"a.ts\"}", status: "ok", durationMs: 1 }] } };
+	const ctx = context();
+	const comp = code.result(val, { expanded: false, isPartial: false }, proxyTheme, ctx);
+	const before = comp.render(80);
+	assert.ok(!before.some((l) => l.includes("17;255;34")));
+
+	const hotReloaded = { ...night.colors, toolOutput: "#11FF22" };
+	active = new Theme(hotReloaded, hotReloaded, "truecolor", { name: "custom", appearance: "dark" });
+	comp.invalidate();
+	ctx.lastComponent = comp;
+	const comp2 = code.result(val, { expanded: false, isPartial: false }, proxyTheme, ctx);
+	const after = comp2.render(80);
+	assert.ok(after.some((l) => l.includes("17;255;34")), "hot-reloaded toolOutput color must apply to existing Codemode child");
+});
+
+test("PowerShell highlights >, >>, and 2>&1 redirections while keeping mid-word > as plain argument", () => {
+	const pwsh = renderer("powershell");
+	const renderCmd = (command: string) =>
+		pwsh.call({ command }, testTheme, context({ expanded: true })).render(80)[1]!;
+
+	const dup = renderCmd("Get-Item missing 2>&1");
+	assertStyle(dup, "2", { fg: testTheme.getFgAnsi("syntaxNumber") });
+	assertStyle(dup, ">&", { fg: testTheme.getFgAnsi("syntaxKeyword") });
+	assertStyle(dup, "1", { fg: testTheme.getFgAnsi("syntaxFunction") });
+
+	const append = renderCmd("echo hi >> out.txt");
+	assertStyle(append, ">>", { fg: testTheme.getFgAnsi("syntaxKeyword") });
+
+	const outFile = renderCmd("echo hi >out.txt");
+	assertStyle(outFile, ">", { fg: testTheme.getFgAnsi("syntaxKeyword") });
+	assertStyle(outFile, "out.txt", { fg: testTheme.getFgAnsi("syntaxFunction") });
+
+	const midWord = renderCmd("echo foo>bar");
+	assertStyle(midWord, "foo>bar", { fg: testTheme.getFgAnsi("syntaxFunction") });
+});
+
+test("collapsed long Bash output strips OSC 8 hyperlinks across head and tail truncation boundaries", () => {
+	const bash = renderer("bash", () => true);
+
+	// Forward: OSC 8 terminator falls inside discarded middle
+	const forward = `\x1b]8;;https://example.org?token=${"x".repeat(4100)}\x07label\x1b]8;;\x07${"\nOK".repeat(1500)}`;
+	const fCollapsed = visible(bash.result({ content: [text(forward)], details: {} }, { expanded: false, isPartial: false }, testTheme, context()).render(80));
+	const fExpanded = visible(bash.result({ content: [text(forward)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true })).render(80));
+	assert.equal(fCollapsed[1], "  ┃  label");
+	assert.equal(fCollapsed[1], fExpanded[1]);
+	assert.ok(!fCollapsed.join("\n").includes("]8;;"));
+	assert.ok(!fCollapsed.join("\n").includes("example.org"));
+
+	// Reverse: OSC 8 opener falls inside discarded middle and tail window starts inside URL
+	const reverse = `${"line\n".repeat(1200)}\x1b]8;;https://example.org?secret=${"y".repeat(4150)}\x07tailLabel\x1b]8;;\x07`;
+	const rCollapsed = visible(bash.result({ content: [text(reverse)], details: {} }, { expanded: false, isPartial: false }, testTheme, context()).render(80));
+	const rText = rCollapsed.join("\n");
+	assert.ok(!rText.includes("]8;;"));
+	assert.ok(!rText.includes("example.org"));
+	assert.ok(!rText.includes("yyyy"));
+	assert.ok(rText.includes("tailLabel"));
+});
+
+test("expanded read handles 50 KB Unicode single-line output accurately", () => {
+	const read = renderer("read", () => true);
+	const longLine = "中文𠀀🙂abc".repeat(2950);
+	const comp = read.result({ content: [text(longLine)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
+	const rendered = visible(comp.render(100));
+	assert.equal(rendered.length, 2);
+	assert.ok(visibleWidth(rendered[1]) <= 96 && visibleWidth(rendered[1]) >= 94);
+	assert.ok(rendered[1].endsWith("…"));
+});
+
+test("collapsed fullscreen Bash output keeps full ZWJ emoji rows without mid-cluster slicing", () => {
+	const bash = renderer("bash", () => true);
+	const emoji = "👩🏾‍❤️‍💋‍👨🏻";
+	const output = `${emoji.repeat(600)}\nt1\nt2\nt3`;
+	const collapsed = visible(bash.result({ content: [text(output)], details: {} }, { expanded: false, isPartial: false }, testTheme, context()).render(80));
+	const expanded = visible(bash.result({ content: [text(output)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true })).render(80));
+	assert.equal(collapsed[1], expanded[1]);
+	assert.equal(collapsed[2], expanded[2]);
+	assert.equal(visibleWidth(collapsed[2].slice(5)), 72);
+});
+
+test("regular-mode wrapping matches pi-tui for CJK punctuation, halfwidth katakana, and standalone NFKD marks", () => {
+	const lsRegular = renderer("ls", () => false);
+	const ctx = context({ outputPad: 0 });
+
+	// #6: CJK ideographic full stop splits words cleanly instead of forcing 1-char breaks that push END past 5 lines
+	const cjkPunct = "[OK] Disk。CPU。RAM\n[OK] Disk。CPU。RAM\nEND";
+	const cjkRows = visible(lsRegular.result({ content: [text(cjkPunct)], details: {} }, { expanded: false, isPartial: false }, testTheme, ctx).render(12));
+	assert.deepEqual(cjkRows, [
+		"│ [OK] Disk",
+		"│ 。CPU。RAM",
+		"│ [OK] Disk",
+		"│ 。CPU。RAM",
+		"│ END",
+	]);
+
+	// #6: halfwidth katakana with dakuten matches wrapTextWithAnsi
+	const hwk = "aaaaｶﾞｷﾞｸﾞ";
+	const hwkRows = visible(lsRegular.result({ content: [text(hwk)], details: {} }, { expanded: false, isPartial: false }, testTheme, ctx).render(8));
+	assert.deepEqual(hwkRows, wrapTextWithAnsi(hwk, 6).map((l) => `│ ${l}`));
+
+	// #8: space + combining voiced/semi-voiced sound mark stays one grapheme cluster
+	for (const mark of ["\u3099", "\u309A"]) {
+		const nfkd = `A B C ${mark}ABC`;
+		const rows = visible(lsRegular.result({ content: [text(nfkd)], details: {} }, { expanded: false, isPartial: false }, testTheme, ctx).render(8));
+		assert.deepEqual(rows, [`│ A B C ${mark}`, "│ ABC"]);
+	}
+});
+
+test("collapsed regular-mode Bash tail wrapping matches expanded tail rows", () => {
+	const bashRegular = renderer("bash", () => false);
+	const cases = [
+		{ output: `${"0123456789".repeat(8)}Z`, width: 7, expected: ["│ 01234", "│ 56789", "│ Z"] },
+		{ output: `${"0123456789".repeat(10)}Z`, width: 7, expected: ["│ 01234", "│ 56789", "│ Z"] },
+		{ output: `${"0123456789".repeat(50)}Z`, width: 9, expected: ["│ 3456789", "│ 0123456", "│ 789Z"] },
+		{ output: `${"0123456789".repeat(1000)}Z`, width: 9, expected: ["│ 2345678", "│ 9012345", "│ 6789Z"] },
+		{ output: `${"0123456789".repeat(1000)} Z`, width: 9, expected: ["│ 2345678", "│ 9012345", "│ 6789 Z"] },
+		{ output: `${"a b c d ".repeat(1100)}END`, width: 17, expected: ["│ a b c d a b c d", "│ a b c d a b c d", "│ END"] },
+		{ output: `${"a b c d ".repeat(1100)}END\nOK`, width: 17, expected: ["│ a b c d a b c d", "│ END", "│ OK"] },
+		{ output: `${"alpha beta gamma ".repeat(15)}END`, width: 11 },
+	];
+	for (const { output, width, expected } of cases) {
+		const collapsed = visible(bashRegular.result({ content: [text(output)], details: {} }, { expanded: false, isPartial: false }, testTheme, context({ outputPad: 0 })).render(width));
+		const expanded = visible(bashRegular.result({ content: [text(output)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, outputPad: 0 })).render(width));
+		assert.deepEqual(collapsed.slice(-3), expanded.slice(-3), `len=${output.length} width=${width}`);
+		if (expected) assert.deepEqual(collapsed.slice(-3), expected, `len=${output.length} width=${width}`);
+	}
+});
+
+test("ToolExecutionComponent.updateResult refreshes mutated object call.args in expanded Codemode", () => {
+	const themeKey = Symbol.for("@earendil-works/pi-coding-agent:theme");
+	const prevTheme = (globalThis as Record<symbol, unknown>)[themeKey];
+	(globalThis as Record<symbol, unknown>)[themeKey] = testTheme;
+	try {
+		const code = resolveToolRenderer("codemode", () => undefined);
+		const def = {
+			name: "codemode",
+			renderShell: code.renderShell,
+			renderCall: code.renderCall,
+			renderResult: code.renderResult,
+		} as unknown as ToolDefinition;
+		const tui = { requestRender() {} } as unknown as TUI;
+		const objArgs = { path: "old.txt", limit: 10 };
+		const callRecord = { name: "read", args: objArgs, status: "running" };
+		const comp = new ToolExecutionComponent("codemode", "call-1", {}, { outputPad: 1 }, def, tui, "/repo");
+		comp.setExpanded(true);
+		comp.updateResult({ content: [], details: { calls: [callRecord] }, isError: false }, true);
+		const first = visible(comp.render(100)).join("\n");
+		assert.match(first, /old\.txt/);
+
+		objArgs.path = "new.txt";
+		comp.updateResult({ content: [], details: { calls: [callRecord] }, isError: false }, true);
+		const second = visible(comp.render(100)).join("\n");
+		assert.match(second, /new\.txt/);
+		assert.doesNotMatch(second, /old\.txt/);
+	} finally {
+		(globalThis as Record<symbol, unknown>)[themeKey] = prevTheme;
+	}
 });

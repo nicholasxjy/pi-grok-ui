@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Theme } from "@earendil-works/pi-coding-agent";
 import { resolveThemeAlias } from "../src/appearance.ts";
-import { canvasBgAnsi, grokExtra, paintFrameBackground } from "../src/palette.ts";
+import { canvasBgAnsi, grokExtra, installCanvasBackground, paintFrameBackground } from "../src/palette.ts";
+import type { TUI } from "@earendil-works/pi-tui";
 import day from "../themes/grok-ui-day.json" with { type: "json" };
 import night from "../themes/grok-ui-night.json" with { type: "json" };
 
@@ -102,4 +103,70 @@ test("paintFrameBackground paints canvas cells without corrupting RGB parameters
 	assert.ok(painted.includes("\x1b_Ga=T,f=100;0m49m\x1b\\"));
 	// Clean reset right before end of synchronized frame
 	assert.ok(painted.endsWith("\x1b[0m\x1b[?2026l"));
+});
+
+test("paintFrameBackground preserves colon SGR backgrounds, handles trailing semicolons, and skips exit-alt-screen frames", () => {
+	const bg = "\x1b[48;2;20;20;20m";
+	const frame = [
+		"\x1b[?2026h",
+		"\x1b[0;48:2::28:28:28mpanel\x1b[49m",
+		"\x1b[0;48:5:235midx\x1b[49m",
+		"\x1b[0;38:2::200:200:200mfg\x1b[39m",
+		"\x1b[48;2;1;2;3;mtrailing\x1b[49m",
+		"\x1b[?2026l",
+	].join("");
+
+	const painted = paintFrameBackground(frame, bg);
+	assert.ok(painted.includes(`\x1b[0;48:2::28:28:28mpanel\x1b[49m${bg}`));
+	assert.ok(painted.includes(`\x1b[0;48:5:235midx\x1b[49m${bg}`));
+	assert.ok(painted.includes(`\x1b[0;38:2::200:200:200m${bg}fg`));
+	assert.ok(painted.includes(`\x1b[48;2;1;2;3;m${bg}trailing`));
+
+	const exitAltScreen = "\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l";
+	assert.equal(paintFrameBackground(exitAltScreen, bg), exitAltScreen);
+});
+
+test("installCanvasBackground tracks regular/fullscreen mode transitions and restores terminal.write on dispose", () => {
+	const writes: string[] = [];
+	const originalWrite = (data: string) => { writes.push(data); };
+	const terminal = { write: originalWrite };
+	let renderCount = 0;
+	const tui = {
+		mode: "regular" as "regular" | "fullscreen",
+		terminal,
+		requestRender() { renderCount++; },
+	} as unknown as TUI;
+
+	const bg = "\x1b[48;2;20;20;20m";
+	const controller = installCanvasBackground(tui, () => bg);
+	const sampleFrame = "\x1b[?2026hhello\x1b[?2026l";
+
+	// In regular mode, synchronized frames are not painted.
+	terminal.write(sampleFrame);
+	assert.equal(writes.at(-1), sampleFrame);
+
+	// Switching to fullscreen activates canvas painting after sync().
+	(tui as { mode: "regular" | "fullscreen" }).mode = "fullscreen";
+	controller.sync();
+	assert.equal(renderCount, 1);
+	terminal.write(sampleFrame);
+	assert.equal(writes.at(-1), `\x1b[?2026h${bg}hello\x1b[0m\x1b[?2026l`);
+
+	// Switching back to regular stops painting immediately.
+	(tui as { mode: "regular" | "fullscreen" }).mode = "regular";
+	terminal.write(sampleFrame);
+	assert.equal(writes.at(-1), sampleFrame);
+
+	controller.dispose();
+	assert.equal(terminal.write, originalWrite);
+});
+
+test("paintFrameBackground preserves ST-terminated multi-chunk Kitty APC payloads followed by BEL-terminated OSC 8", () => {
+	const bg = "\x1b[48;2;20;20;20m";
+	const chunks = Array.from({ length: 16 }, (_, idx) => `\x1b_Gm=${idx < 15 ? 1 : 0};AAAA0m49m\x1b\\`).join("");
+	const frame = `\x1b[?2026h\x1b[1;1H${chunks}\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x1b[0m\x1b[?2026l`;
+	const painted = paintFrameBackground(frame, bg);
+	assert.ok(painted.includes(chunks), "multi-chunk Kitty APC payload must stay untouched");
+	assert.ok(painted.includes("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"), "trailing OSC 8 BEL link must stay untouched");
+	assert.ok(painted.includes(`\x1b[0m${bg}\x1b[0m\x1b[?2026l`));
 });

@@ -3,7 +3,7 @@ import { sep } from "node:path";
 import { Theme, VERSION } from "@earendil-works/pi-coding-agent";
 import type { ContextUsage, KeybindingsManager, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Component, TUI } from "@earendil-works/pi-tui";
+import type { Component, TerminalColorMode, TUI } from "@earendil-works/pi-tui";
 import day from "../themes/grok-ui-day.json" with { type: "json" };
 import night from "../themes/grok-ui-night.json" with { type: "json" };
 import { fgSlot, grokExtra } from "./palette.ts";
@@ -77,31 +77,74 @@ interface FooterState {
 }
 
 export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider, state: FooterState): Component {
-	let lastKey = "";
+	let cached: {
+		themeName: string | undefined;
+		colorMode: TerminalColorMode;
+		themeColors: unknown;
+		width: number;
+		mode: TUI["mode"];
+		welcome: boolean;
+		working: boolean;
+		compact: boolean;
+		submit: string | undefined;
+		newline: string | undefined;
+		expand: string | undefined;
+		interrupt: string | undefined;
+		statuses: string;
+		context: string;
+		dockedUsage: string;
+		model: string;
+	} | undefined;
 	let lines: string[] = [];
 	return {
-		invalidate() { lastKey = ""; },
+		invalidate() { cached = undefined; },
 		render(width) {
 			state.syncPalette();
 			if (width < 1) return [];
 			const keys = state.keys();
-			const shortcut = (id: Parameters<KeybindingsManager["getKeys"]>[0]) => keys?.getKeys(id)[0];
-			const submit = shortcut("tui.input.submit");
-			const newline = shortcut("tui.input.newLine");
-			const expand = shortcut("app.tools.expand");
-			const interrupt = shortcut("app.interrupt");
-			const statuses = Array.from(data.getExtensionStatuses().values(), singleLine).filter(Boolean).join("  ·  ");
+			const submit = keys?.getKeys("tui.input.submit")[0];
+			const newline = keys?.getKeys("tui.input.newLine")[0];
+			const expand = keys?.getKeys("app.tools.expand")[0];
+			const interrupt = keys?.getKeys("app.interrupt")[0];
+			const statusMap = data.getExtensionStatuses();
+			const statuses = statusMap.size === 0 ? "" : Array.from(statusMap.values(), singleLine).filter(Boolean).join("  ·  ");
+			const mode = tui.mode;
 			const welcome = state.welcome();
 			const working = state.working();
 			const compact = tui.terminal.rows < 14;
 			const context = state.usage();
 			const model = state.model();
-			if (tui.mode === "regular" && state.completing()) return statuses ? [theme.fg("muted", truncateToWidth(statuses, width))] : [];
+			if (mode === "regular" && state.completing()) return statuses ? [theme.fg("muted", truncateToWidth(statuses, width))] : [];
 			const dockedUsage = state.showUsage() ? context : "";
-			const key = JSON.stringify([theme.name, width, tui.mode, welcome, working, compact, submit, newline, expand, interrupt, statuses, context, dockedUsage, model]);
-			if (lastKey === key) return lines;
-			lastKey = key;
-			if (tui.mode === "regular") {
+			const themeName = theme.name;
+			const colorMode = theme.getColorMode();
+			const themeColors = theme.colors;
+			if (
+				cached &&
+				cached.themeName === themeName &&
+				cached.colorMode === colorMode &&
+				cached.themeColors === themeColors &&
+				cached.width === width &&
+				cached.mode === mode &&
+				cached.welcome === welcome &&
+				cached.working === working &&
+				cached.compact === compact &&
+				cached.submit === submit &&
+				cached.newline === newline &&
+				cached.expand === expand &&
+				cached.interrupt === interrupt &&
+				cached.statuses === statuses &&
+				cached.context === context &&
+				cached.dockedUsage === dockedUsage &&
+				cached.model === model
+			) {
+				return lines;
+			}
+			cached = {
+				themeName, colorMode, themeColors, width, mode, welcome, working, compact,
+				submit, newline, expand, interrupt, statuses, context, dockedUsage, model,
+			};
+			if (mode === "regular") {
 				const details = [model, context, expand && `${expand} tools`, statuses].filter(Boolean).join(" · ");
 				lines = [theme.fg("muted", truncateToWidth(details, width))];
 				return lines;

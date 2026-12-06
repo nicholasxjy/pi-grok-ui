@@ -3,7 +3,7 @@ import { basename, join } from "node:path";
 import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, isViewportTUI, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
-import type { Component, TUI, TuiMainScreenRenderState, TuiMouseEvent, ViewportTUI } from "@earendil-works/pi-tui";
+import type { Component, TerminalColorMode, TUI, TuiMainScreenRenderState, TuiMouseEvent, ViewportTUI } from "@earendil-works/pi-tui";
 import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 
@@ -99,7 +99,25 @@ export class SessionHeader implements Component {
 	private notes: string[] = [];
 	private selected = -1;
 	private hits: Hit[] = [];
-	private cacheKey = "";
+	private cachedState?: {
+		width: number;
+		height: number;
+		welcome: boolean;
+		selected: number;
+		mode: TUI["mode"];
+		themeName: string | undefined;
+		colorMode: TerminalColorMode;
+		themeColors: unknown;
+		model: string;
+		dir: string;
+		branch: string;
+		diff: string;
+		h0: string;
+		h1: string;
+		h2: string;
+		h3: string;
+	};
+	private disposed = false;
 	private rows: string[] = [];
 	private regularLocationRow = "";
 
@@ -112,6 +130,7 @@ export class SessionHeader implements Component {
 		if (welcome && tui.mode === "fullscreen") {
 			loadedNotes ??= releaseNotes();
 			void loadedNotes.then(notes => {
+				if (this.disposed) return;
 				this.notes = notes;
 				this.invalidate();
 				tui.requestRender();
@@ -171,11 +190,14 @@ export class SessionHeader implements Component {
 	}
 
 	invalidate() {
-		this.cacheKey = "";
+		this.cachedState = undefined;
 		this.data.onInvalidate?.();
 	}
 
-	dispose() { this.data.dispose?.(); }
+	dispose() {
+		this.disposed = true;
+		this.data.dispose?.();
+	}
 
 	canUpdateLocation(): boolean {
 		const { tui } = this;
@@ -279,13 +301,46 @@ export class SessionHeader implements Component {
 	render(width: number): string[] {
 		this.data.beforeRender?.();
 		const height = this.tui.terminal.rows;
-		const location = this.tui.mode === "regular" ? this.data.location() : undefined;
+		const mode = this.tui.mode;
+		const location = mode === "regular" ? this.data.location() : undefined;
+		const dir = location?.directory ?? "";
+		const branch = location?.branch ?? "";
+		const diff = location?.diff ?? "";
 		const model = this.data.model();
 		const keys = this.data.keys();
-		const hints = ACTIONS.map(action => ("binding" in action && keys?.getKeys(action.binding)[0]) || action.command);
-		const cacheKey = JSON.stringify([width, height, this.welcome, this.selected, location, model, hints]);
-		if (cacheKey === this.cacheKey) return this.rows;
-		this.cacheKey = cacheKey;
+		const h0 = keys?.getKeys(ACTIONS[0].binding)[0] || ACTIONS[0].command;
+		const h1 = keys?.getKeys(ACTIONS[1].binding)[0] || ACTIONS[1].command;
+		const h2 = ACTIONS[2].command;
+		const h3 = keys?.getKeys(ACTIONS[3].binding)[0] || ACTIONS[3].command;
+		const themeName = this.theme.name;
+		const colorMode = this.theme.getColorMode();
+		const themeColors = this.theme.colors;
+		const c = this.cachedState;
+		if (
+			c &&
+			c.width === width &&
+			c.height === height &&
+			c.welcome === this.welcome &&
+			c.selected === this.selected &&
+			c.mode === mode &&
+			c.themeName === themeName &&
+			c.colorMode === colorMode &&
+			c.themeColors === themeColors &&
+			c.model === model &&
+			c.dir === dir &&
+			c.branch === branch &&
+			c.diff === diff &&
+			c.h0 === h0 &&
+			c.h1 === h1 &&
+			c.h2 === h2 &&
+			c.h3 === h3
+		) {
+			return this.rows;
+		}
+		this.cachedState = {
+			width, height, welcome: this.welcome, selected: this.selected, mode,
+			themeName, colorMode, themeColors, model, dir, branch, diff, h0, h1, h2, h3,
+		};
 		this.hits = [];
 		const rows: string[] = [];
 		this.rows = rows;
@@ -298,6 +353,7 @@ export class SessionHeader implements Component {
 		}
 		if (!this.welcome || height < 14 || width < 16) return rows;
 
+		const hints = [h0, h1, h2, h3];
 		const items = this.notes.length ? this.notes : TIPS;
 		const info = [this.notes.length ? "Changelog" : "Shortcuts", "", ...items.map(item => `• ${item}`)]
 			.map(line => theme.fg("muted", line));

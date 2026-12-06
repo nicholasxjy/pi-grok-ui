@@ -8,7 +8,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import type { Component, ScrollView, TUI } from "@earendil-works/pi-tui";
+import type { Component, ScrollView, TerminalColorMode, TUI } from "@earendil-works/pi-tui";
 
 const MAX_STICKY_CONTENT_LINES = 2;
 const MIN_VIEWPORT_HEIGHT = 5;
@@ -81,6 +81,8 @@ export interface FormatCacheEntry {
 	source: readonly string[];
 	width: number;
 	themeName: string | undefined;
+	colorMode: TerminalColorMode;
+	themeColors: unknown;
 	compact: boolean;
 	lines: string[];
 }
@@ -155,7 +157,7 @@ export function formatStickyPromptLines(
 	compact: boolean,
 ): string[] {
 	if (width < 1 || sourceLines.length === 0) return [];
-	const clean = sourceLines.map((line) => line.replace(OSC133_PREFIX, ""));
+	const clean = sourceLines.map((line) => (line.includes("\x1b]133;") ? line.replace(OSC133_PREFIX, "") : line));
 	const hasTopPad = clean.length >= 2 && stripTerminalSequences(clean[0]).trim() === "";
 	const hasBottomPad = clean.length >= 3 && stripTerminalSequences(clean[clean.length - 1]).trim() === "";
 	const contentLines = clean.slice(hasTopPad ? 1 : 0, hasBottomPad ? clean.length - 1 : clean.length);
@@ -173,8 +175,10 @@ export function formatStickyPromptLines(
 
 	function extractBandContent(line: string): string {
 		const slice = sliceByColumn(line, margin + padX, textWidth, true);
-		const plainLen = visibleWidth(stripTerminalSequences(slice).trimEnd());
-		return plainLen > 0 ? sliceByColumn(slice, 0, plainLen, true) : "";
+		const stripped = slice.includes("\x1b") ? stripTerminalSequences(slice) : slice;
+		const trimmed = stripped.trimEnd();
+		if (!trimmed) return "";
+		return trimmed.length === stripped.length ? slice : sliceByColumn(slice, 0, visibleWidth(trimmed), true);
 	}
 
 	function rebuildBandLine(content: string, suffix = ""): string {
@@ -202,13 +206,17 @@ export function formatStickyPromptLines(
 		}
 
 		const rawBody = `${fitted}${appliedSuffix}`;
-		const body = bgAnsi
-			? rawBody.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`).replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}${fgAnsi}`)
-			: rawBody;
+		let body = rawBody;
+		if (bgAnsi && rawBody.includes("\x1b")) {
+			if (body.includes("\x1b[49m")) body = body.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
+			if (body.includes("\x1b[0m")) body = body.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}${fgAnsi}`);
+			if (body.includes("\x1b[m")) body = body.replaceAll("\x1b[m", `\x1b[m${bgAnsi}${fgAnsi}`);
+		}
 		const usedWidth = visibleWidth(body);
 		const rightPad = Math.max(0, bandWidth - padX - usedWidth);
 		const band = `${bgAnsi}${fgAnsi}${leftPadStr}${body}${" ".repeat(rightPad)}\x1b[0m`;
-		return clampWidth(`${marginStr}${band}${marginStr}`, width);
+		const full = `${marginStr}${band}${marginStr}`;
+		return usedWidth <= textWidth ? full : clampWidth(full, width);
 	}
 
 	let effectiveContent: string[];
@@ -283,6 +291,8 @@ export function resolveStickyPrompt(
 	const next = prompts[activeIndex + 1];
 	const compact = viewportHeight < FULL_STICKY_MIN_VIEWPORT_HEIGHT;
 	const themeName = theme.name;
+	const colorMode = theme.getColorMode();
+	const themeColors = theme.colors;
 
 	let stickyLines: string[];
 	const cached = formatCache?.get(active.lines);
@@ -291,12 +301,14 @@ export function resolveStickyPrompt(
 		cached.source === active.lines &&
 		cached.width === width &&
 		cached.themeName === themeName &&
+		cached.colorMode === colorMode &&
+		cached.themeColors === themeColors &&
 		cached.compact === compact
 	) {
 		stickyLines = cached.lines;
 	} else {
 		stickyLines = formatStickyPromptLines(active.lines, width, theme, compact);
-		formatCache?.set(active.lines, { source: active.lines, width, themeName, compact, lines: stickyLines });
+		formatCache?.set(active.lines, { source: active.lines, width, themeName, colorMode, themeColors, compact, lines: stickyLines });
 	}
 
 	const stickyHeight = stickyLines.length;

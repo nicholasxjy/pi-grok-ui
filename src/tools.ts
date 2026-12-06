@@ -10,7 +10,7 @@ import type {
 	ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { Component, TerminalColorMode, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { fgSlot, grokExtra } from "./palette.ts";
 import { highlightCommand } from "./shell-highlight.ts";
 import { isInlineImageRow, NativeToolBody } from "./tool-body.ts";
@@ -19,6 +19,612 @@ const PREVIEW_CHARS = 4096;
 const TITLE_CHARS = 512;
 const CODEMODE_HEADER = /^Script (?:completed|failed)\r?\nWall time [\d.]+ seconds\r?\nOutput:\r?\n/;
 const READ_CONTINUATION = /\n\n\[(?:\d+ more lines in file|Showing lines \d+-\d+ of \d+(?: \([^\n]+\))?)\. Use offset=(\d+) to continue\.\]$/;
+const NEEDS_SANITIZE = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/;
+const NEEDS_CONTROL_STRIP = /[\x00-\x09\x0b-\x0c\x0e-\x1f\x7f-\x9f]/;
+const HAS_ESC = /[\x1b\x9d]/;
+const HAS_ESC_OR_TERM = /[\x07\x1b\x9c\x9d]/;
+
+function sliceHeadWellFormed(text: string, maxLen: number): string {
+	if (maxLen <= 0) return "";
+	if (text.length <= maxLen) return text;
+	const last = text.charCodeAt(maxLen - 1);
+	return last >= 0xd800 && last <= 0xdbff ? text.slice(0, maxLen - 1) : text.slice(0, maxLen);
+}
+
+function sliceTailWellFormed(text: string, maxLen: number): string {
+	if (maxLen <= 0) return "";
+	if (text.length <= maxLen) return text;
+	let start = text.length - maxLen;
+	const first = text.charCodeAt(start);
+	if (first >= 0xdc00 && first <= 0xdfff) start++;
+	return text.slice(start);
+}
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const CJK_BREAK_RE = /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Bopomofo}]/u;
+
+function isAsciiPrefix(text: string, checkLen: number): boolean {
+	for (let i = 0; i < checkLen; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e) return false;
+	}
+	return true;
+}
+
+function isPlainAsciiRange(text: string, start: number, end: number): boolean {
+	for (let i = start; i < end; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e) return false;
+	}
+	return true;
+}
+
+function isPlainAscii(text: string): boolean {
+	return isPlainAsciiRange(text, 0, text.length);
+}
+
+function fitPlainLine(text: string, room: number, ellipsis = "…"): { text: string; width: number } {
+	if (room <= 0) return { text: "", width: 0 };
+	if (isAsciiPrefix(text, Math.min(text.length, room + 1))) {
+		if (text.length <= room) return { text, width: text.length };
+		if (!ellipsis) return { text: text.slice(0, room), width: room };
+		const eLen = ellipsis.length;
+		if (room <= eLen) return { text: ellipsis.slice(0, room), width: room };
+		return { text: text.slice(0, room - eLen) + ellipsis, width: room };
+	}
+	if (text.length <= room * 4) {
+		const w = visibleWidth(text);
+		if (w <= room) return { text, width: w };
+	} else {
+		const ellipsisW = ellipsis === "…" ? 1 : ellipsis === "" ? 0 : visibleWidth(ellipsis);
+		if (ellipsisW >= room) {
+			let w = 0;
+			for (const { segment } of graphemeSegmenter.segment(text)) {
+				w += visibleWidth(segment);
+				if (w > room) break;
+			}
+			if (w <= room) return { text, width: w };
+			const fit = stripTerminalSequences(truncateToWidth(ellipsis, room, ""));
+			return { text: fit, width: visibleWidth(fit) };
+		}
+	}
+	const rawFit = truncateToWidth(text, room, ellipsis);
+	if (rawFit === text) return { text, width: visibleWidth(text) };
+	const fit = stripTerminalSequences(rawFit);
+	return { text: fit, width: visibleWidth(fit) };
+}
+
+function colorizeFg(theme: Theme, color: ThemeColor, text: string): string {
+	return theme.fg(color, text);
+}
+
+function isStandaloneWidth2Cjk(code: number): boolean {
+	return (code >= 0x4e00 && code <= 0x9fff) ||
+		(code >= 0x3041 && code <= 0x3096) ||
+		(code >= 0x30a1 && code <= 0x30f6) ||
+		(code >= 0xac00 && code <= 0xd7a3) ||
+		(code >= 0x3400 && code <= 0x4dbf) ||
+		(code >= 0xf900 && code <= 0xfaff) ||
+		(code >= 0xff01 && code <= 0xff60);
+}
+
+function isSimpleNonCombining(code: number): boolean {
+	return (code >= 0x20 && code <= 0x7e) || isStandaloneWidth2Cjk(code);
+}
+
+function fastPlainWidth(text: string): number {
+	let w = 0;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c >= 0x20 && c <= 0x7e) w += 1;
+		else if (isStandaloneWidth2Cjk(c)) w += 2;
+		else return visibleWidth(text);
+	}
+	return w;
+}
+
+function wrapPlainTextLimited(
+	line: string,
+	width: number,
+	maxLines?: number,
+): { lines: string[]; truncated: boolean } {
+	if (!line) return { lines: [""], truncated: false };
+	if (width <= 0) return { lines: [line], truncated: false };
+	if (line.includes("\x1b") || line.includes("\x9d")) {
+		const all = wrapTextWithAnsi(line, width);
+		if (maxLines !== undefined && all.length > maxLines) {
+			return { lines: all.slice(0, maxLines), truncated: true };
+		}
+		return { lines: all, truncated: false };
+	}
+	const limit = maxLines ?? Infinity;
+	if (isPlainAscii(line)) {
+		if (line.length <= width) return { lines: [line], truncated: false };
+		const wrapped: string[] = [];
+		let cur = "";
+		let curW = 0;
+		let i = 0;
+		const n = line.length;
+		while (i < n) {
+			const ch = line.charCodeAt(i);
+			let j = i + 1;
+			let isWs = false;
+			if (ch === 32) {
+				isWs = true;
+				while (j < n && line.charCodeAt(j) === 32) j++;
+			} else {
+				while (j < n && line.charCodeAt(j) !== 32) j++;
+			}
+			const tokW = j - i;
+			if (tokW > width && !isWs) {
+				if (cur) {
+					wrapped.push(cur.trimEnd());
+					cur = "";
+					curW = 0;
+					if (wrapped.length >= limit) return { lines: wrapped, truncated: true };
+				}
+				let pos = i;
+				while (j - pos > width) {
+					wrapped.push(line.slice(pos, pos + width));
+					pos += width;
+					if (wrapped.length >= limit) return { lines: wrapped, truncated: true };
+				}
+				cur = line.slice(pos, j);
+				curW = j - pos;
+			} else if (curW + tokW > width && curW > 0) {
+				if (!isWs && wrapped.length >= limit - 1) {
+					wrapped.push(cur.trimEnd());
+					return { lines: wrapped, truncated: true };
+				}
+				wrapped.push(cur.trimEnd());
+				if (isWs) {
+					cur = "";
+					curW = 0;
+				} else {
+					cur = line.slice(i, j);
+					curW = tokW;
+				}
+			} else {
+				cur += line.slice(i, j);
+				curW += tokW;
+			}
+			i = j;
+		}
+		if (cur) {
+			if (wrapped.length >= limit) return { lines: wrapped, truncated: true };
+			wrapped.push(cur.trimEnd());
+		} else if (wrapped.length === 0) {
+			wrapped.push("");
+		}
+		return { lines: wrapped, truncated: false };
+	}
+	if ((limit === Infinity || line.length <= width * limit * 4) && fastPlainWidth(line) <= width) {
+		return { lines: [line], truncated: false };
+	}
+	const wrapped: string[] = [];
+	let cur = "";
+	let curW = 0;
+	let i = 0;
+	const n = line.length;
+	const pushLine = (text: string): void => {
+		wrapped.push(text);
+	};
+	while (i < n) {
+		const ch = line.charCodeAt(i);
+		// Keep a space before combining characters (e.g. U+3099) so the space + mark cluster stays intact.
+		if (ch === 32) {
+			let j = i + 1;
+			while (j < n && line.charCodeAt(j) === 32) j++;
+			if (j < n) {
+				const nextCh = line.charCodeAt(j);
+				if (!isSimpleNonCombining(nextCh) && !(nextCh >= 0xd83c && nextCh <= 0xd83f)) j--;
+			}
+			if (j > i) {
+				const tokW = j - i;
+				if (curW + tokW > width && curW > 0) {
+					pushLine(cur.trimEnd());
+					cur = "";
+					curW = 0;
+				} else {
+					cur += line.slice(i, j);
+					curW += tokW;
+				}
+				i = j;
+				continue;
+			}
+		}
+		// Fast standalone width-2 CJK char not followed by a combining mark.
+		if (isStandaloneWidth2Cjk(ch) && (i + 1 >= n || isSimpleNonCombining(line.charCodeAt(i + 1)))) {
+			if (curW + 2 > width && curW > 0) {
+				if (wrapped.length >= limit - 1) {
+					pushLine(cur.trimEnd());
+					return { lines: wrapped, truncated: true };
+				}
+				pushLine(cur.trimEnd());
+				cur = line[i];
+				curW = 2;
+			} else {
+				cur += line[i];
+				curW += 2;
+			}
+			i++;
+			continue;
+		}
+		// Fast ASCII word run up to space (followed by non-combining char) or standalone CJK char.
+		if (ch >= 0x21 && ch <= 0x7e) {
+			let j = i + 1;
+			while (j < n) {
+				const nc = line.charCodeAt(j);
+				if (nc < 0x21 || nc > 0x7e) break;
+				j++;
+			}
+			const nextCh = j < n ? line.charCodeAt(j) : 0;
+			const nextSafe = j === n ||
+				(nextCh === 32 && (j + 1 >= n || isSimpleNonCombining(line.charCodeAt(j + 1)) || (line.charCodeAt(j + 1) >= 0xd83c && line.charCodeAt(j + 1) <= 0xd83f))) ||
+				(isStandaloneWidth2Cjk(nextCh) && (j + 1 >= n || isSimpleNonCombining(line.charCodeAt(j + 1))));
+			if (nextSafe) {
+				const tok = line.slice(i, j);
+				const tokW = j - i;
+				if (tokW > width) {
+					if (cur) {
+						pushLine(cur.trimEnd());
+						cur = "";
+						curW = 0;
+						if (wrapped.length >= limit) return { lines: wrapped, truncated: true };
+					}
+					let pos = i;
+					while (j - pos > width) {
+						pushLine(line.slice(pos, pos + width));
+						pos += width;
+						if (wrapped.length >= limit) return { lines: wrapped, truncated: true };
+					}
+					cur = line.slice(pos, j);
+					curW = j - pos;
+				} else if (curW + tokW > width && curW > 0) {
+					if (wrapped.length >= limit - 1) {
+						pushLine(cur.trimEnd());
+						return { lines: wrapped, truncated: true };
+					}
+					pushLine(cur.trimEnd());
+					cur = tok;
+					curW = tokW;
+				} else {
+					cur += tok;
+					curW += tokW;
+				}
+				i = j;
+				continue;
+			}
+		} else {
+			// Bounded fast path for non-CJK multi-unit tokens (e.g. emoji) so repeated emoji hit visibleWidth's cache.
+			const cap = Math.min(n, i + Math.max(width * 6, 128));
+			let j = i + 1;
+			while (j < cap) {
+				const nc = line.charCodeAt(j);
+				if (nc === 32 || isStandaloneWidth2Cjk(nc)) break;
+				j++;
+			}
+			if (j < cap || j === n) {
+				const tok = line.slice(i, j);
+				if (!CJK_BREAK_RE.test(tok)) {
+					const tokW = fastPlainWidth(tok);
+					if (tokW <= width) {
+						if (curW + tokW > width && curW > 0) {
+							if (wrapped.length >= limit - 1) {
+								pushLine(cur.trimEnd());
+								return { lines: wrapped, truncated: true };
+							}
+							pushLine(cur.trimEnd());
+							cur = tok;
+							curW = tokW;
+						} else {
+							cur += tok;
+							curW += tokW;
+						}
+						i = j;
+						continue;
+					}
+				}
+			}
+		}
+		// Non-fast run: advance until next simple non-combining boundary so segmentation stays local,
+		// and stream word tokens directly so maxLines stops without scanning trailing graphemes.
+		let word = "";
+		let wordW = 0;
+		let streamedLong = false;
+		let segBuf = "";
+		let segW = 0;
+		let hitBreak = false;
+		const appendBreaking = (segText: string, w: number): boolean => {
+			if (segW + w > width && segBuf) {
+				pushLine(segBuf);
+				if (wrapped.length >= limit) return true;
+				segBuf = segText;
+				segW = w;
+			} else {
+				segBuf += segText;
+				segW += w;
+			}
+			return false;
+		};
+		const startLongWord = (): boolean => {
+			streamedLong = true;
+			if (cur) {
+				pushLine(cur.trimEnd());
+				cur = "";
+				curW = 0;
+				if (wrapped.length >= limit) return true;
+			}
+			for (const { segment } of graphemeSegmenter.segment(word)) {
+				const sw = segment.length === 1 && segment.charCodeAt(0) >= 0x20 && segment.charCodeAt(0) <= 0x7e
+					? 1
+					: visibleWidth(segment);
+				if (appendBreaking(segment, sw)) return true;
+			}
+			return false;
+		};
+		const handleGrapheme = (g: string): "ok" | "stop" | "truncated" => {
+			if (g === " ") {
+				if (word || streamedLong) {
+					hitBreak = true;
+					return "stop";
+				}
+				if (curW + 1 > width && curW > 0) {
+					pushLine(cur.trimEnd());
+					cur = "";
+					curW = 0;
+				} else {
+					cur += " ";
+					curW += 1;
+				}
+				return "ok";
+			}
+			if (CJK_BREAK_RE.test(g)) {
+				if (word || streamedLong) {
+					hitBreak = true;
+					return "stop";
+				}
+				const gw = visibleWidth(g);
+				if (curW + gw > width && curW > 0) {
+					if (wrapped.length >= limit - 1) {
+						pushLine(cur.trimEnd());
+						return "truncated";
+					}
+					pushLine(cur.trimEnd());
+					cur = g;
+					curW = gw;
+				} else {
+					cur += g;
+					curW += gw;
+				}
+				return "ok";
+			}
+			const gw = g.length === 1 && g.charCodeAt(0) >= 0x20 && g.charCodeAt(0) <= 0x7e ? 1 : visibleWidth(g);
+			if (streamedLong) {
+				if (appendBreaking(g, gw)) return "truncated";
+			} else {
+				word += g;
+				wordW += gw;
+				if (wordW > width && startLongWord()) return "truncated";
+			}
+			return "ok";
+		};
+		let k = i;
+		while (k < n) {
+			const kc = line.charCodeAt(k);
+			if (kc === 32 && (k + 1 >= n || isSimpleNonCombining(line.charCodeAt(k + 1)))) {
+				if (word || streamedLong) break;
+				const st = handleGrapheme(" ");
+				k++;
+				if (st === "truncated") return { lines: wrapped, truncated: true };
+				break;
+			}
+			if (isStandaloneWidth2Cjk(kc) && (k + 1 >= n || isSimpleNonCombining(line.charCodeAt(k + 1)))) {
+				if (word || streamedLong) break;
+				const st = handleGrapheme(line[k]);
+				k++;
+				if (st === "truncated") return { lines: wrapped, truncated: true };
+				break;
+			}
+			if (kc >= 0x21 && kc <= 0x7e) {
+				let ascEnd = k + 1;
+				while (ascEnd < n) {
+					const ac = line.charCodeAt(ascEnd);
+					if (ac < 0x21 || ac > 0x7e) break;
+					ascEnd++;
+				}
+				const nextAc = ascEnd < n ? line.charCodeAt(ascEnd) : 0;
+				if (
+					ascEnd === n ||
+					(nextAc === 32 && (ascEnd + 1 >= n || isSimpleNonCombining(line.charCodeAt(ascEnd + 1)))) ||
+					(isStandaloneWidth2Cjk(nextAc) && (ascEnd + 1 >= n || isSimpleNonCombining(line.charCodeAt(ascEnd + 1))))
+				) {
+					const asc = line.slice(k, ascEnd);
+					if (streamedLong) {
+						for (let idx = 0; idx < asc.length; idx++) {
+							if (appendBreaking(asc[idx], 1)) return { lines: wrapped, truncated: true };
+						}
+					} else {
+						word += asc;
+						wordW += asc.length;
+						if (wordW > width && startLongWord()) return { lines: wrapped, truncated: true };
+					}
+					k = ascEnd;
+					continue;
+				}
+			}
+			let sliceEnd = k + 1;
+			while (sliceEnd < n) {
+				const sc = line.charCodeAt(sliceEnd);
+				if (isSimpleNonCombining(sc) && (sliceEnd + 1 >= n || isSimpleNonCombining(line.charCodeAt(sliceEnd + 1)))) {
+					if (sc === 32 || isStandaloneWidth2Cjk(sc)) break;
+					sliceEnd++;
+					break;
+				}
+				sliceEnd++;
+			}
+			const chunk = line.slice(k, sliceEnd);
+			let consumed = 0;
+			for (const { segment } of graphemeSegmenter.segment(chunk)) {
+				const st = handleGrapheme(segment);
+				if (st === "truncated") return { lines: wrapped, truncated: true };
+				if (st === "stop") break;
+				consumed += segment.length;
+			}
+			k += consumed;
+			if (hitBreak) break;
+		}
+		if (streamedLong) {
+			cur = segBuf;
+			curW = segW;
+		} else if (word) {
+			if (curW + wordW > width && curW > 0) {
+				if (wrapped.length >= limit - 1) {
+					pushLine(cur.trimEnd());
+					return { lines: wrapped, truncated: true };
+				}
+				pushLine(cur.trimEnd());
+				cur = word;
+				curW = wordW;
+			} else {
+				cur += word;
+				curW += wordW;
+			}
+		}
+		i = k;
+	}
+	if (cur) {
+		if (wrapped.length >= limit) return { lines: wrapped, truncated: true };
+		wrapped.push(cur.trimEnd());
+	} else if (wrapped.length === 0) {
+		wrapped.push("");
+	}
+	return { lines: wrapped, truncated: false };
+}
+
+function wrapPlainText(line: string, width: number): string[] {
+	return wrapPlainTextLimited(line, width).lines;
+}
+
+function wrapAsciiTail(
+	line: string,
+	width: number,
+	tailLimit: number,
+): { lines: string[]; truncated: boolean } {
+	if (tailLimit <= 0) return { lines: [], truncated: line.length > 0 };
+	if (!line) return { lines: [""], truncated: false };
+	if (width <= 0) return { lines: [line], truncated: false };
+	const n = line.length;
+	const ringStarts = new Int32Array(tailLimit);
+	const ringEnds = new Int32Array(tailLimit);
+	let totalEmitted = 0;
+	const pushRange = (start: number, end: number): void => {
+		while (end > start && line.charCodeAt(end - 1) === 32) end--;
+		const slot = totalEmitted % tailLimit;
+		ringStarts[slot] = start;
+		ringEnds[slot] = end;
+		totalEmitted++;
+	};
+	let i = 0;
+	let curStart = 0;
+	let curEnd = 0;
+	let curW = 0;
+	while (i < n) {
+		const ch = line.charCodeAt(i);
+		let j = i + 1;
+		let isWs = false;
+		if (ch === 32) {
+			isWs = true;
+			while (j < n && line.charCodeAt(j) === 32) j++;
+		} else {
+			while (j < n && j - i < 32 && line.charCodeAt(j) !== 32) j++;
+			if (j < n && line.charCodeAt(j) !== 32) {
+				const sp = line.indexOf(" ", j);
+				j = sp === -1 ? n : sp;
+			}
+		}
+		const tokW = j - i;
+		if (tokW > width && !isWs) {
+			if (curEnd > curStart) {
+				pushRange(curStart, curEnd);
+				curStart = i;
+				curEnd = i;
+				curW = 0;
+			}
+			const fullChunks = Math.floor((tokW - 1) / width);
+			const skip = Math.max(0, fullChunks - tailLimit);
+			totalEmitted += skip;
+			let pos = i + skip * width;
+			while (j - pos > width) {
+				pushRange(pos, pos + width);
+				pos += width;
+			}
+			curStart = pos;
+			curEnd = j;
+			curW = j - pos;
+		} else if (curW + tokW > width && curW > 0) {
+			pushRange(curStart, curEnd);
+			if (isWs) {
+				curStart = j;
+				curEnd = j;
+				curW = 0;
+			} else {
+				curStart = i;
+				curEnd = j;
+				curW = tokW;
+			}
+		} else {
+			if (curEnd === curStart) curStart = i;
+			curEnd = j;
+			curW += tokW;
+		}
+		i = j;
+	}
+	if (curEnd > curStart || totalEmitted === 0) {
+		pushRange(curStart, curEnd);
+	}
+	const count = Math.min(tailLimit, totalEmitted);
+	const firstSlot = totalEmitted - count;
+	const lines = new Array<string>(count);
+	for (let idx = 0; idx < count; idx++) {
+		const slot = (firstSlot + idx) % tailLimit;
+		lines[idx] = line.slice(ringStarts[slot], ringEnds[slot]);
+	}
+	return { lines, truncated: totalEmitted > tailLimit };
+}
+
+const headWrapCache = new Map<string, { readonly lines: readonly string[]; readonly truncated: boolean }>();
+let lastWrapHeadSample = "";
+let lastWrapHeadRoom = -1;
+let lastWrapHeadMax = -1;
+let lastWrapHeadResult: { readonly lines: readonly string[]; readonly truncated: boolean } | undefined;
+
+function wrapCachedHead(
+	sample: string,
+	room: number,
+	maxLines: number,
+	hasRail: boolean,
+): { readonly lines: readonly string[]; readonly truncated: boolean } {
+	if (!hasRail) return { lines: [sample], truncated: false };
+	if (sample === lastWrapHeadSample && room === lastWrapHeadRoom && maxLines === lastWrapHeadMax && lastWrapHeadResult) {
+		return lastWrapHeadResult;
+	}
+	const key = `${room}:${maxLines}:${sample}`;
+	let entry = headWrapCache.get(key);
+	if (!entry) {
+		entry = wrapPlainTextLimited(sample, room, maxLines);
+		if (headWrapCache.size >= 32) {
+			const oldest = headWrapCache.keys().next().value;
+			if (oldest !== undefined) headWrapCache.delete(oldest);
+		}
+		headWrapCache.set(key, entry);
+	}
+	lastWrapHeadSample = sample;
+	lastWrapHeadRoom = room;
+	lastWrapHeadMax = maxLines;
+	lastWrapHeadResult = entry;
+	return entry;
+}
 
 type Fields = Record<string, unknown>;
 type Context = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
@@ -44,6 +650,8 @@ type Block = {
 	shell?: "bash" | "powershell";
 	clipped?: boolean;
 	keepEnd?: boolean;
+	tailCutLine?: string;
+	tailCutOffsetFromEnd?: number;
 };
 
 function fields(value: unknown): Fields {
@@ -59,8 +667,14 @@ function number(value: unknown): number | undefined {
 }
 
 export function terminalText(text: string): string {
-	return stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(/\t/g, "    ")
-		.replace(/\p{Cc}/gu, (character) => character === "\n" ? character : "");
+	if (!NEEDS_SANITIZE.test(text)) return text;
+	let clean = text.includes("\x1b") || text.includes("\x9d") ? stripTerminalSequences(text) : text;
+	if (clean.includes("\r")) clean = clean.replace(/\r\n?/g, "\n");
+	if (clean.includes("\t")) clean = clean.replace(/\t/g, "    ");
+	if (NEEDS_CONTROL_STRIP.test(clean)) {
+		clean = clean.replace(/\p{Cc}/gu, (character) => (character === "\n" ? character : ""));
+	}
+	return clean;
 }
 
 export function commonInset(lines: readonly string[]): number {
@@ -92,6 +706,197 @@ function block(text: string, color: ThemeColor = "toolOutput", options: Omit<Blo
 	return { text, color, ...options };
 }
 
+let lastHeadRaw = "";
+let lastHeadClean = "";
+
+function sanitizeHead(rawHead: string): string {
+	if (rawHead === lastHeadRaw) return lastHeadClean;
+	const clean = terminalText(rawHead);
+	lastHeadRaw = rawHead;
+	lastHeadClean = clean;
+	return clean;
+}
+
+function findStringSeqEnd(str: string, contentStart: number): number {
+	const bel = str.indexOf("\x07", contentStart);
+	const st = str.indexOf("\x1b\\", contentStart);
+	const c1 = str.indexOf("\x9c", contentStart);
+	let end = -1;
+	let termLen = 0;
+	if (bel !== -1) {
+		end = bel;
+		termLen = 1;
+	}
+	if (st !== -1 && (end === -1 || st < end)) {
+		end = st;
+		termLen = 2;
+	}
+	if (c1 !== -1 && (end === -1 || c1 < end)) {
+		end = c1;
+		termLen = 1;
+	}
+	return end === -1 ? -1 : end + termLen;
+}
+
+function skipEscapeSeq(str: string, pos: number): number {
+	const code = str.charCodeAt(pos);
+	if (code === 0x9d) return findStringSeqEnd(str, pos + 1);
+	if (code !== 0x1b || pos + 1 >= str.length) return -1;
+	const next = str.charCodeAt(pos + 1);
+	if (next === 91 /* [ */) {
+		for (let j = pos + 2; j < str.length; j++) {
+			const c = str.charCodeAt(j);
+			if (c === 0x6d || c === 0x47 || c === 0x4b || c === 0x48 || c === 0x4a) return j + 1;
+		}
+		return -1;
+	}
+	if (next === 93 /* ] */ || next === 95 /* _ */ || next === 80 /* P */) {
+		return findStringSeqEnd(str, pos + 2);
+	}
+	return -1;
+}
+
+function stripEscapeSeqsFromSlice(slice: string): string {
+	let idx = slice.indexOf("\x1b");
+	const c1Idx = slice.indexOf("\x9d");
+	if (idx === -1 || (c1Idx !== -1 && c1Idx < idx)) idx = c1Idx;
+	if (idx === -1) return slice;
+	let out = slice.slice(0, idx);
+	let i = idx;
+	while (i < slice.length) {
+		const ch = slice.charCodeAt(i);
+		if (ch === 0x1b || ch === 0x9d) {
+			const end = skipEscapeSeq(slice, i);
+			if (end > i) {
+				i = end;
+				continue;
+			}
+		}
+		let nextEsc = slice.indexOf("\x1b", i + 1);
+		const nextC1 = slice.indexOf("\x9d", i + 1);
+		if (nextEsc === -1 || (nextC1 !== -1 && nextC1 < nextEsc)) nextEsc = nextC1;
+		const segEnd = nextEsc === -1 ? slice.length : nextEsc;
+		out += slice.slice(i, segEnd);
+		i = segEnd;
+	}
+	return out;
+}
+
+function extractCleanHead(raw: string, maxChars: number): string {
+	if (maxChars <= 0) return "";
+	const candidate = sliceHeadWellFormed(raw, maxChars);
+	if (!HAS_ESC.test(candidate)) return candidate;
+	let out = "";
+	let i = 0;
+	const len = raw.length;
+	while (i < len && out.length < maxChars) {
+		const ch = raw.charCodeAt(i);
+		if (ch === 0x1b || ch === 0x9d) {
+			const end = skipEscapeSeq(raw, i);
+			if (end > i) {
+				i = end;
+				continue;
+			}
+			out += raw[i++];
+			continue;
+		}
+		let nextEsc = raw.indexOf("\x1b", i + 1);
+		const nextC1 = raw.indexOf("\x9d", i + 1);
+		if (nextEsc === -1 || (nextC1 !== -1 && nextC1 < nextEsc)) nextEsc = nextC1;
+		const runEnd = nextEsc === -1 ? len : nextEsc;
+		const need = maxChars - out.length;
+		if (runEnd - i <= need) {
+			out += raw.slice(i, runEnd);
+			i = runEnd;
+		} else {
+			out += sliceHeadWellFormed(raw.slice(i, i + need), need);
+			break;
+		}
+	}
+	return out;
+}
+
+function findEnclosingEscapeStart(raw: string, boundary: number): number {
+	if (boundary <= 1) return -1;
+	let opener = Math.max(
+		raw.lastIndexOf("\x1b]", boundary - 1),
+		raw.lastIndexOf("\x1b_", boundary - 1),
+		raw.lastIndexOf("\x1bP", boundary - 1),
+		raw.lastIndexOf("\x9d", boundary - 1),
+	);
+	const csiStart = raw.lastIndexOf("\x1b[", boundary - 1);
+	if (csiStart > opener && boundary - csiStart <= 64) {
+		const csiEnd = skipEscapeSeq(raw, csiStart);
+		if (csiEnd > boundary) return csiStart;
+	}
+	while (opener >= 0) {
+		const end = skipEscapeSeq(raw, opener);
+		if (end > boundary) return opener;
+		if (end === -1) return -1;
+		if (opener === 0) break;
+		opener = Math.max(
+			raw.lastIndexOf("\x1b]", opener - 1),
+			raw.lastIndexOf("\x1b_", opener - 1),
+			raw.lastIndexOf("\x1bP", opener - 1),
+			raw.lastIndexOf("\x9d", opener - 1),
+		);
+	}
+	return -1;
+}
+
+function hasCsiSpanningBoundary(raw: string, boundary: number): boolean {
+	if (boundary <= 1) return false;
+	const scanFrom = Math.max(0, boundary - 64);
+	let pos = raw.indexOf("\x1b[", scanFrom);
+	while (pos !== -1 && pos < boundary) {
+		const end = skipEscapeSeq(raw, pos);
+		if (end > boundary) return true;
+		pos = raw.indexOf("\x1b[", pos + 2);
+	}
+	return false;
+}
+
+function extractCleanTail(raw: string, maxChars: number): string {
+	if (maxChars <= 0) return "";
+	if (raw.length <= maxChars) return stripEscapeSeqsFromSlice(raw);
+	let fastStart = raw.length - maxChars;
+	const firstCode = raw.charCodeAt(fastStart);
+	if (firstCode >= 0xdc00 && firstCode <= 0xdfff) fastStart++;
+	const candidate = raw.slice(fastStart);
+	if (
+		!HAS_ESC_OR_TERM.test(candidate) &&
+		!(raw.charCodeAt(fastStart - 1) === 0x1b && candidate.charCodeAt(0) === 0x5c) &&
+		!hasCsiSpanningBoundary(raw, fastStart)
+	) {
+		return candidate;
+	}
+	const parts: string[] = [];
+	let remaining = maxChars;
+	let cursor = raw.length;
+	while (remaining > 0 && cursor > 0) {
+		let winStart = Math.max(0, cursor - remaining);
+		if (winStart > 0) {
+			const c = raw.charCodeAt(winStart);
+			if (c >= 0xdc00 && c <= 0xdfff) winStart++;
+		}
+		const enclosing = findEnclosingEscapeStart(raw, winStart);
+		if (enclosing >= 0) winStart = enclosing;
+		const clean = stripEscapeSeqsFromSlice(raw.slice(winStart, cursor));
+		if (clean.length >= remaining) {
+			parts.push(clean.length > remaining ? sliceTailWellFormed(clean, remaining) : clean);
+			remaining = 0;
+			break;
+		}
+		if (clean) {
+			parts.push(clean);
+			remaining -= clean.length;
+		}
+		cursor = winStart;
+	}
+	parts.reverse();
+	return parts.join("");
+}
+
 function preview(
 	raw: string,
 	color: ThemeColor,
@@ -102,12 +907,26 @@ function preview(
 	const bounded = lines !== undefined || isHeadTail;
 	const maxLen = isHeadTail ? PREVIEW_CHARS * 2 + 1 : PREVIEW_CHARS;
 	const clipped = bounded && raw.length > maxLen;
-	const sliced = clipped
-		? (isHeadTail
-			? `${raw.slice(0, PREVIEW_CHARS).toWellFormed()}\n${raw.slice(-PREVIEW_CHARS).toWellFormed()}`
-			: raw.slice(0, PREVIEW_CHARS).toWellFormed())
-		: raw;
-	const text = terminalText(sliced);
+	let text: string;
+	if ((clipped && isHeadTail) || (isHeadTail && raw.length === PREVIEW_CHARS * 2 + 1 && raw.charCodeAt(PREVIEW_CHARS) === 10)) {
+		const rawHead = raw.length === PREVIEW_CHARS * 2 + 1 && raw.charCodeAt(PREVIEW_CHARS) === 10
+			? raw.slice(0, PREVIEW_CHARS)
+			: extractCleanHead(raw, PREVIEW_CHARS);
+		const rawTail = raw.length === PREVIEW_CHARS * 2 + 1 && raw.charCodeAt(PREVIEW_CHARS) === 10
+			? raw.slice(PREVIEW_CHARS + 1)
+			: extractCleanTail(raw, PREVIEW_CHARS);
+		// Only cache/sanitize head & tail separately when head has no escape sequence or trailing CR that could span the cut.
+		if (rawHead === lastHeadRaw && !rawHead.endsWith("\r") && !HAS_ESC.test(rawHead)) {
+			text = `${lastHeadClean}\n${terminalText(rawTail)}`;
+		} else if (!rawHead.endsWith("\r") && !HAS_ESC.test(rawHead)) {
+			text = `${sanitizeHead(rawHead)}\n${terminalText(rawTail)}`;
+		} else {
+			text = terminalText(`${rawHead}\n${rawTail}`);
+		}
+	} else {
+		const sliced = clipped ? sliceHeadWellFormed(raw, PREVIEW_CHARS) : raw;
+		text = terminalText(sliced);
+	}
 	return block(text, color, { rail: "borderMuted", lines, clipped, ...style });
 }
 
@@ -123,14 +942,25 @@ function drawCommand(source: string, shell: "bash" | "powershell", theme: Theme,
 	return wrapTextWithAnsi(command, room);
 }
 
-function paintPanelLine(rail: string, styledBody: string, bodyWidth: number, room: number, theme: Theme, background?: ThemeBg): string {
+function paintPanelLine(
+	rail: string,
+	styledBody: string,
+	bodyWidth: number,
+	room: number,
+	theme: Theme,
+	background?: ThemeBg,
+	bgAnsi = background ? theme.getBgAnsi(background) : "\x1b[49m",
+	plainBody = false,
+): string {
 	const line = rail + styledBody;
-	if (!background || theme.getBgAnsi(background) === "\x1b[49m") return line;
+	if (!background || bgAnsi === "\x1b[49m") return line;
 	const fill = " ".repeat(Math.max(0, room - bodyWidth));
-	const bgAnsi = theme.getBgAnsi(background);
-	const reapplied = line.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`)
-		.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`)
-		.replaceAll("\x1b[m", `\x1b[m${bgAnsi}`);
+	let reapplied = line;
+	if (!plainBody || rail.includes("\x1b")) {
+		if (reapplied.includes("\x1b[49m")) reapplied = reapplied.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
+		if (reapplied.includes("\x1b[0m")) reapplied = reapplied.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
+		if (reapplied.includes("\x1b[m")) reapplied = reapplied.replaceAll("\x1b[m", `\x1b[m${bgAnsi}`);
+	}
 	return `${bgAnsi}${reapplied}${fill}\x1b[49m`;
 }
 
@@ -140,10 +970,10 @@ function drawDiffRow(
 	room: number,
 	rail: string,
 	fullscreen: boolean,
+	addBg: string,
+	delBg: string,
 ): string | undefined {
-	const hasAddBg = fullscreen && theme.getBgAnsi("toolSuccessBg") !== "\x1b[49m";
-	const hasDelBg = fullscreen && theme.getBgAnsi("toolErrorBg") !== "\x1b[49m";
-	if (!fullscreen || !hasAddBg || !hasDelBg) return undefined;
+	if (!fullscreen || addBg === "\x1b[49m" || delBg === "\x1b[49m") return undefined;
 
 	const indent = "  ";
 	const avail = Math.max(1, room - indent.length);
@@ -154,30 +984,36 @@ function drawDiffRow(
 	if (!match) return undefined;
 	const [, sign, num, code] = match;
 	const numColor: ThemeColor = sign === "+" ? "toolDiffAdded" : sign === "-" ? "toolDiffRemoved" : "muted";
-	const codeBg: ThemeBg | undefined = sign === "+" ? "toolSuccessBg" : sign === "-" ? "toolErrorBg" : undefined;
+	const codeBg = sign === "+" ? addBg : sign === "-" ? delBg : undefined;
 	const numPart = theme.fg(numColor, num) + "  ";
 	const numWidth = num.length + 2;
 	const codeRoom = Math.max(0, avail - numWidth);
-	const fitCode = stripTerminalSequences(truncateToWidth(code, codeRoom, ""));
-	const styledCode = theme.fg("toolOutput", fitCode);
+	const fit = fitPlainLine(code, codeRoom, "");
+	const styledCode = theme.fg("toolOutput", fit.text);
 	if (!codeBg) {
 		return rail + indent + numPart + styledCode;
 	}
-	const bgAnsi = theme.getBgAnsi(codeBg);
-	const fill = " ".repeat(Math.max(0, codeRoom - visibleWidth(fitCode)));
-	return rail + indent + numPart + bgAnsi + styledCode + fill + "\x1b[49m";
+	const fill = " ".repeat(Math.max(0, codeRoom - fit.width));
+	return rail + indent + numPart + codeBg + styledCode + fill + "\x1b[49m";
 }
 
-function drawNumberedRow(line: string, theme: Theme, room: number, rail: string, color: ThemeColor, background?: ThemeBg): string | undefined {
+function drawNumberedRow(
+	line: string,
+	theme: Theme,
+	room: number,
+	rail: string,
+	color: ThemeColor,
+	background?: ThemeBg,
+	bgAnsi?: string,
+): string | undefined {
 	const match = /^(\s*\d+  )(.*)$/.exec(line);
 	if (!match) return undefined;
 	const [, numPrefix, code] = match;
-	const fitPrefix = stripTerminalSequences(truncateToWidth(numPrefix, room, ""));
-	const prefixWidth = visibleWidth(fitPrefix);
-	const codeRoom = Math.max(0, room - prefixWidth);
-	const fitCode = stripTerminalSequences(truncateToWidth(code, codeRoom));
-	const styled = theme.fg("dim", fitPrefix) + theme.fg(color, fitCode);
-	return paintPanelLine(rail, styled, prefixWidth + visibleWidth(fitCode), room, theme, background);
+	const fitPrefix = fitPlainLine(numPrefix, room, "");
+	const codeRoom = Math.max(0, room - fitPrefix.width);
+	const fitCode = fitPlainLine(code, codeRoom);
+	const styled = theme.fg("dim", fitPrefix.text) + theme.fg(color, fitCode.text);
+	return paintPanelLine(rail, styled, fitPrefix.width + fitCode.width, room, theme, background, bgAnsi, true);
 }
 
 function drawHeadTail(
@@ -189,50 +1025,77 @@ function drawHeadTail(
 ): string[] {
 	const headLimit = row.headLines ?? 2;
 	const tailLimit = row.tailLines ?? 3;
-	const formatLine = (text: string, color: ThemeColor, background?: ThemeBg): string => {
-		const fit = stripTerminalSequences(truncateToWidth(text, room));
-		return paintPanelLine(rail, theme.fg(color, fit), visibleWidth(fit), room, theme, background);
+	const bgAnsi = row.background ? theme.getBgAnsi(row.background) : "\x1b[49m";
+	const formatLine = (text: string, color: ThemeColor, background?: ThemeBg, lineBgAnsi = "\x1b[49m"): string => {
+		const fit = fitPlainLine(text, room);
+		return paintPanelLine(rail, colorizeFg(theme, color, fit.text), fit.width, room, theme, background, lineBgAnsi, true);
 	};
-	const sourceLines = row.text.split("\n");
+	const sourceLines = row.text.includes("\n") ? row.text.split("\n") : [row.text];
 	const totalLimit = headLimit + tailLimit;
-	const needsWrapBudget = Math.max(64, room * totalLimit * 4);
-	// Fast path for single huge streaming lines or small multi-line outputs.
+	const hasRail = row.rail !== undefined;
+	const tailBudget = Math.max(64, room * totalLimit * 4);
 	const headVisual: string[] = [];
 	let truncated = row.clipped ?? false;
 	let headPhysConsumed = 0;
+	const maxHeadVisual = row.clipped ? headLimit : totalLimit;
 	for (let i = 0; i < sourceLines.length && headVisual.length <= totalLimit; i++) {
 		const line = sourceLines[i];
-		const bounded = row.rail !== undefined && line.length > needsWrapBudget;
-		if (bounded) truncated = true;
-		const sample = bounded ? line.slice(0, needsWrapBudget).toWellFormed() : line;
-		const parts = row.rail ? wrapTextWithAnsi(sample, room) : [sample];
-		for (const part of parts) {
+		const need = (row.clipped ? headLimit : totalLimit) - headVisual.length;
+		const wrapped = hasRail && row.clipped
+			? wrapCachedHead(line, room, Math.max(1, need), true)
+			: (hasRail ? wrapPlainTextLimited(line, room, Math.max(1, need)) : { lines: [line], truncated: false });
+		if (wrapped.truncated) truncated = true;
+		for (const part of wrapped.lines) {
 			headVisual.push(part);
-			if (headVisual.length > totalLimit) break;
+			if (row.clipped ? headVisual.length >= headLimit : headVisual.length > totalLimit) break;
 		}
 		headPhysConsumed = i + 1;
+		if (headVisual.length >= maxHeadVisual && (row.clipped || truncated || i + 1 < sourceLines.length)) {
+			if (i + 1 < sourceLines.length) truncated = true;
+			break;
+		}
 	}
 	if (!truncated && headVisual.length <= totalLimit && headPhysConsumed === sourceLines.length) {
-		return headVisual.map((line) => formatLine(line, row.color, row.background));
+		const out: string[] = new Array(headVisual.length);
+		for (let i = 0; i < headVisual.length; i++) {
+			out[i] = formatLine(headVisual[i], row.color, row.background, bgAnsi);
+		}
+		return out;
 	}
 	const tailVisual: string[] = [];
+	const cutIndex = row.tailCutLine !== undefined && row.tailCutOffsetFromEnd !== undefined
+		? sourceLines.length - 1 - row.tailCutOffsetFromEnd
+		: -1;
 	for (let i = sourceLines.length - 1; i >= 0 && tailVisual.length < tailLimit; i--) {
 		const line = sourceLines[i];
-		const bounded = row.rail !== undefined && line.length > needsWrapBudget;
-		const sample = bounded ? line.slice(-needsWrapBudget).toWellFormed() : line;
-		const parts = row.rail ? wrapTextWithAnsi(sample, room) : [sample];
+		const need = tailLimit - tailVisual.length;
+		let parts: readonly string[];
+		if (!hasRail) {
+			parts = [line];
+		} else if (i === cutIndex) {
+			parts = wrapAsciiTail(row.tailCutLine!, room, need).lines;
+		} else if (isPlainAscii(line)) {
+			parts = wrapAsciiTail(line, room, need).lines;
+		} else if (!row.clipped) {
+			parts = wrapPlainText(line, room);
+		} else {
+			const bounded = line.length > tailBudget;
+			const sample = bounded ? sliceTailWellFormed(line, tailBudget) : line;
+			parts = wrapPlainText(sample, room);
+		}
 		for (let j = parts.length - 1; j >= 0 && tailVisual.length < tailLimit; j--) {
 			tailVisual.push(parts[j]);
 		}
 	}
 	tailVisual.reverse();
 	const out: string[] = [];
-	for (const line of headVisual.slice(0, headLimit)) {
-		out.push(formatLine(line, row.color, row.background));
+	const headCount = Math.min(headLimit, headVisual.length);
+	for (let i = 0; i < headCount; i++) {
+		out.push(formatLine(headVisual[i], row.color, row.background, bgAnsi));
 	}
 	out.push(formatLine(hint, "dim"));
-	for (const line of tailVisual) {
-		out.push(formatLine(line, row.color, row.background));
+	for (let i = 0; i < tailVisual.length; i++) {
+		out.push(formatLine(tailVisual[i], row.color, row.background, bgAnsi));
 	}
 	return out;
 }
@@ -241,12 +1104,13 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 	if (row.header) {
 		const room = width - visibleWidth(rail);
 		if (room < 1) return [];
-		const rendered = row.header.map((span) => {
-			if (span.shell) return highlightCommand(span.text, span.shell, theme);
-			return span.hex
-				? fgSlot(theme, span.hex, span.color ?? "toolTitle", span.text, { bold: span.bold })
-				: theme.style(span.text, { fg: span.color ?? "toolTitle", bold: span.bold });
-		}).join("");
+		let rendered = "";
+		for (let i = 0; i < row.header.length; i++) {
+			const span = row.header[i];
+			if (span.shell) rendered += highlightCommand(span.text, span.shell, theme);
+			else if (span.hex) rendered += fgSlot(theme, span.hex, span.color ?? "toolTitle", span.text, { bold: span.bold });
+			else rendered += theme.style(span.text, { fg: span.color ?? "toolTitle", bold: span.bold });
+		}
 		return [rail + truncateToWidth(rendered, room)];
 	}
 	const room = width - visibleWidth(rail);
@@ -256,10 +1120,12 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 	}
 	const rendered: string[] = [];
 	const limit = row.lines ?? Infinity;
-	function formatLine(text: string, color: ThemeColor, background?: ThemeBg): string {
-		// Pi's truncation ellipsis adds a reset. Strip it before styling the whole row.
-		const fit = stripTerminalSequences(truncateToWidth(text, room));
-		return paintPanelLine(rail, theme.fg(color, fit), visibleWidth(fit), room, theme, background);
+	const rowBgAnsi = row.background ? theme.getBgAnsi(row.background) : "\x1b[49m";
+	const addBgAnsi = row.diff && fullscreen ? theme.getBgAnsi("toolSuccessBg") : "\x1b[49m";
+	const delBgAnsi = row.diff && fullscreen ? theme.getBgAnsi("toolErrorBg") : "\x1b[49m";
+	function formatLine(text: string, color: ThemeColor, background?: ThemeBg, lineBgAnsi = "\x1b[49m"): string {
+		const fit = fitPlainLine(text, room);
+		return paintPanelLine(rail, theme.fg(color, fit.text), fit.width, room, theme, background, lineBgAnsi, true);
 	}
 	if (row.shell) {
 		const wrapped = drawCommand(row.text, row.shell, theme, room);
@@ -268,7 +1134,7 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 		return rendered;
 	}
 	let hidden = row.clipped ?? false;
-	const sourceLines = row.text.split("\n");
+	const sourceLines = row.text.includes("\n") ? row.text.split("\n") : [row.text];
 	if (row.keepEnd) sourceLines.reverse();
 	for (const line of sourceLines) {
 		if (rendered.length === limit) {
@@ -276,14 +1142,14 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 			break;
 		}
 		if (row.diff) {
-			const diffLine = drawDiffRow(line, theme, room, rail, fullscreen);
+			const diffLine = drawDiffRow(line, theme, room, rail, fullscreen, addBgAnsi, delBgAnsi);
 			if (diffLine !== undefined) {
 				rendered.push(diffLine);
 				continue;
 			}
 		}
 		if (row.numbered) {
-			const numLine = drawNumberedRow(line, theme, room, rail, row.color, row.background);
+			const numLine = drawNumberedRow(line, theme, room, rail, row.color, row.background, rowBgAnsi);
 			if (numLine !== undefined) {
 				rendered.push(numLine);
 				continue;
@@ -291,25 +1157,42 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 		}
 		const color = row.diff ? diffColor(line, row.color) : row.color;
 		let background = row.background;
+		let lineBgAnsi = rowBgAnsi;
 		if (fullscreen && row.background) {
-			if (color === "toolDiffAdded") background = "toolSuccessBg";
-			if (color === "toolDiffRemoved") background = "toolErrorBg";
+			if (color === "toolDiffAdded") { background = "toolSuccessBg"; lineBgAnsi = addBgAnsi; }
+			else if (color === "toolDiffRemoved") { background = "toolErrorBg"; lineBgAnsi = delBgAnsi; }
 		}
 		// Oversample enough for wide graphemes and wrapping at word boundaries.
 		const budget = Math.max(64, room * (limit - rendered.length) * 4);
 		const bounded = row.rail !== undefined && line.length > budget;
-		hidden ||= bounded;
-		let source = line;
-		if (bounded) source = (row.keepEnd ? line.slice(-budget) : line.slice(0, budget)).toWellFormed();
-		const parts = row.rail ? wrapTextWithAnsi(source, room) : [source];
-		if (row.keepEnd) parts.reverse();
-		for (const part of parts) {
-			if (rendered.length === limit) {
-				hidden = true;
-				break;
+		let parts: readonly string[];
+		if (row.keepEnd && row.rail && isPlainAscii(line) && bounded) {
+			const tailRes = wrapAsciiTail(line, room, limit - rendered.length);
+			parts = tailRes.lines;
+			hidden ||= tailRes.truncated;
+		} else {
+			hidden ||= bounded;
+			let source = line;
+			if (bounded) source = row.keepEnd ? sliceTailWellFormed(line, budget) : sliceHeadWellFormed(line, budget);
+			parts = row.rail ? wrapPlainText(source, room) : [source];
+		}
+		if (row.keepEnd) {
+			for (let j = parts.length - 1; j >= 0; j--) {
+				if (rendered.length === limit) {
+					hidden = true;
+					break;
+				}
+				rendered.push(formatLine(parts[j], color, background, lineBgAnsi));
 			}
-			// A wide grapheme cannot fit a one-column viewport.
-			rendered.push(formatLine(part, color, background));
+		} else {
+			for (const part of parts) {
+				if (rendered.length === limit) {
+					hidden = true;
+					break;
+				}
+				// A wide grapheme cannot fit a one-column viewport.
+				rendered.push(formatLine(part, color, background, lineBgAnsi));
+			}
 		}
 	}
 	if (hidden) rendered.push(formatLine(hint, "dim"));
@@ -333,7 +1216,14 @@ class ToolRows implements Component {
 	private width?: number;
 	private rendered: string[] = [];
 	private theme?: Theme;
+	private themeColors?: unknown;
+	private themeName?: string;
+	private colorMode?: TerminalColorMode;
 	private blocks: Block[] = [];
+	private blockCache = new Map<Block, string[]>();
+	private cacheKey?: string;
+	private cacheThemeColors?: unknown;
+	codemodeCache?: CodemodeWindowCache;
 	private pad = 0;
 	private hint = "";
 	private frame?: ThemeColor;
@@ -353,24 +1243,44 @@ class ToolRows implements Component {
 		separateResult: boolean,
 		nativeBody?: NativeToolBody,
 	): this {
+		const themeColors = theme.colors;
+		const themeName = theme.name;
+		const colorMode = theme.getColorMode();
 		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
 			const old = this.blocks[index];
+			if (value === old) return true;
 			return value.native === old.native && value.text === old.text && value.lines === old.lines &&
 				value.headLines === old.headLines && value.tailLines === old.tailLines &&
 				value.color === old.color && value.rail === old.rail &&
 				value.background === old.background && value.diff === old.diff &&
 				value.numbered === old.numbered && value.shell === old.shell &&
 				value.clipped === old.clipped && value.keepEnd === old.keepEnd &&
+				value.tailCutLine === old.tailCutLine && value.tailCutOffsetFromEnd === old.tailCutOffsetFromEnd &&
 				headerEqual(value.header, old.header);
 		});
-		if (this.theme !== theme || this.pad !== pad || this.hint !== hint || this.frame !== frame ||
-			this.fullscreen !== fullscreen || this.separateResult !== separateResult || !sameBlocks) {
+		const layoutChanged = this.theme !== theme || this.themeColors !== themeColors || this.themeName !== themeName ||
+			this.colorMode !== colorMode || this.pad !== pad || this.hint !== hint || this.frame !== frame ||
+			this.fullscreen !== fullscreen;
+		if (layoutChanged) {
 			this.invalidate();
+		} else if (this.separateResult !== separateResult || !sameBlocks) {
+			this.width = undefined;
+			this.nativeBounds = undefined;
+			this.nativeBody?.invalidate();
+			if (blocks.length < this.blocks.length) {
+				const active = new Set(blocks);
+				for (const key of this.blockCache.keys()) {
+					if (!active.has(key)) this.blockCache.delete(key);
+				}
+			}
 		}
 		this.frame = frame;
 		this.fullscreen = fullscreen;
 		this.separateResult = separateResult;
 		this.theme = theme;
+		this.themeColors = themeColors;
+		this.themeName = themeName;
+		this.colorMode = colorMode;
 		this.blocks = blocks;
 		this.pad = pad;
 		this.hint = hint;
@@ -381,6 +1291,9 @@ class ToolRows implements Component {
 	invalidate(): void {
 		this.width = undefined;
 		this.nativeBounds = undefined;
+		this.blockCache.clear();
+		this.cacheKey = undefined;
+		this.cacheThemeColors = undefined;
 		this.nativeBody?.invalidate();
 	}
 
@@ -394,6 +1307,23 @@ class ToolRows implements Component {
 	}
 
 	render(width: number): string[] {
+		const theme = this.theme;
+		if (!theme || width < 1) return [];
+		const themeColors = theme.colors;
+		const themeName = theme.name;
+		const colorMode = theme.getColorMode();
+		const themeChanged = themeColors !== this.themeColors || themeName !== this.themeName || colorMode !== this.colorMode;
+		if (themeChanged) {
+			this.themeColors = themeColors;
+			this.themeName = themeName;
+			this.colorMode = colorMode;
+			this.width = undefined;
+			this.nativeBounds = undefined;
+			this.blockCache.clear();
+			this.cacheKey = undefined;
+			this.cacheThemeColors = undefined;
+			this.nativeBody?.invalidate();
+		}
 		// Native controls can redraw on input without a tool update. Reuse the panel when their lines are unchanged.
 		let updatedBody: readonly string[] | undefined;
 		if (width === this.width) {
@@ -401,14 +1331,17 @@ class ToolRows implements Component {
 			updatedBody = this.nativeBody?.render(this.nativeBounds.width);
 			if (updatedBody === this.nativeLines) return this.rendered;
 		}
-		const theme = this.theme;
-		if (!theme || width < 1) return [];
 		const rendered: string[] = [];
 		const frame = this.frame ? theme.fg(this.frame, "┃") : "";
 		const { prefix, separator, bodyWidth } = toolRowLayout(width, this.fullscreen, this.pad, frame);
 		if (this.fullscreen && this.separateResult && this.blocks.length) {
 			rendered.push(separator);
 		}
+		const layoutKey = `${width}:${themeName ?? ""}:${colorMode}:${this.pad}:${this.hint}:${this.frame ?? ""}:${this.fullscreen ? 1 : 0}`;
+		const reuseCache = !themeChanged && this.cacheThemeColors === themeColors && this.cacheKey === layoutKey ? this.blockCache : undefined;
+		const nextCache = new Map<Block, string[]>();
+		this.cacheKey = layoutKey;
+		this.cacheThemeColors = themeColors;
 		this.nativeBounds = undefined;
 		for (const row of this.blocks) {
 			const rail = !this.fullscreen && row.rail && bodyWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
@@ -423,9 +1356,17 @@ class ToolRows implements Component {
 					else rendered.push(prefix + paintPanelLine(rail, theme.fg(row.color, line), visibleWidth(line) + railWidth, bodyWidth, theme, row.background));
 				}
 			} else {
-				for (const line of drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen)) rendered.push(prefix + line);
+				let blockLines = reuseCache?.get(row);
+				if (!blockLines) {
+					const rawLines = drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen);
+					blockLines = new Array<string>(rawLines.length);
+					for (let i = 0; i < rawLines.length; i++) blockLines[i] = prefix + rawLines[i];
+				}
+				nextCache.set(row, blockLines);
+				for (let i = 0; i < blockLines.length; i++) rendered.push(blockLines[i]);
 			}
 		}
+		this.blockCache = nextCache;
 		if (this.nativeBounds?.height === 0 && this.separateResult && rendered.length === 1 && rendered[0] === separator) rendered.pop();
 		this.width = width;
 		this.rendered = rendered;
@@ -450,8 +1391,10 @@ function rows(
 	separateResult = false,
 	frameColor = statusColor(context),
 	nativeBody?: NativeToolBody,
+	codemodeCache?: CodemodeWindowCache,
 ): Component {
 	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
+	component.codemodeCache = codemodeCache;
 	const key = context.keyText("app.tools.expand");
 	const frame = fullscreen && hasRail ? frameColor : undefined;
 	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", frame, fullscreen, separateResult, nativeBody);
@@ -633,16 +1576,149 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 	return spans;
 }
 
+function findAsciiTailCutLine(
+	raw: string,
+	tail: string,
+	maxTailLines = 3,
+): { line: string; offsetFromEnd: number } | undefined {
+	const tailStart = raw.length - tail.length;
+	if (tailStart <= 0 || !raw.endsWith(tail)) return undefined;
+	const effectiveEnd = tail.endsWith("\r\n") ? raw.length - 2 : tail.endsWith("\n") ? raw.length - 1 : raw.length;
+	if (effectiveEnd <= tailStart) return undefined;
+	let nlCount = 0;
+	let firstNl = effectiveEnd;
+	let searchFrom = tailStart;
+	while (searchFrom < effectiveEnd) {
+		const nl = raw.indexOf("\n", searchFrom);
+		if (nl === -1 || nl >= effectiveEnd) break;
+		if (nlCount === 0) firstNl = nl;
+		nlCount++;
+		if (nlCount >= maxTailLines) return undefined;
+		searchFrom = nl + 1;
+	}
+	let cutLineEnd = firstNl;
+	if (cutLineEnd > tailStart && raw.charCodeAt(cutLineEnd - 1) === 13) cutLineEnd--;
+	if (!isPlainAsciiRange(raw, tailStart, cutLineEnd)) return undefined;
+	const cutLineStart = raw.lastIndexOf("\n", tailStart - 1) + 1;
+	if (cutLineStart >= tailStart) return undefined;
+	if (cutLineEnd === tailStart + 1 && raw.charCodeAt(cutLineEnd - 1) === 13) cutLineEnd--;
+	if (!isPlainAsciiRange(raw, cutLineStart, tailStart)) {
+		return undefined;
+	}
+	const line = cutLineStart === 0 && cutLineEnd === raw.length ? raw : raw.slice(cutLineStart, cutLineEnd);
+	return { line, offsetFromEnd: nlCount };
+}
+
 function getText(content: AgentToolResult<unknown>["content"], name: string, maxChars: number, keepEnd: boolean, headTail = false) {
 	if (headTail && maxChars > 0) {
-		const rawAll = content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
-		const totalImages = content.filter((item) => item.type === "image").length;
-		if (rawAll.length > maxChars * 2) {
-			const head = rawAll.slice(0, maxChars).toWellFormed();
-			const tail = rawAll.slice(-maxChars).toWellFormed();
-			return { text: `${head}\n${tail}`, images: totalImages, clipped: true };
+		if (content.length === 1) {
+			const only = content[0];
+			if (only.type === "text") {
+				const raw = only.text;
+				if (raw.length > maxChars * 2) {
+					const head = extractCleanHead(raw, maxChars);
+					const tail = extractCleanTail(raw, maxChars);
+					const cut = findAsciiTailCutLine(raw, tail);
+					return {
+						text: `${head}\n${tail}`,
+						images: 0,
+						clipped: true,
+						tailCutLine: cut?.line,
+						tailCutOffsetFromEnd: cut?.offsetFromEnd,
+					};
+				}
+				return { text: raw, images: 0, clipped: false };
+			}
+			return { text: "", images: only.type === "image" ? 1 : 0, clipped: false };
 		}
-		return { text: rawAll, images: totalImages, clipped: false };
+		let totalLen = 0;
+		let textCount = 0;
+		let totalImages = 0;
+		let hasEscape = false;
+		for (let i = 0; i < content.length; i++) {
+			const item = content[i];
+			if (item.type === "image") totalImages++;
+			else if (item.type === "text") {
+				if (textCount > 0) totalLen++;
+				totalLen += item.text.length;
+				textCount++;
+				if (!hasEscape && (item.text.includes("\x1b") || item.text.includes("\x9d") || item.text.includes("\x07") || item.text.includes("\x9c"))) {
+					hasEscape = true;
+				}
+			}
+		}
+		if (textCount === 0) return { text: "", images: totalImages, clipped: false };
+		if (totalLen <= maxChars * 2 || hasEscape) {
+			const parts: string[] = [];
+			for (let i = 0; i < content.length; i++) {
+				const item = content[i];
+				if (item.type === "text") parts.push(item.text);
+			}
+			const joined = parts.length === 1 ? parts[0] : parts.join("\n");
+			if (totalLen <= maxChars * 2) {
+				return { text: joined, images: totalImages, clipped: false };
+			}
+			const head = extractCleanHead(joined, maxChars);
+			const tail = extractCleanTail(joined, maxChars);
+			const cut = findAsciiTailCutLine(joined, tail);
+			return {
+				text: `${head}\n${tail}`,
+				images: totalImages,
+				clipped: true,
+				tailCutLine: cut?.line,
+				tailCutOffsetFromEnd: cut?.offsetFromEnd,
+			};
+		}
+		let headRemain = maxChars;
+		const headParts: string[] = [];
+		for (let i = 0; i < content.length && headRemain > 0; i++) {
+			const item = content[i];
+			if (item.type !== "text") continue;
+			if (headParts.length > 0) {
+				headParts.push("\n");
+				headRemain--;
+				if (headRemain <= 0) break;
+			}
+			const t = item.text;
+			if (t.length <= headRemain) {
+				headParts.push(t);
+				headRemain -= t.length;
+			} else {
+				headParts.push(sliceHeadWellFormed(t, headRemain));
+				headRemain = 0;
+			}
+		}
+		let tailRemain = maxChars;
+		const tailParts: string[] = [];
+		let cutItemText: string | undefined;
+		for (let i = content.length - 1; i >= 0 && tailRemain > 0; i--) {
+			const item = content[i];
+			if (item.type !== "text") continue;
+			if (tailParts.length > 0) {
+				tailParts.push("\n");
+				tailRemain--;
+				if (tailRemain <= 0) break;
+			}
+			const t = item.text;
+			if (t.length <= tailRemain) {
+				tailParts.push(t);
+				tailRemain -= t.length;
+			} else {
+				tailParts.push(sliceTailWellFormed(t, tailRemain));
+				cutItemText = t;
+				tailRemain = 0;
+			}
+		}
+		tailParts.reverse();
+		const tailJoined = tailParts.join("");
+		const cut = cutItemText !== undefined ? findAsciiTailCutLine(cutItemText, tailJoined) : undefined;
+		return {
+			text: `${headParts.join("")}\n${tailJoined}`,
+			images: totalImages,
+			clipped: true,
+			tailCutLine: cut?.line,
+			tailCutOffsetFromEnd: cut?.offsetFromEnd,
+		};
 	}
 	const chunks: string[] = [];
 	let characters = 0;
@@ -663,7 +1739,7 @@ function getText(content: AgentToolResult<unknown>["content"], name: string, max
 		clipped = value.length > remaining;
 		if (remaining <= 0) continue;
 		let chunk = value;
-		if (clipped) chunk = (keepEnd ? value.slice(-remaining) : value.slice(0, remaining)).toWellFormed();
+		if (clipped) chunk = keepEnd ? sliceTailWellFormed(value, remaining) : sliceHeadWellFormed(value, remaining);
 		chunks.push(chunk);
 		characters += chunk.length + separator;
 	}
@@ -766,8 +1842,66 @@ function childHeadline(name: string, raw: unknown, cwd: string): ChildHeadline {
 	return { verb: info.verb, rest: text.slice(info.verb.length) };
 }
 
-function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, cwd: string, background?: ThemeBg): Block[] {
-	if (!Array.isArray(details.calls)) return [];
+interface CodemodeWindowCache {
+	expanded: boolean;
+	cwd: string;
+	background: ThemeBg | undefined;
+	byKey: Map<string, Block[]>;
+}
+
+function buildCodemodeCallBlocks(
+	call: Fields,
+	expanded: boolean,
+	cwd: string,
+	background?: ThemeBg,
+): Block[] {
+	const name = singleLine(string(call.name));
+	if (!name) return [];
+	const out: Block[] = [];
+	const [marker, color] = CALL_STATUS.get(string(call.status)) ?? ["·", "toolOutput"];
+	const time = number(call.durationMs);
+	const cost = number(call.cost);
+	const suffix = [time === undefined ? "" : duration(time), cost ? `$${cost.toPrecision(2)}` : ""].filter(Boolean).join(" · ");
+	const info = childHeadline(name, call.args, cwd);
+	const spans: HeaderSpan[] = [
+		{ text: `${marker} `, color },
+		{ text: info.verb, color, bold: true },
+	];
+	if (info.command) {
+		spans.push({ text: " · ", color });
+		spans.push(
+			info.shell && color !== "dim"
+				? { text: info.command, color, shell: info.shell }
+				: { text: info.command, color },
+		);
+	} else if (info.rest) {
+		spans.push({ text: info.rest, color });
+	}
+	if (suffix) {
+		spans.push({ text: `  ${suffix}`, color });
+	}
+	out.push(block(spans.map((span) => span.text).join(""), color, { header: spans, rail: "borderMuted", lines: 1 }));
+	if (expanded && call.args) {
+		const args = typeof call.args === "string" ? call.args : JSON.stringify(call.args);
+		out.push(preview(args, "muted"));
+	}
+	const error = string(call.error);
+	if (expanded && error) {
+		const body = preview(error, "error", undefined, { background });
+		if (body.text.trim()) out.push(body);
+	}
+	return out;
+}
+
+function codemodeCalls(
+	details: Fields,
+	expanded: boolean,
+	isPartial: boolean,
+	cwd: string,
+	background: ThemeBg | undefined,
+	prevCache?: CodemodeWindowCache,
+): { blocks: Block[]; cache?: CodemodeWindowCache } {
+	if (!Array.isArray(details.calls)) return { blocks: [] };
 	const calls: unknown[] = details.calls;
 	// A live script can add hundreds of calls. Lay out a rolling window until it settles.
 	let window = 6;
@@ -778,44 +1912,26 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, c
 		const suffix = expanded ? " · shown on completion" : "";
 		blocks.push(block(`… ${first} earlier ${first === 1 ? "call" : "calls"}${suffix}`, "dim", { rail: "borderMuted" }));
 	}
+	const sameContext = prevCache !== undefined && prevCache.expanded === expanded && prevCache.cwd === cwd && prevCache.background === background;
+	const nextByKey = new Map<string, Block[]>();
 	for (let index = first; index < calls.length; index++) {
-		const call = fields(calls[index]);
-		const name = singleLine(string(call.name));
-		if (!name) continue;
-		const [marker, color] = CALL_STATUS.get(string(call.status)) ?? ["·", "toolOutput"];
-		const time = number(call.durationMs);
-		const cost = number(call.cost);
-		const suffix = [time === undefined ? "" : duration(time), cost ? `$${cost.toPrecision(2)}` : ""].filter(Boolean).join(" · ");
-		const info = childHeadline(name, call.args, cwd);
-		const spans: HeaderSpan[] = [
-			{ text: `${marker} `, color },
-			{ text: info.verb, color, bold: true },
-		];
-		if (info.command) {
-			spans.push({ text: " · ", color });
-			spans.push(
-				info.shell && color !== "dim"
-					? { text: info.command, color, shell: info.shell }
-					: { text: info.command, color },
-			);
-		} else if (info.rest) {
-			spans.push({ text: info.rest, color });
-		}
-		if (suffix) {
-			spans.push({ text: `  ${suffix}`, color });
-		}
-		blocks.push(block(spans.map((span) => span.text).join(""), color, { header: spans, rail: "borderMuted", lines: 1 }));
-		if (expanded && call.args) {
-			const args = typeof call.args === "string" ? call.args : JSON.stringify(call.args);
-			blocks.push(preview(args, "muted"));
-		}
-		const error = string(call.error);
-		if (expanded && error) {
-			const body = preview(error, "error", undefined, { background });
-			if (body.text.trim()) blocks.push(body);
+		const rawCall = calls[index];
+		if (!rawCall || typeof rawCall !== "object") continue;
+		const call = rawCall as Fields;
+		const args = call.args;
+		if (args === undefined || args === null || typeof args !== "object") {
+			const key = `${String(call.name ?? "")}\0${String(call.status ?? "")}\0${String(call.durationMs ?? "")}\0${String(call.cost ?? "")}\0${String(call.error ?? "")}\0${typeof args === "string" ? args : ""}`;
+			let built = sameContext ? prevCache.byKey.get(key) : undefined;
+			if (!built) built = buildCodemodeCallBlocks(call, expanded, cwd, background);
+			nextByKey.set(key, built);
+			for (let k = 0; k < built.length; k++) blocks.push(built[k]);
+		} else {
+			// Mutable object args can be updated in place; rebuild directly rather than caching by identity.
+			const built = buildCodemodeCallBlocks(call, expanded, cwd, background);
+			for (let k = 0; k < built.length; k++) blocks.push(built[k]);
 		}
 	}
-	return blocks;
+	return { blocks, cache: { expanded, cwd, background, byKey: nextByKey } };
 }
 
 function renderers(name: string, fullscreen: () => boolean, native?: ToolRenderers): ToolRenderers {
@@ -874,7 +1990,9 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 				const blocks = [block("", color, { native: body, rail: agent ? railColor : "borderMuted", background })];
 				return rows(theme, context, blocks, framed, hasRail, true, railColor, body);
 			}
-			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background) : [];
+			const prevCodemode = context.lastComponent instanceof ToolRows ? context.lastComponent.codemodeCache : undefined;
+			const codemode = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background, prevCodemode) : undefined;
+			const blocks = codemode?.blocks ?? [];
 			const callBlockCount = blocks.length;
 			const summary = name === "Agent" && !context.isError ? agentStatusBlock(details, expanded) : undefined;
 			if (summary) blocks.push(summary);
@@ -913,7 +2031,15 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 					expanded || useHeadTail ? undefined : lines,
 					style,
 				);
-				if (body.text.trimEnd()) blocks.push({ ...body, clipped: body.clipped || output.clipped, keepEnd });
+				if (body.text.trimEnd()) {
+					blocks.push({
+						...body,
+						clipped: body.clipped || output.clipped,
+						keepEnd,
+						tailCutLine: output.tailCutLine,
+						tailCutOffsetFromEnd: output.tailCutOffsetFromEnd,
+					});
+				}
 			}
 			if (output.images) {
 				blocks.push(block(`${output.images} ${output.images === 1 ? "image" : "images"}`, "dim"));
@@ -928,7 +2054,7 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 			if (fields(details.truncation).truncated) {
 				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
-			return rows(theme, context, blocks, framed, hasRail, true, summary?.color ?? statusColor(context));
+			return rows(theme, context, blocks, framed, hasRail, true, summary?.color ?? statusColor(context), undefined, codemode?.cache);
 		},
 	};
 }

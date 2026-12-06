@@ -114,6 +114,7 @@ export default function grokUI(pi: ExtensionAPI): void {
         },
         beforeRender: () => {
           topbar.sync();
+          canvas?.sync();
           stickyPrompt?.sync();
           transcript?.prepare(header);
         },

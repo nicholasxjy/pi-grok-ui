@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageComponent, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, type DefaultTextStyle, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, type DefaultTextStyle, foregroundAnsi, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { decorateSkill } from "./skill.ts";
 import { alignNotice, alignPluginRecord, isPluginRecord } from "./plugin-output.ts";
@@ -55,11 +55,46 @@ function* thinkingRuns(message: AssistantMessage, times?: Durations) {
 	}
 }
 
+const shimmerCache = new WeakMap<object, Map<string, readonly string[]>>();
+
+function getShimmerPalette(theme: Theme): readonly string[] {
+	const colors = theme.colors;
+	const mode = theme.getColorMode();
+	const key = `${theme.name ?? ""}:${mode}`;
+	let byMode = shimmerCache.get(colors);
+	let entries = byMode?.get(key);
+	if (entries) return entries;
+	const extra = grokExtra(theme);
+	const base = extra ? parseColor(extra.bgBase) : colors.customMessageBg;
+	const peak = colors.dim;
+	const palette = new Array<string>(32);
+	for (let step = 0; step < 32; step++) {
+		const amount = (1 + Math.cos((step * Math.PI) / 16)) / 2;
+		palette[step] = foregroundAnsi(mixColors(base, peak, amount, "srgb"), mode);
+	}
+	if (!byMode) {
+		byMode = new Map();
+		shimmerCache.set(colors, byMode);
+	}
+	byMode.set(key, palette);
+	return palette;
+}
+
 class ThinkingBlock implements Component {
 	private body?: Component;
 	private pad = 0;
 	private expanded?: boolean;
-	private cache?: { width: number; phase: number; minimal: boolean; themeName: string | undefined; rows: string[] };
+	private cache?: {
+		width: number;
+		phase: number;
+		open: boolean;
+		minimal: boolean;
+		themeName: string | undefined;
+		colorMode: TerminalColorMode;
+		themeColors: unknown;
+		bodyLines: readonly string[] | undefined;
+		rows: string[];
+	};
 	private active = false;
 	private ms?: number;
 
@@ -96,11 +131,9 @@ class ThinkingBlock implements Component {
 		if (phase < 0) {
 			return this.open ? fgSlot(this.theme, extra?.accentTool, "muted", glyph) : this.theme.fg("muted", glyph);
 		}
-		const colors = this.theme.colors;
-		const base = extra ? parseColor(extra.bgBase) : colors.customMessageBg;
-		const peak = colors.dim;
-		const amount = (1 + Math.cos((phase - row) * Math.PI / 16)) / 2;
-		return this.theme.style(glyph, { fg: mixColors(base, peak, amount, "srgb") });
+		const palette = getShimmerPalette(this.theme);
+		const step = ((phase - row) % 32 + 32) % 32;
+		return `${palette[step]}${glyph}\x1b[39m`;
 	}
 
 	invalidate() { this.cache = undefined; this.body?.invalidate(); }
@@ -111,14 +144,30 @@ class ThinkingBlock implements Component {
 		const open = this.open;
 		const phase = this.active && open && !minimal ? Math.floor(performance.now() / 66) % 32 : -1;
 		const themeName = this.theme.name;
-		if (this.cache?.width === width && this.cache.phase === phase && this.cache.minimal === minimal && this.cache.themeName === themeName) {
-			return this.cache.rows;
-		}
-		const { theme } = this;
+		const colorMode = this.theme.getColorMode();
+		const themeColors = this.theme.colors;
 		const margin = !minimal && width >= 12 ? "  " : "";
 		const desiredRailWidth = minimal ? 2 : 3;
 		const railWidth = width > margin.length + 3 ? desiredRailWidth : 0;
 		const room = width - margin.length - railWidth;
+		if (this.cache && (this.cache.themeName !== themeName || this.cache.colorMode !== colorMode || this.cache.themeColors !== themeColors)) {
+			this.body?.invalidate();
+		}
+		const bodyLines = open ? this.body?.render(room + 2 * this.pad) : undefined;
+		if (
+			this.cache &&
+			this.cache.width === width &&
+			this.cache.phase === phase &&
+			this.cache.open === open &&
+			this.cache.minimal === minimal &&
+			this.cache.themeName === themeName &&
+			this.cache.colorMode === colorMode &&
+			this.cache.themeColors === themeColors &&
+			this.cache.bodyLines === bodyLines
+		) {
+			return this.cache.rows;
+		}
+		const { theme } = this;
 		const labelText = this.active ? "Thinking…" : "Thought";
 		const label = minimal
 			? theme.bold(theme.fg(open && !this.active ? "text" : "dim", labelText))
@@ -127,7 +176,7 @@ class ThinkingBlock implements Component {
 		const header = this.accent("◆", phase) + " " + label + theme.fg(minimal ? "dim" : "muted", detail);
 		let lines = [header];
 		if (open) {
-			let body = this.body?.render(room + 2 * this.pad) ?? [];
+			let body = bodyLines ?? [];
 			if (!minimal) lines.push("");
 			if (this.active && this.expanded !== true && body.length > 3) {
 				lines.push(theme.fg("dim", "…"));
@@ -136,7 +185,7 @@ class ThinkingBlock implements Component {
 			// Reuse Pi's transformed, wrapped Markdown. Minimal mode keeps Pi's default thinking italics.
 			lines = lines.concat(body.map(line => {
 				const inner = sliceByColumn(line, this.pad, room, true);
-				return minimal ? inner : inner.replaceAll("\x1b[3m", "");
+				return minimal ? inner : (inner.includes("\x1b[3m") ? inner.replaceAll("\x1b[3m", "") : inner);
 			}));
 		}
 		const settledRail = theme.fg("dim", "┃");
@@ -148,7 +197,7 @@ class ThinkingBlock implements Component {
 			const rail = open ? (phase < 0 ? settledRail : this.accent("┃", phase, index)) + "  " : "   ";
 			return margin + (railWidth ? rail : "") + truncateToWidth(line, room);
 		});
-		this.cache = { width, phase, minimal, themeName, rows };
+		this.cache = { width, phase, open, minimal, themeName, colorMode, themeColors, bodyLines, rows };
 		return rows;
 	}
 }
@@ -180,6 +229,183 @@ function createThinkingMarkdownTheme(base: MarkdownTheme, theme: Theme): Markdow
 	};
 }
 
+function fgSgrPayload(ansi: string): string {
+	const match = /^\x1b\[([\d;]*)m$/.exec(ansi);
+	return match ? match[1] : "";
+}
+
+function isRealH3HeadingStart(line: string, h2Sgr: string): boolean {
+	if (!h2Sgr) return false;
+	let fg = "";
+	let bold = false;
+	let i = 0;
+	const len = line.length;
+	while (i < len) {
+		if (line.charCodeAt(i) === 0x1b) {
+			const next = line.charCodeAt(i + 1);
+			if (next === 93 /* ] */ || next === 95 /* _ */) {
+				const bel = line.indexOf("\x07", i + 2);
+				const st = line.indexOf("\x1b\\", i + 2);
+				i = bel !== -1 && (st === -1 || bel < st) ? bel + 1 : st !== -1 ? st + 2 : len;
+				continue;
+			}
+			if (next === 91 /* [ */) {
+				let j = i + 2;
+				while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
+				if (j < len && line.charCodeAt(j) === 109 /* m */) {
+					const params = line.slice(i + 2, j);
+					if (params === "" || params === "0") {
+						fg = "";
+						bold = false;
+					} else {
+						const parts = params.split(";");
+						for (let p = 0; p < parts.length;) {
+							const code = Number.parseInt(parts[p], 10);
+							if (code === 38) {
+								if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
+									fg = `38;5;${parts[p + 2]}`;
+									p += 3;
+									continue;
+								}
+								if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
+									fg = `38;2;${parts[p + 2]};${parts[p + 3]};${parts[p + 4]}`;
+									p += 5;
+									continue;
+								}
+							} else if (code === 48) {
+								if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
+									p += 3;
+									continue;
+								}
+								if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
+									p += 5;
+									continue;
+								}
+							}
+							if (code === 0) {
+								fg = "";
+								bold = false;
+							} else if (code === 1) {
+								bold = true;
+							} else if (code === 21 || code === 22) {
+								bold = false;
+							} else if (code === 39) {
+								fg = "";
+							} else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+								fg = String(code);
+							}
+							p++;
+						}
+					}
+				}
+				i = Math.min(len, j + 1);
+				continue;
+			}
+			i = Math.min(len, i + 2);
+			continue;
+		}
+		if (line.charCodeAt(i) === 32) {
+			i++;
+			continue;
+		}
+		return line.startsWith("###", i) && bold && fg === h2Sgr;
+	}
+	return false;
+}
+
+function recolorH3Heading(line: string, h2Sgr: string, h3Sgr: string): string {
+	let out = "";
+	let flushStart = 0;
+	let i = 0;
+	let inOsc8 = false;
+	let inUnderline = false;
+	let nextBel = -2;
+	let nextSt = -2;
+	const len = line.length;
+	while (i < len) {
+		const esc = line.indexOf("\x1b", i);
+		if (esc < 0) break;
+		const next = line.charCodeAt(esc + 1);
+		if (next === 93 /* ] */ || next === 95 /* _ */) {
+			if (nextBel !== -1 && nextBel < esc + 2) nextBel = line.indexOf("\x07", esc + 2);
+			if (nextSt !== -1 && nextSt < esc + 2) nextSt = line.indexOf("\x1b\\", esc + 2);
+			const belValid = nextBel !== -1;
+			const stValid = nextSt !== -1;
+			const useBel = belValid && (!stValid || nextBel < nextSt);
+			const end = useBel ? nextBel + 1 : stValid ? nextSt + 2 : len;
+			const termLen = useBel ? 1 : stValid ? 2 : 0;
+			if (next === 93 && line.startsWith("]8;", esc + 1)) {
+				const semi = line.indexOf(";", esc + 4);
+				if (semi !== -1 && semi < end) {
+					inOsc8 = end - termLen > semi + 1;
+				}
+			}
+			i = end;
+			continue;
+		}
+		if (next === 91 /* [ */) {
+			let j = esc + 2;
+			while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
+			if (j < len && line.charCodeAt(j) === 109 /* m */) {
+				const params = line.slice(esc + 2, j);
+				if (params === "" || params === "0") {
+					inUnderline = false;
+				} else {
+					const parts = params.split(";");
+					const tokens: string[] = [];
+					let matchedH2 = false;
+					for (let p = 0; p < parts.length;) {
+						const code = Number.parseInt(parts[p], 10);
+						if (code === 38) {
+							if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
+								const tok = `38;5;${parts[p + 2]}`;
+								if (tok === h2Sgr) matchedH2 = true;
+								tokens.push(tok);
+								p += 3;
+								continue;
+							}
+							if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
+								const tok = `38;2;${parts[p + 2]};${parts[p + 3]};${parts[p + 4]}`;
+								if (tok === h2Sgr) matchedH2 = true;
+								tokens.push(tok);
+								p += 5;
+								continue;
+							}
+						} else if (code === 48) {
+							if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
+								tokens.push(`48;5;${parts[p + 2]}`);
+								p += 3;
+								continue;
+							}
+							if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
+								tokens.push(`48;2;${parts[p + 2]};${parts[p + 3]};${parts[p + 4]}`);
+								p += 5;
+								continue;
+							}
+						}
+						if (code === 0 || Number.isNaN(code) && parts[p] === "") inUnderline = false;
+						else if (code === 4) inUnderline = true;
+						else if (code === 24) inUnderline = false;
+						if (parts[p] === h2Sgr) matchedH2 = true;
+						tokens.push(parts[p]);
+						p++;
+					}
+					if (matchedH2 && !inOsc8 && !inUnderline && !line.startsWith("\x1b[4m", j + 1)) {
+						const rebuilt = tokens.map((tok) => (tok === h2Sgr ? h3Sgr : tok)).join(";");
+						out += line.slice(flushStart, esc) + `\x1b[${rebuilt}m`;
+						flushStart = j + 1;
+					}
+				}
+			}
+			i = Math.min(len, j + 1);
+			continue;
+		}
+		i = Math.min(len, esc + 2);
+	}
+	if (flushStart === 0) return line;
+	return flushStart < len ? out + line.slice(flushStart) : out;
+}
+
 function paintCodeLine(line: string, leftPad: number, width: number, bgAnsi: string): string {
 	const rightPad = width >= leftPad + 12 ? 4 : 0;
 	const boxEnd = width - rightPad;
@@ -189,7 +415,12 @@ function paintCodeLine(line: string, leftPad: number, width: number, bgAnsi: str
 	const body = sliceByColumn(line, leftPad, Math.max(0, boxEnd - leftPad), true);
 	const bodyWidth = visibleWidth(body);
 	const fill = " ".repeat(Math.max(0, boxEnd - leftPad - bodyWidth));
-	const paintedBody = body.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
+	let paintedBody = body;
+	if (paintedBody.includes("\x1b")) {
+		if (paintedBody.includes("\x1b[49m")) paintedBody = paintedBody.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
+		if (paintedBody.includes("\x1b[0m")) paintedBody = paintedBody.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
+		if (paintedBody.includes("\x1b[m")) paintedBody = paintedBody.replaceAll("\x1b[m", `\x1b[m${bgAnsi}`);
+	}
 	return `${prefix}${bgAnsi}${paintedBody}${fill}\x1b[49m${" ".repeat(rightPad)}`;
 }
 
@@ -204,46 +435,102 @@ function styleAssistantMarkdown(
 	const originalDefaultStyle = md.defaultTextStyle;
 	const originalPadX = md.paddingX;
 	const originalRender = md.render.bind(mdComponent);
+	const originalInvalidate = md.invalidate.bind(mdComponent);
+	let cached: {
+		source: readonly string[];
+		width: number;
+		themeName: string | undefined;
+		colorMode: TerminalColorMode;
+		themeColors: unknown;
+		lines: readonly string[];
+	} | undefined;
 	md.theme = grokMdTheme;
 	md.defaultTextStyle = {
 		color: (text: string) => fgSlot(theme, grokExtra(theme)?.mdText, "text", text),
 	};
 	md.paddingX = padX;
-	md.invalidate();
+	originalInvalidate();
+	md.invalidate = () => {
+		cached = undefined;
+		originalInvalidate();
+	};
 	md.render = (width: number): readonly string[] => {
 		const extra = grokExtra(theme);
-		md.paddingX = width >= 16 ? padX : Math.min(originalPadX, 1);
+		const themeName = theme.name;
+		const colorMode = theme.getColorMode();
+		const themeColors = theme.colors;
+		const nextPad = width >= 16 ? padX : Math.min(originalPadX, 1);
+		if (
+			md.paddingX !== nextPad ||
+			(cached && (cached.themeName !== themeName || cached.colorMode !== colorMode || cached.themeColors !== themeColors))
+		) {
+			md.paddingX = nextPad;
+			cached = undefined;
+			originalInvalidate();
+		}
 		const lines = originalRender(width);
-		if (!extra) return lines;
+		if (
+			cached &&
+			cached.source === lines &&
+			cached.width === width &&
+			cached.themeName === themeName &&
+			cached.colorMode === colorMode &&
+			cached.themeColors === themeColors
+		) {
+			return cached.lines;
+		}
+		if (!extra) {
+			cached = { source: lines, width, themeName, colorMode, themeColors, lines };
+			return lines;
+		}
+		const h2Ansi = fgAnsiFor(theme, extra.mdH2, "mdHeading");
 		const h3Ansi = fgAnsiFor(theme, extra.mdH3, "mdHeading");
+		const h2Sgr = fgSgrPayload(h2Ansi);
+		const h3Sgr = fgSgrPayload(h3Ansi);
 		const codeBgAnsi = theme.getBgAnsi("toolPendingBg");
 		const hasCodeBg = codeBgAnsi !== "\x1b[49m";
 		let inCode = false;
+		let inH3 = false;
 		let changed = false;
-		const out = lines.map((line) => {
-			const trimmed = stripTerminalSequences(line).trim();
+		const out = new Array<string>(lines.length);
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i];
+			const trimmed = (line.includes("\x1b") ? stripTerminalSequences(line) : line).trim();
 			if (trimmed.startsWith("```")) {
 				inCode = !inCode;
-				return line;
-			}
-			if (inCode && hasCodeBg) {
+				inH3 = false;
+				out[i] = line;
+			} else if (inCode && hasCodeBg) {
 				changed = true;
-				return paintCodeLine(line, md.paddingX, width, codeBgAnsi);
+				out[i] = paintCodeLine(line, md.paddingX, width, codeBgAnsi);
+			} else if (trimmed === "") {
+				inH3 = false;
+				out[i] = line;
+			} else if (h2Sgr && h2Sgr !== h3Sgr && /^###+\s/.test(trimmed) && isRealH3HeadingStart(line, h2Sgr)) {
+				inH3 = true;
+				const next = recolorH3Heading(line, h2Sgr, h3Sgr);
+				if (next !== line) changed = true;
+				out[i] = next;
+			} else if (inH3 && h2Sgr && h2Sgr !== h3Sgr) {
+				const next = recolorH3Heading(line, h2Sgr, h3Sgr);
+				if (next !== line) changed = true;
+				out[i] = next;
+			} else {
+				inH3 = false;
+				out[i] = line;
 			}
-			if (/^###+\s/.test(trimmed)) {
-				changed = true;
-				return line.replace(/\x1b\[38;2;\d+;\d+;\d+m/, h3Ansi);
-			}
-			return line;
-		});
-		return changed ? out : lines;
+		}
+		const result = changed ? out : lines;
+		cached = { source: lines, width, themeName, colorMode, themeColors, lines: result };
+		return result;
 	};
 	return () => {
 		md.theme = originalTheme;
 		md.defaultTextStyle = originalDefaultStyle;
 		md.paddingX = originalPadX;
 		md.render = originalRender;
-		md.invalidate();
+		md.invalidate = originalInvalidate;
+		originalInvalidate();
 	};
 }
 
@@ -365,7 +652,14 @@ export class ThinkingTranscript {
 
 	private decorateUser(component: UserMessageComponent) {
 		const originalRender = component.render.bind(component);
-		let cached: { source: readonly string[]; width: number; themeName: string | undefined; lines: string[] } | undefined;
+		let cached: {
+			source: readonly string[];
+			width: number;
+			themeName: string | undefined;
+			colorMode: TerminalColorMode;
+			themeColors: unknown;
+			lines: string[];
+		} | undefined;
 		const getInner = () => component.children[0];
 		const applyPad = (width: number) => {
 			const inner = getInner();
@@ -387,7 +681,16 @@ export class ThinkingTranscript {
 			const innerLines = originalRender(width - USER_MARGIN_X * 2);
 			if (innerLines.length === 0) return innerLines;
 			const themeName = this.theme.name;
-			if (cached?.source === innerLines && cached.width === width && cached.themeName === themeName) {
+			const colorMode = this.theme.getColorMode();
+			const themeColors = this.theme.colors;
+			if (
+				cached &&
+				cached.source === innerLines &&
+				cached.width === width &&
+				cached.themeName === themeName &&
+				cached.colorMode === colorMode &&
+				cached.themeColors === themeColors
+			) {
 				return cached.lines;
 			}
 			const chevronAnsi = this.theme.fg("accent", "❯") + this.theme.getFgAnsi("userMessageText");
@@ -402,7 +705,7 @@ export class ThinkingTranscript {
 				}
 				return `${osc}${margin}${body}${margin}`;
 			});
-			cached = { source: innerLines, width, themeName, lines };
+			cached = { source: innerLines, width, themeName, colorMode, themeColors, lines };
 			return lines;
 		};
 		component.render = decoratedRender;
@@ -423,17 +726,27 @@ export class ThinkingTranscript {
 		let pad: number = initial.outputPad ?? 1;
 		let hidden = Boolean(initial.hideThinkingBlock);
 		const blocks = new Map<number, ThinkingBlock>();
+		const regions = new Map<ThinkingBlock, MouseRegion>();
 		const markdownRestores = new Map<Markdown, () => void>();
 		const update = component.updateContent;
 		const setHidden = component.setHideThinkingBlock;
 		const setPad = component.setOutputPad;
+		let baseTheme: MarkdownTheme | undefined;
+		let assistantTheme: MarkdownTheme | undefined;
+		let thinkingTheme: MarkdownTheme | undefined;
+		const getAssistantTheme = (): MarkdownTheme => {
+			baseTheme ??= getBaseMarkdownTheme(component);
+			return (assistantTheme ??= createAssistantMarkdownTheme(baseTheme, this.theme));
+		};
+		const getThinkingTheme = (): MarkdownTheme => {
+			baseTheme ??= getBaseMarkdownTheme(component);
+			return (thinkingTheme ??= createThinkingMarkdownTheme(baseTheme, this.theme));
+		};
 
 		const decorateContent: typeof update = (message, streaming) => {
 			update.call(component, message, streaming);
 			if (!this.enabled) return;
 			const fullscreen = this.tui.mode === "fullscreen";
-			const assistantTheme = fullscreen ? createAssistantMarkdownTheme(getBaseMarkdownTheme(component), this.theme) : undefined;
-			const thinkingTheme = fullscreen ? createThinkingMarkdownTheme(getBaseMarkdownTheme(component), this.theme) : undefined;
 			const slots = content.children.flatMap((child, index) => child instanceof MouseRegion || child instanceof Markdown ? [index] : []);
 			const thinkingObjects = new Set<Component>();
 			const activeIndex = message === this.currentMessage ? this.timer?.index : undefined;
@@ -445,12 +758,12 @@ export class ThinkingTranscript {
 				if (run.hasText && nativeSlot === undefined) continue;
 				const body = run.hasText ? content.children[nativeSlot + inserted] : undefined;
 				if (body) thinkingObjects.add(body);
-				if (body instanceof MouseRegion && thinkingTheme) {
+				if (body instanceof MouseRegion && fullscreen) {
 					const inner = mouseRegionChild(body);
 					if (inner instanceof Markdown && !markdownRestores.has(inner)) {
 						const md = mdInternals(inner);
 						const originalTheme = md.theme;
-						md.theme = thinkingTheme;
+						md.theme = getThinkingTheme();
 						md.invalidate();
 						markdownRestores.set(inner, () => { md.theme = originalTheme; md.invalidate(); });
 					}
@@ -469,20 +782,24 @@ export class ThinkingTranscript {
 					continue;
 				}
 				this.latest = block;
-				const region = new MouseRegion(block, event => {
-					if (event.type !== "click" || event.button !== "left") return undefined;
-					this.selected = block;
-					block.setExpanded();
-					return { handled: true };
-				});
+				let region = regions.get(block);
+				if (!region) {
+					region = new MouseRegion(block, event => {
+						if (event.type !== "click" || event.button !== "left") return undefined;
+						this.selected = block;
+						block.setExpanded();
+						return { handled: true };
+					});
+					regions.set(block, region);
+				}
 				thinkingObjects.add(region);
 				content.children[nativeSlot + inserted] = region;
 			}
-			if (fullscreen && assistantTheme) {
+			if (fullscreen) {
 				for (const child of content.children) {
 					if (thinkingObjects.has(child)) continue;
 					if (child instanceof Markdown && !markdownRestores.has(child)) {
-						markdownRestores.set(child, styleAssistantMarkdown(child, this.theme, assistantTheme, ASSISTANT_PAD_X));
+						markdownRestores.set(child, styleAssistantMarkdown(child, this.theme, getAssistantTheme(), ASSISTANT_PAD_X));
 					}
 				}
 			}

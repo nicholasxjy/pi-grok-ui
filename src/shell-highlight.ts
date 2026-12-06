@@ -2,15 +2,26 @@ import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 
 const BASH_SEPARATOR = /[ \t\r\n]+|&>>?|<<<|<<-|<<|<>|<&|>>|>\||>&|;;&|;;|;&|&&|\|\||\|&|[|&;()<>]/y;
 const POWERSHELL_SEPARATOR = /[ \t\r\n]+|&&|\|\||>>|>&|[|&;(){}<>,]/y;
-const BASH_BOUNDARY = /[ \t\r\n|&;()<>]/;
-const POWERSHELL_BOUNDARY = /[ \t\r\n|&;(){},]/;
-const WHITESPACE = /[ \t\r\n]/;
 const BASH_FLAG = /^(--|-)([a-z_?][a-z0-9_?-]*)/i;
 const POWERSHELL_FLAG = /^(--|[-\u2013-\u2015])([a-z_?][a-z0-9_?-]*)/i;
 const BASH_WORD_OPERATOR = /^(?:!|\{|\}|\[\[|\]\])$/;
 const POWERSHELL_WORD_OPERATOR = /^(?:=|\?\?=?|[-\u2013-\u2015](?:and|or|xor|not|b(?:and|or|xor|not)|sh[lr]|is|isnot|as|join|f|[ci]?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|replace|split)))$/i;
-const COMMAND_BREAK_OP = /[|&;()\n\r{}]/;
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+const FLAG_WS = 1;
+const FLAG_BASH_BOUNDARY = 2;
+const FLAG_PWSH_BOUNDARY = 4;
+const FLAG_CMD_BREAK = 8;
+
+const CHAR_FLAGS = new Uint8Array(128);
+for (const ch of " \t\r\n") CHAR_FLAGS[ch.charCodeAt(0)] |= FLAG_WS | FLAG_BASH_BOUNDARY | FLAG_PWSH_BOUNDARY;
+for (const ch of "|&;()<>") CHAR_FLAGS[ch.charCodeAt(0)] |= FLAG_BASH_BOUNDARY;
+for (const ch of "|&;(){},") CHAR_FLAGS[ch.charCodeAt(0)] |= FLAG_PWSH_BOUNDARY;
+for (const ch of "|&;()\n\r{}") CHAR_FLAGS[ch.charCodeAt(0)] |= FLAG_CMD_BREAK;
+
+function isBashBoundaryCode(code: number): boolean {
+	return code < 128 && (CHAR_FLAGS[code] & FLAG_BASH_BOUNDARY) !== 0;
+}
 
 const BASH_BUILTINS = new Set([
 	":", ".", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd", "command",
@@ -62,7 +73,7 @@ function bashQuoteEnd(source: string, start: number, opener: number): number {
 			} else if (character === "(") {
 				frames.push(")");
 			}
-			atWordStart = BASH_BOUNDARY.test(character);
+			atWordStart = isBashBoundaryCode(character.charCodeAt(0));
 		}
 	}
 	return end;
@@ -90,119 +101,193 @@ function powershellQuoteEnd(source: string, start: number, opener: number): numb
 	return end;
 }
 
+let cachedThemeColors: unknown;
+let cachedThemeMode = "";
+let cachedFgMap: Record<string, string> = Object.create(null);
+
+function resolveThemeFgMap(theme: Theme): Record<string, string> {
+	const colors = theme.colors;
+	const mode = theme.getColorMode();
+	if (colors !== cachedThemeColors || mode !== cachedThemeMode) {
+		cachedThemeColors = colors;
+		cachedThemeMode = mode;
+		cachedFgMap = Object.create(null);
+	}
+	return cachedFgMap;
+}
+
+function fgForColor(fgMap: Record<string, string>, theme: Theme, color: ThemeColor): string {
+	let fg = fgMap[color];
+	if (fg === undefined) {
+		const raw = theme.getFgAnsi(color);
+		fg = raw.endsWith("\x1b[2m") ? raw.slice(0, -4) : raw;
+		fgMap[color] = fg;
+	}
+	return fg;
+}
+
+function flushRun(out: string, source: string, runStart: number, end: number, runColor: ThemeColor | undefined, fgMap: Record<string, string>, theme: Theme): string {
+	if (end <= runStart) return out;
+	const t = source.slice(runStart, end);
+	return runColor ? out + fgForColor(fgMap, theme, runColor) + t + "\x1b[39m" : out + t;
+}
+
 /** Highlight sanitized shell text by coloring its original spans. */
 export function highlightCommand(source: string, shell: "bash" | "powershell", theme: Theme): string {
 	const powershell = shell === "powershell";
 	const separator = powershell ? POWERSHELL_SEPARATOR : BASH_SEPARATOR;
-	const boundary = powershell ? POWERSHELL_BOUNDARY : BASH_BOUNDARY;
+	const boundaryMask = powershell ? FLAG_PWSH_BOUNDARY : FLAG_BASH_BOUNDARY;
 	const wordOperator = powershell ? POWERSHELL_WORD_OPERATOR : BASH_WORD_OPERATOR;
 	const flagPattern = powershell ? POWERSHELL_FLAG : BASH_FLAG;
-	const escape = powershell ? "`" : "\\";
-	const parts: string[] = [];
+	const escapeCode = powershell ? 96 /* ` */ : 92 /* \ */;
+	const fgMap = resolveThemeFgMap(theme);
+	let out = "";
 	let index = 0;
 	let inWord = false;
 	let atCommand = true;
 	let runStart = 0;
 	let runColor: ThemeColor | undefined;
+	const len = source.length;
 
-	function flush(end: number): void {
-		if (end === runStart) return;
-		const text = source.slice(runStart, end);
-		if (runColor) {
-			// Some Pi themes append SGR 2 to foreground tokens.
-			const foreground = theme.getFgAnsi(runColor).replace(/\x1b\[2m$/, "");
-			parts.push(foreground, text, "\x1b[39m");
-		} else {
-			parts.push(text);
-		}
-		runStart = end;
-	}
-
-	function emitSpan(start: number, end: number, color: ThemeColor | undefined): void {
-		if (color !== runColor) {
-			flush(start);
-			runColor = color;
-		}
-		index = end;
-	}
-
-	while (index < source.length) {
+	while (index < len) {
 		const start = index;
-		const character = source[start];
-		separator.lastIndex = start;
-		// PowerShell recognizes angle-bracket metacharacters at the start of an argument.
-		const allowsSeparator = !powershell || !inWord || (character !== "<" && character !== ">");
-		if (!inWord && character === "#") {
-			emitSpan(start, lineEnd(source, start), "syntaxComment");
+		const chCode = source.charCodeAt(start);
+		let spanEnd = start;
+		let color: ThemeColor | undefined;
+
+		if (chCode < 128 && (CHAR_FLAGS[chCode] & FLAG_WS) !== 0) {
+			spanEnd = start + 1;
+			let hasBreak = chCode === 10 || chCode === 13;
+			while (spanEnd < len) {
+				const c = source.charCodeAt(spanEnd);
+				if (c >= 128 || (CHAR_FLAGS[c] & FLAG_WS) === 0) break;
+				if (c === 10 || c === 13) hasBreak = true;
+				spanEnd++;
+			}
+			if (hasBreak) atCommand = true;
 			inWord = false;
-		} else if (powershell && !inWord && source.startsWith("<#", start)) {
+		} else if (!inWord && chCode === 35 /* # */) {
+			spanEnd = lineEnd(source, start);
+			color = "syntaxComment";
+			inWord = false;
+		} else if (powershell && !inWord && chCode === 60 && source.charCodeAt(start + 1) === 35 /* <# */) {
 			const closing = source.indexOf("#>", start + 2);
-			emitSpan(start, closing < 0 ? source.length : closing + 2, "syntaxComment");
+			spanEnd = closing < 0 ? len : closing + 2;
+			color = "syntaxComment";
 			inWord = false;
-		} else if (powershell && !inWord && /[1-6*]/.test(character) && source[start + 1] === ">") {
-			emitSpan(start, start + 1, "syntaxNumber");
+		} else if (powershell && !inWord && ((chCode >= 49 && chCode <= 54) || chCode === 42) && source.charCodeAt(start + 1) === 62) {
+			spanEnd = start + 1;
+			color = "syntaxNumber";
 			inWord = false;
-		} else if (allowsSeparator && separator.test(source)) {
-			const end = separator.lastIndex;
-			const token = source.slice(start, end);
-			const isWs = WHITESPACE.test(character);
-			emitSpan(start, end, isWs ? undefined : "syntaxKeyword");
-			if (COMMAND_BREAK_OP.test(token)) atCommand = true;
+		} else if (
+			chCode < 128 &&
+			((CHAR_FLAGS[chCode] & boundaryMask) !== 0 || (powershell && !inWord && (chCode === 60 || chCode === 62))) &&
+			((separator.lastIndex = start), separator.test(source))
+		) {
+			spanEnd = separator.lastIndex;
+			color = "syntaxKeyword";
+			for (let k = start; k < spanEnd; k++) {
+				const c = source.charCodeAt(k);
+				if (c < 128 && (CHAR_FLAGS[c] & FLAG_CMD_BREAK) !== 0) {
+					atCommand = true;
+					break;
+				}
+			}
 			inWord = false;
-		} else if (character === escape && (source[start + 1] === "\n" || source[start + 1] === "\r")) {
-			emitSpan(start, start + (source.startsWith("\r\n", start + 1) ? 3 : 2), "syntaxFunction");
-			inWord = inWord;
+		} else if (chCode === escapeCode && (source.charCodeAt(start + 1) === 10 || source.charCodeAt(start + 1) === 13)) {
+			spanEnd = start + (source.startsWith("\r\n", start + 1) ? 3 : 2);
+			color = "syntaxFunction";
 		} else {
-			const opener = quoteLength(source, start, powershell, !inWord);
+			const opener = (chCode === 39 || chCode === 34 || chCode === 96 || chCode === 36 || chCode === 64)
+				? quoteLength(source, start, powershell, !inWord)
+				: 0;
 			if (opener) {
 				const end = powershell ? powershellQuoteEnd(source, start, opener) : bashQuoteEnd(source, start, opener);
 				const quoteChar = source[start + opener - 1];
 				const closed = end > start + opener && source[end - 1] === quoteChar;
-				if (closed) {
-					emitSpan(start, start + opener, "syntaxOperator");
-					if (end - 1 > start + opener) emitSpan(start + opener, end - 1, "syntaxString");
-					emitSpan(end - 1, end, "syntaxOperator");
-				} else {
-					emitSpan(start, start + opener, "syntaxOperator");
-					if (end > start + opener) emitSpan(start + opener, end, "syntaxString");
+				if (runColor !== "syntaxOperator") {
+					out = flushRun(out, source, runStart, start, runColor, fgMap, theme);
+					runStart = start;
+					runColor = "syntaxOperator";
 				}
+				const contentEnd = closed ? end - 1 : end;
+				if (contentEnd > start + opener) {
+					out += fgForColor(fgMap, theme, "syntaxOperator") + source.slice(runStart, start + opener) + "\x1b[39m";
+					if (closed) {
+						out += fgForColor(fgMap, theme, "syntaxString") + source.slice(start + opener, contentEnd) + "\x1b[39m";
+						runStart = contentEnd;
+						runColor = "syntaxOperator";
+					} else {
+						runStart = start + opener;
+						runColor = "syntaxString";
+					}
+				}
+				index = end;
 				atCommand = false;
 				inWord = true;
-			} else {
-				let wordEnd = start;
-				while (wordEnd < source.length && !boundary.test(source[wordEnd]) && !quoteLength(source, wordEnd, powershell)) {
-					if (source[wordEnd] === escape && wordEnd + 1 < source.length) {
-						wordEnd += source.startsWith("\r\n", wordEnd + 1) ? 3 : 2;
-					} else {
-						wordEnd++;
-					}
-				}
-				const text = source.slice(start, wordEnd);
-				const wholeWord = !inWord && !quoteLength(source, wordEnd, powershell);
-				const flagMatch = wholeWord ? flagPattern.exec(text) : null;
-				if (flagMatch) {
-					const dashEnd = start + flagMatch[1].length;
-					emitSpan(start, dashEnd, "syntaxOperator");
-					emitSpan(dashEnd, wordEnd, "warning");
-					atCommand = false;
-				} else if (wholeWord && wordOperator.test(text)) {
-					emitSpan(start, wordEnd, "syntaxKeyword");
-					atCommand = true;
-				} else if (!inWord && atCommand) {
-					if (!powershell && ENV_ASSIGN.test(text)) {
-						emitSpan(start, wordEnd, "syntaxVariable");
-					} else {
-						emitSpan(start, wordEnd, !powershell && BASH_BUILTINS.has(text) ? "syntaxType" : "syntaxFunction");
-						atCommand = false;
-					}
-				} else {
-					emitSpan(start, wordEnd, "syntaxFunction");
-					atCommand = false;
-				}
-				inWord = true;
+				continue;
 			}
+			let wordEnd = start;
+			while (wordEnd < len) {
+				const wc = source.charCodeAt(wordEnd);
+				if (wc < 128 && (CHAR_FLAGS[wc] & boundaryMask) !== 0) break;
+				if ((wc === 39 || wc === 34 || wc === 96 || wc === 36 || wc === 64) && quoteLength(source, wordEnd, powershell)) break;
+				if (wc === escapeCode && wordEnd + 1 < len) {
+					wordEnd += source.startsWith("\r\n", wordEnd + 1) ? 3 : 2;
+				} else {
+					wordEnd++;
+				}
+			}
+			spanEnd = wordEnd;
+			const text = source.slice(start, wordEnd);
+			const nextCode = source.charCodeAt(wordEnd);
+			const nextQuote = (nextCode === 39 || nextCode === 34 || nextCode === 96 || nextCode === 36 || nextCode === 64)
+				? quoteLength(source, wordEnd, powershell)
+				: 0;
+			const wholeWord = !inWord && !nextQuote;
+			const maybeFlag = wholeWord && (chCode === 45 || (powershell && chCode >= 0x2013 && chCode <= 0x2015));
+			const flagMatch = maybeFlag ? flagPattern.exec(text) : null;
+			if (flagMatch) {
+				const dashEnd = start + flagMatch[1].length;
+				if (runColor !== "syntaxOperator") {
+					out = flushRun(out, source, runStart, start, runColor, fgMap, theme);
+					runStart = start;
+					runColor = "syntaxOperator";
+				}
+				if (dashEnd > runStart) {
+					out += fgForColor(fgMap, theme, "syntaxOperator") + source.slice(runStart, dashEnd) + "\x1b[39m";
+				}
+				runStart = dashEnd;
+				runColor = "warning";
+				index = wordEnd;
+				atCommand = false;
+				inWord = true;
+				continue;
+			}
+			if (wholeWord && (chCode === 33 || chCode === 123 || chCode === 125 || chCode === 91 || chCode === 93 || powershell) && wordOperator.test(text)) {
+				color = "syntaxKeyword";
+				atCommand = true;
+			} else if (!inWord && atCommand) {
+				if (!powershell && text.includes("=") && ENV_ASSIGN.test(text)) {
+					color = "syntaxVariable";
+				} else {
+					color = !powershell && BASH_BUILTINS.has(text) ? "syntaxType" : "syntaxFunction";
+					atCommand = false;
+				}
+			} else {
+				color = "syntaxFunction";
+				atCommand = false;
+			}
+			inWord = true;
 		}
+
+		if (color !== runColor) {
+			out = flushRun(out, source, runStart, start, runColor, fgMap, theme);
+			runStart = start;
+			runColor = color;
+		}
+		index = spanEnd;
 	}
-	flush(index);
-	return parts.join("");
+
+	return flushRun(out, source, runStart, index, runColor, fgMap, theme);
 }

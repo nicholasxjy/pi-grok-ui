@@ -1,5 +1,5 @@
 import type { MarkdownTransformer, ParsedSkillBlock, SkillInvocationMessageComponent, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, type MarkdownTheme, MouseRegion, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Container, Markdown, type MarkdownTheme, MouseRegion, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine, terminalText, toolRowLayout } from "./tools.ts";
 
@@ -32,7 +32,16 @@ export function decorateSkill(component: SkillInvocationMessageComponent, theme:
 			return source;
 		},
 	});
-	let cache: { width: number; open: boolean; full: boolean; pad: number; lines: string[] } | undefined;
+	let cache: {
+		width: number;
+		open: boolean;
+		full: boolean;
+		pad: number;
+		themeName: string | undefined;
+		colorMode: TerminalColorMode;
+		themeColors: unknown;
+		lines: string[];
+	} | undefined;
 	const view = new Container();
 	view.addChild(new MouseRegion({
 		invalidate() { cache = undefined; body.invalidate(); },
@@ -40,7 +49,21 @@ export function decorateSkill(component: SkillInvocationMessageComponent, theme:
 			if (width < 1) return [];
 			const full = fullscreen();
 			const { expanded: open, paddingX: pad } = host;
-			if (cache?.width === width && cache.open === open && cache.full === full && cache.pad === pad) return cache.lines;
+			const themeName = theme.name;
+			const colorMode = theme.getColorMode();
+			const themeColors = theme.colors;
+			if (
+				cache &&
+				cache.width === width &&
+				cache.open === open &&
+				cache.full === full &&
+				cache.pad === pad &&
+				cache.themeName === themeName &&
+				cache.colorMode === colorMode &&
+				cache.themeColors === themeColors
+			) {
+				return cache.lines;
+			}
 			const frame = full ? theme.fg("muted", "┃") : "";
 			const { prefix, separator, bodyWidth } = toolRowLayout(width, full, pad, frame);
 			const marker = fgSlot(theme, grokExtra(theme)?.accentTool, "muted", "◆ ");
@@ -57,7 +80,7 @@ export function decorateSkill(component: SkillInvocationMessageComponent, theme:
 				if (full && markdown.length) lines.push(separator);
 				for (const line of markdown) lines.push(prefix + rail + truncateToWidth(line, room));
 			}
-			cache = { width, open, full, pad, lines };
+			cache = { width, open, full, pad, themeName, colorMode, themeColors, lines };
 			return lines;
 		},
 	}, event => {
