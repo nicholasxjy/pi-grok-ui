@@ -409,7 +409,10 @@ const queryActions = new Map([
 	["grep", "Search"], ["search", "Search"], ["web_search", "Search web"], ["web_fetch", "Fetch"],
 	["fetch_content", "Fetch"], ["tool_search", "Find tools"],
 ]);
-const shellTools = new Set(["bash", "powershell"]);
+const commandShells = new Map<string, "bash" | "powershell">([
+	["bash", "bash"], ["powershell", "powershell"], ["bg_run", "bash"],
+]);
+const shellStyleTools = new Set([...commandShells.keys(), "bg_status", "bg_kill"]);
 
 function hasEmptyShellPlaceholder(content: AgentToolResult<unknown>["content"]): boolean {
 	return content.length === 1 && content[0].type === "text" && content[0].text === "(no output)";
@@ -417,7 +420,7 @@ function hasEmptyShellPlaceholder(content: AgentToolResult<unknown>["content"]):
 
 // Pi exposes the actual stdout/stderr here, but only passes content and details to renderResult.
 export function markEmptyShellOutput(event: ToolResultEvent) {
-	if (event.parentToolCallId || event.isError || !shellTools.has(event.toolName)) return;
+	if (event.parentToolCallId || event.isError || (event.toolName !== "bash" && event.toolName !== "powershell")) return;
 	if (fields(event.structuredContent).output === "" && hasEmptyShellPlaceholder(event.content)) {
 		return { details: { ...fields(event.details), grokEmptyShellOutput: true } };
 	}
@@ -438,7 +441,7 @@ function scriptHeader(source: string, javascript: boolean): { summary: string; r
 	return { summary: singleLine(match[1]), rest: source.slice(match[0].length) };
 }
 
-function headline(name: string, args: Fields, cwd: string): { text: string; verb: string; path?: string } {
+function headline(name: string, args: Fields, cwd: string, isPartial = false): { text: string; verb: string; path?: string } {
 	const description = singleLine(string(args.description)) || singleLine(string(args.summary));
 	const path = pathLabel(string(args.path) || string(args.file_path), cwd);
 	const note = description ? ` · ${description}` : "";
@@ -467,11 +470,21 @@ function headline(name: string, args: Fields, cwd: string): { text: string; verb
 		}
 		return { text: [search, query, path].filter(Boolean).join(" ") + note, verb: search };
 	}
-	if (shellTools.has(name)) {
+	if (commandShells.has(name)) {
 		const command = string(args.command);
 		const firstLine = command.slice(0, TITLE_CHARS).trimStart().split(/\r?\n/, 1)[0];
 		const summary = description || scriptHeader(command, false).summary || singleLine(firstLine) || "shell command";
-		return { text: summary, verb: "" };
+		if (name === "bg_run") return { text: `Start in background · ${summary}`, verb: "Start in background" };
+		const verb = isPartial ? "Run" : "Ran";
+		return { text: `${verb} ${summary}`, verb };
+	}
+	if (name === "bg_status" || name === "bg_kill") {
+		const id = string(args.id);
+		if (name === "bg_status" && !id) return { text: "List background jobs", verb: "List" };
+		const verb = name === "bg_status" ? "Check" : "Stop";
+		const lines = name === "bg_status" ? number(args.lines) : undefined;
+		const tail = lines === undefined ? "" : ` · last ${lines} ${lines === 1 ? "line" : "lines"}`;
+		return { text: `${verb} background job ${id}`.trimEnd() + tail, verb };
 	}
 	if (name === "codemode") {
 		const summary = description || scriptHeader(string(args.code), true).summary || "Run JavaScript";
@@ -484,13 +497,13 @@ function headline(name: string, args: Fields, cwd: string): { text: string; verb
 
 function buildCallHeader(name: string, args: Fields, theme: Theme, context: Context): HeaderSpan[] {
 	const extra = grokExtra(theme);
-	const info = headline(name, args, context.cwd);
+	const info = headline(name, args, context.cwd, context.isPartial);
 	const time = context.durationMs;
 	const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? `  ·  ${duration(time)}` : "";
 
-	if (shellTools.has(name)) {
-		const verb = context.isPartial ? "Run" : "Ran";
-		const text = singleLine(`${verb} ${info.text}`);
+	const text = singleLine(info.text);
+	const verb = info.verb;
+	if (shellStyleTools.has(name)) {
 		const diamondColor = statusColor(context);
 		return [
 			{ text: context.isPartial ? "◇ " : "◆ ", color: diamondColor },
@@ -501,8 +514,6 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 
 	const isCollapsedMuted = !context.expanded && !context.isPartial && !context.isError && (name === "read" || name === "write");
 	const glyph = context.isPartial ? "◇ " : "◆ ";
-	const text = singleLine(info.text);
-	const verb = info.verb || text.split(" ", 1)[0];
 
 	if (isCollapsedMuted) {
 		return [
@@ -626,11 +637,11 @@ function stripShellSummary(rawCommand: string): string {
 }
 
 function childHeadline(name: string, raw: unknown, cwd: string): ChildHeadline {
-	const isShell = shellTools.has(name);
-	const shell: "bash" | "powershell" | undefined = isShell ? (name === "powershell" ? "powershell" : "bash") : undefined;
+	const shell = commandShells.get(name);
+	const shellVerb = name === "bg_run" ? "Start in background" : "Shell";
 	if (typeof raw === "string" && raw && !raw.trimStart().startsWith("{")) {
-		if (isShell) {
-			return { verb: "Shell", rest: "", shell, command: stripShellSummary(raw) };
+		if (shell) {
+			return { verb: shellVerb, rest: "", shell, command: stripShellSummary(raw) };
 		}
 		return { verb: name, rest: ` · ${singleLine(raw)}` };
 	}
@@ -640,13 +651,12 @@ function childHeadline(name: string, raw: unknown, cwd: string): ChildHeadline {
 		parsed = parseStreamingJson(raw.slice(0, PREVIEW_CHARS));
 	}
 	const argFields = fields(parsed);
-	if (isShell) {
-		return { verb: "Shell", rest: "", shell, command: stripShellSummary(string(argFields.command)) };
+	if (shell) {
+		return { verb: shellVerb, rest: "", shell, command: stripShellSummary(string(argFields.command)) };
 	}
 	const info = headline(name, argFields, cwd);
 	const text = singleLine(info.text);
-	const verb = info.verb || text.split(" ", 1)[0];
-	return { verb, rest: text.slice(verb.length) };
+	return { verb: info.verb, rest: text.slice(info.verb.length) };
 }
 
 function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, cwd: string, background?: ThemeBg): Block[] {
@@ -701,23 +711,25 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, c
 	return blocks;
 }
 
-function usesRail(name: string): boolean {
-	return shellTools.has(name) || name === "codemode";
-}
-
 function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
-	const hasRail = usesRail(name);
+	const shell = commandShells.get(name);
+	const shellStyle = shellStyleTools.has(name);
+	const hasRail = shellStyle || name === "codemode";
 	return {
 		renderShell: "self",
 		renderCall(value: unknown, theme, context: Context) {
 			const args = fields(value);
 			const header = buildCallHeader(name, args, theme, context);
 			const blocks = [block(header.map((s) => s.text).join(""), "toolTitle", { header })];
-			if (shellTools.has(name) && args.command) {
+			if (shell && args.command) {
 				const command = string(args.command);
 				blocks.push(preview(context.expanded ? command : scriptHeader(command, false).rest, "mdCode", context.expanded ? undefined : 2, {
-					rail: statusColor(context), shell: name === "powershell" ? "powershell" : "bash",
+					rail: statusColor(context), shell,
 				}));
+				if (name === "bg_run" && context.expanded) {
+					if (string(args.cwd)) blocks.push(preview(`Working directory · ${args.cwd}`, "muted"));
+					if (string(args.wake_on)) blocks.push(preview(`Wake on · ${args.wake_on}`, "muted"));
+				}
 			} else if (context.expanded) {
 				const code = name === "codemode" ? string(args.code) : string(args.content);
 				if ((name === "codemode" || name === "write") && code) {
@@ -731,20 +743,22 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
 			const framed = fullscreen();
-			const isShell = shellTools.has(name);
 			const color: ThemeColor = context.isError ? "error" : "toolOutput";
-			const background = framed && !context.isError ? "toolPendingBg" : framed && !isShell ? "toolPendingBg" : undefined;
+			const background = framed && !(shellStyle && context.isError) ? "toolPendingBg" : undefined;
 			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background) : [];
 			const hiddenRead = name === "read" && !context.isError && !expanded;
-			const emptyShell = framed && details.grokEmptyShellOutput === true && isShell && hasEmptyShellPlaceholder(result.content);
+			const emptyShell = framed && details.grokEmptyShellOutput === true && shell && hasEmptyShellPlaceholder(result.content);
+			const startedId = name === "bg_run" && !expanded && !isPartial && !context.isError ? string(details.id) : "";
 			const hideOutput = emptyShell || hiddenRead || (name === "codemode" && isPartial);
-			const useHeadTail = isShell && !expanded && !context.isError;
-			const keepEnd = !expanded && !useHeadTail && (isShell || context.isError);
+			const useHeadTail = shellStyle && !expanded && !context.isError;
+			const keepEnd = !expanded && !useHeadTail && (shellStyle || context.isError);
 			let maxChars = expanded ? Infinity : PREVIEW_CHARS;
 			if (hideOutput) maxChars = 0;
 			const output = getText(result.content, name, maxChars, keepEnd, useHeadTail);
 			const diff = name === "edit" ? string(details.diff) : "";
-			if (diff && !context.isError) {
+			if (startedId) {
+				blocks.push(preview(`Started ${singleLine(startedId)}`, color, 1, { rail: statusColor(context), background }));
+			} else if (diff && !context.isError) {
 				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, { diff: true, background }));
 				if (expanded && output.text && output.text !== diff) blocks.push(preview(output.text, color, undefined, { background }));
 			} else if (name === "read" && expanded && !context.isError && !output.images && output.text) {
@@ -752,7 +766,7 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			} else if (output.text.trimEnd()) {
 				const lines = context.isError ? 4 : 5;
 				const style: Pick<Block, "rail" | "background" | "headLines" | "tailLines"> = { background };
-				if (isShell) style.rail = statusColor(context);
+				if (shellStyle) style.rail = statusColor(context);
 				if (useHeadTail) {
 					style.headLines = 2;
 					style.tailLines = 3;
@@ -785,7 +799,7 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 	};
 }
 
-const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "bash", "powershell", "codemode"]);
+const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "codemode", ...shellStyleTools]);
 
 export function resolveToolRenderer(name: string, next: Parameters<ToolRendererResolver>[1], fullscreen = () => true): ToolRenderers | undefined {
 	if (styledPiTools.has(name)) return renderers(name, fullscreen);

@@ -110,6 +110,9 @@ test("only tool output rows fill a panel in both Grok themes", () => {
 		{ name: "ls", args: { path: "." }, railed: false },
 		{ name: "write", args: { path: "sample.txt", content: "file contents" }, railed: false },
 		{ name: "bash", args: { command: "printf output" }, railed: true },
+		{ name: "bg_run", args: { command: "npm test" }, railed: true },
+		{ name: "bg_status", args: { id: "bg1", lines: 3 }, railed: true },
+		{ name: "bg_kill", args: { id: "bg1" }, railed: true },
 		{ name: "powershell", args: { command: "Write-Output output" }, railed: true },
 		{ name: "codemode", args: { code: 'await tools.read({ path: "sample.txt" })' }, railed: true },
 		{ name: "web_search", args: { queries: ["needle"] }, railed: false },
@@ -440,6 +443,60 @@ test("custom interactive renderers are retained and unregistered MCP calls still
 	assertDefaultBackground(expanded);
 });
 
+test("background launches use the shell layout and distinguish starting a job from its output", () => {
+	const args = { command: "# Summary: 后台测试\nnpm test --silent", cwd: "/workspace/test", wake_on: "ready" };
+	const message = "Started bg1; log: /tmp/bg1.log. You will be notified when it exits.";
+	const result = { content: [text(message)], details: { id: "bg1", log: "/tmp/bg1.log" } };
+	for (const fullscreen of [true, false]) {
+		const view = renderer("bg_run", () => fullscreen);
+		const ctx = context({ args, isPartial: true });
+		const prefix = fullscreen ? gutter : "  │ ";
+		const call = view.call(args, testTheme, ctx).render(100);
+		assert.deepEqual(visible(call), [
+			`${fullscreen ? gutter : "  "}◇ Start in background · 后台测试`, `${prefix}$ npm test --silent`,
+		]);
+		assertStyle(call[0], "◇", { fg: testTheme.getFgAnsi("accent") });
+		assertStyle(call[1], "npm", { fg: testTheme.getFgAnsi("syntaxFunction") });
+		const expanded = context({ args, expanded: true });
+		const expandedCall = plain(view.call(args, testTheme, expanded).render(100));
+		for (const detail of ["# Summary: 后台测试", "Working directory · /workspace/test", "Wake on · ready"]) {
+			assert.ok(expandedCall.includes(detail));
+		}
+		const render = (value: Parameters<typeof view.result>[0], expanded: boolean, isError = false) =>
+			visible(view.result(value, { expanded, isPartial: false }, testTheme, context({ args, expanded, isError })).render(100));
+		const gapRows = fullscreen ? [gap] : [];
+		assert.deepEqual(render(result, false), [...gapRows, `${prefix}Started bg1`]);
+		assert.deepEqual(render(result, true), [...gapRows, prefix + message]);
+		assert.deepEqual(render({ content: [text(message)], details: undefined }, false), [...gapRows, prefix + message]);
+		assert.deepEqual(render({ ...result, content: [text("Could not start job")] }, false, true), [...gapRows, `${prefix}Could not start job`]);
+	}
+});
+
+test("background status keeps the job and latest log lines visible and stop names its target", () => {
+	const view = renderer("bg_status");
+	assert.deepEqual(visible(view.call({}, testTheme, context()).render(80)), [`${gutter}◆ List background jobs`]);
+	const args = { id: "bg7", lines: 9 };
+	assert.deepEqual(visible(view.call(args, testTheme, context({ args })).render(80)), [`${gutter}◆ Check background job bg7 · last 9 lines`]);
+	const output = ["bg7 running", ...Array.from({ length: 9 }, (_, index) => `log ${index + 1}`)];
+	const result = { content: [text(output.join("\n"))], details: {} };
+	const collapsed = view.result(result, { expanded: false, isPartial: false }, testTheme, context({ args }));
+	assert.deepEqual(visible(collapsed.render(50)), [gap, ...["bg7 running", "log 1", "… more · ctrl+o", ...output.slice(-3)].map(line => gutter + line)]);
+	const expanded = view.result(result, { expanded: true, isPartial: false }, testTheme, context({ args, expanded: true }));
+	assert.deepEqual(visible(expanded.render(50)), [gap, ...output.map(line => gutter + line)]);
+	const stop = renderer("bg_kill").call({ id: "bg7" }, testTheme, context({ isError: true })).render(50);
+	assert.deepEqual(visible(stop), [`${gutter}◆ Stop background job bg7`]);
+	assertStyle(stop[0], "◆", { fg: testTheme.getFgAnsi("error") });
+});
+
+test("the three background tools override the extension's text-only renderers", () => {
+	const original = { renderCall: renderer("read").call };
+	for (const name of ["bg_run", "bg_status", "bg_kill"]) {
+		const resolved = resolveToolRenderer(name, () => original);
+		assert.notEqual(resolved?.renderCall, original.renderCall);
+		assert.equal(resolved?.renderShell, "self");
+	}
+});
+
 test("shell commands retain their text and syntax styles in Bash and PowerShell", () => {
 	for (const { name, command, tokens } of [
 		{ name: "bash", command: "rg --context 2 'needle.*other' sample.txt | head",
@@ -618,6 +675,7 @@ test("Codemode shell child calls display highlighted commands without summaries"
 				status: "ok",
 				args: '{"command":"# Summary: streaming\\ngit status --short',
 			},
+			{ name: "bg_run", status: "ok", args: { command: "# Summary: background summary\nnpm test" } },
 			{
 				name: "bash",
 				status: "cancelled",
@@ -641,9 +699,11 @@ test("Codemode shell child calls display highlighted commands without summaries"
 			`${prefix}… Shell · Select-String -Context 2 "needle" sample.txt`,
 			`${prefix}✓ Shell`,
 			`${prefix}✓ Shell · git status --short`,
+			`${prefix}✓ Start in background · npm test`,
 			`${prefix}⊘ Shell · git status --short`,
 		]);
-		const [bashRow, pwshRow, summaryOnlyRow, , cancelledRow] = body;
+		const [bashRow, pwshRow, summaryOnlyRow, , backgroundRow, cancelledRow] = body;
+		assertStyle(backgroundRow, "npm", { fg: testTheme.getFgAnsi("syntaxFunction") });
 		assertStyle(bashRow, "Shell", { fg: testTheme.getFgAnsi("toolOutput"), bold: true });
 		assertStyle(bashRow, "rg", { fg: testTheme.getFgAnsi("syntaxFunction"), bold: false });
 		assertStyle(bashRow, "--", { fg: testTheme.getFgAnsi("syntaxOperator") });
