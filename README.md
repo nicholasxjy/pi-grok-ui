@@ -17,6 +17,7 @@ pi install "$PWD"
 pi --tools +codemode
 ```
 
+- 顶部状态栏按顺序显示当前目录、Git 分支和工作区相对 HEAD 的净增删行数，例如 `~/Projects/pi-grok-ui · main +12 −3`。已暂存和未暂存改动合并比较，未跟踪文件不计入。窗口过窄时优先保留目录名。
 - `/grok-theme day` 或 `/grok-theme night` 切换主题。安装整个包后，两套主题也可在 `/settings` 中选择。已配置的 Pi 主题优先。
 - `Ctrl+O`（默认）展开或收起工具输出。全屏模式也可点击工具行。状态栏显示 Pi 当前配置的展开键。
 - `/skill:名称` 在会话中显示为一行 `◆ Skill · 名称`。用工具展开键（默认 `Ctrl+O`）查看技能文件路径和 Markdown 正文，全屏模式也可点击技能行。随技能发送的提问单独显示。
@@ -54,4 +55,4 @@ npm run test:pty
 npm run bench
 ```
 
-PTY 测试需要 Python 3、tmux 和 Pi 1.8.0。可通过 `PI_BIN` 指定 Pi 可执行文件。测试使用隔离目录和本地模拟模型，执行真实的 Pi 工具调用。基准单独测量同宽缓存命中，以及 38 列窗口下的大输出流式更新。 [设计术语和验收范围](./DESIGN.md)
+PTY 测试需要 Python 3、tmux、Git 和 Pi 1.8.0。可通过 `PI_BIN` 指定 Pi 可执行文件。测试使用隔离目录和本地模拟模型，执行真实的 Pi 工具调用。基准单独测量同宽缓存命中，以及 38 列窗口下的大输出流式更新。 [设计术语和验收范围](./DESIGN.md)

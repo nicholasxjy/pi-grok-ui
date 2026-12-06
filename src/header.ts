@@ -1,9 +1,9 @@
 import { open } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { Component, TUI, TuiMainScreenRenderState, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 
@@ -55,9 +55,33 @@ export function aligned(left: string, right: string, width: number): string {
 	return start + " ".repeat(leftWidth - visibleWidth(start)) + end;
 }
 
+export function statusInset(width: number): number {
+	if (width >= 40) return 2;
+	return width >= 12 ? 1 : 0;
+}
+
+interface HeaderLocation {
+	directory: string;
+	branch: string;
+	diff: string;
+}
+
+function formatLocation({ directory, branch, diff }: HeaderLocation, width: number): string {
+	const leaf = basename(directory) || directory;
+	let git = branch ? ` · ${branch}` : "";
+	if (git && diff && visibleWidth(`${leaf}${git} ${diff}`) <= width) git += ` ${diff}`;
+	if (visibleWidth(leaf + git) > width) git = "";
+	const pathWidth = width - visibleWidth(git);
+	if (visibleWidth(directory) <= pathWidth) return directory + git;
+	const shortPath = `…/${leaf}`;
+	const path = visibleWidth(shortPath) <= pathWidth ? shortPath : truncateToWidth(leaf, pathWidth, "…");
+	return path + git;
+}
+
 interface HeaderData {
 	beforeRender?(): void;
-	location(): { branch: string; directory: string };
+	dispose?(): void;
+	location(): HeaderLocation;
 	usage(): string;
 	model(): string;
 	keys(): Pick<KeybindingsManager, "getKeys" | "matches"> | undefined;
@@ -77,6 +101,7 @@ export class SessionHeader implements Component {
 	private hits: Hit[] = [];
 	private cacheKey = "";
 	private rows: string[] = [];
+	private regularLocationRow = "";
 
 	constructor(tui: TUI, theme: Theme, data: HeaderData, welcome: boolean) {
 		this.tui = tui;
@@ -85,7 +110,8 @@ export class SessionHeader implements Component {
 		this.welcome = welcome;
 		this.regularCard = welcome;
 		if (welcome && tui.mode === "fullscreen") {
-			void (loadedNotes ??= releaseNotes()).then(notes => {
+			loadedNotes ??= releaseNotes();
+			void loadedNotes.then(notes => {
 				this.notes = notes;
 				this.invalidate();
 				tui.requestRender();
@@ -146,29 +172,42 @@ export class SessionHeader implements Component {
 
 	invalidate() { this.cacheKey = ""; }
 
+	dispose() { this.data.dispose?.(); }
+
+	canUpdateLocation(): boolean {
+		const { tui } = this;
+		if (tui.mode !== "regular" || !this.regularLocationRow) return true;
+		if (!("captureRenderState" in tui) || typeof tui.captureRenderState !== "function") return false;
+		const frame = tui.captureRenderState() as TuiMainScreenRenderState;
+		const top = Math.max(0, frame.previousViewportTop + frame.previousHeight - tui.terminal.rows);
+		// Rewriting a row above the viewport makes Pi clear the terminal's scrollback.
+		return top === 0 || frame.previousLines.slice(top, top + tui.terminal.rows)
+			.some(line => line.startsWith(this.regularLocationRow));
+	}
+
 	private get title(): string {
 		return this.theme.style("Pi · Grok UI", { fg: "text", bold: true }) + this.theme.fg("muted", `  ${VERSION}`);
 	}
 
-	private renderRegular(width: number, directory: string, model: string) {
-		if (!this.regularCard) {
-			this.rows.push(this.theme.fg("muted", truncateToWidth(directory, width, "…")));
-			return;
-		}
-		if (width < 12) {
-			this.rows.push(truncateToWidth(this.title, width));
+	private renderRegular(width: number, location: HeaderLocation, model: string) {
+		const boxed = this.regularCard && width >= 12;
+		const text = this.theme.fg("muted", formatLocation(location, boxed ? width - 3 : width));
+		if (!boxed) {
+			this.regularLocationRow = text;
+			this.rows.push(text);
 			return;
 		}
 		const inside = width - 2;
 		const edge = this.theme.fg("borderMuted", "│");
 		const row = (s: string) => edge + truncateToWidth(s, inside, "…", true) + edge;
+		this.regularLocationRow = row(` ${text}`);
 		this.rows.push(this.theme.fg("borderMuted", `╭${"─".repeat(inside)}╮`), row(""));
 		for (const logo of SMALL_LOGO) {
 			const offset = Math.floor((inside - visibleWidth(logo)) / 2);
 			this.rows.push(row(" ".repeat(Math.max(0, offset)) + this.theme.fg("muted", logo)));
 		}
-		this.rows.push(row(""), row(" " + this.title), row(" " + this.theme.fg("muted", directory)),
-			row(" Model · " + model), row(" /hotkeys for shortcuts"), row(""),
+		this.rows.push(row(""), row(` ${this.title}`), this.regularLocationRow,
+			row(` Model · ${model}`), row(" /hotkeys for shortcuts"), row(""),
 			this.theme.fg("borderMuted", `╰${"─".repeat(inside)}╯`));
 	}
 
@@ -185,7 +224,7 @@ export class SessionHeader implements Component {
 		return this.theme.bg("selectedBg", content);
 	}
 
-	private renderWide(width: number, height: number, hints: string[], info: string[]) {
+	private renderWide(width: number, height: number, hints: string[]) {
 		const extra = grokExtra(this.theme);
 		const boxWidth = Math.min(width - 6, 120);
 		const boxX = Math.floor((width - boxWidth) / 2);
@@ -201,7 +240,7 @@ export class SessionHeader implements Component {
 		const subtitle = this.theme.fg("muted", this.notes[0] ?? TIPS[0]);
 		const rightPane = [this.title, subtitle, ""];
 		for (let i = 0; i < LOGO.length; i++) {
-			const logo = "  " + this.theme.fg("muted", LOGO[i]) + "   ";
+			const logo = `  ${this.theme.fg("muted", LOGO[i])}   `;
 			if (i < rightPane.length) {
 				this.rows.push(row(logo + truncateToWidth(rightPane[i], menuWidth, "…")));
 			} else {
@@ -216,7 +255,8 @@ export class SessionHeader implements Component {
 		const menuWidth = Math.min(room, 50);
 		const menuX = Math.floor((width - menuWidth) / 2);
 		const pad = " ".repeat(menuX);
-		const logo = height >= 32 ? LOGO : height >= 23 ? SMALL_LOGO : [];
+		let logo: readonly string[] = height >= 23 ? SMALL_LOGO : [];
+		if (height >= 32) logo = LOGO;
 		const showInfo = height >= 26;
 		const spare = height - 10 - logo.length - ACTIONS.length - (showInfo ? info.length + 1 : 0);
 		for (let i = 0; i < Math.floor(spare / 3); i++) this.rows.push("");
@@ -226,15 +266,26 @@ export class SessionHeader implements Component {
 		if (showInfo) this.rows.push("", ...info.map(line => pad + truncateToWidth(line, menuWidth, "…")));
 	}
 
+	private renderLocation(width: number, location: HeaderLocation, usage: string): string {
+		const inset = statusInset(width);
+		const room = width - 2 * inset;
+		const usageWidth = visibleWidth(usage);
+		const directoryWidth = visibleWidth(basename(location.directory) || location.directory);
+		const showUsage = usageWidth > 0 && directoryWidth + usageWidth + 1 <= room;
+		const locationWidth = showUsage ? room - usageWidth - 1 : room;
+		const left = this.theme.fg(this.welcome ? "dim" : "accent", formatLocation(location, locationWidth));
+		return " ".repeat(inset) + aligned(left, showUsage ? this.theme.fg("text", usage) : "", room);
+	}
+
 	render(width: number): string[] {
 		this.data.beforeRender?.();
 		const height = this.tui.terminal.rows;
-		const { branch, directory } = this.data.location();
+		const location = this.data.location();
 		const usage = this.data.usage();
 		const model = this.data.model();
 		const keys = this.data.keys();
 		const hints = ACTIONS.map(action => ("binding" in action && keys?.getKeys(action.binding)[0]) || action.command);
-		const cacheKey = JSON.stringify([width, height, this.welcome, this.selected, branch, directory, usage, model, hints]);
+		const cacheKey = JSON.stringify([width, height, this.welcome, this.selected, location, usage, model, hints]);
 		if (cacheKey === this.cacheKey) return this.rows;
 		this.cacheKey = cacheKey;
 		this.hits = [];
@@ -244,23 +295,18 @@ export class SessionHeader implements Component {
 		this.rendered = true;
 		const theme = this.theme;
 		if (this.tui.mode === "regular") {
-			this.renderRegular(width, [branch, directory].filter(Boolean).join(" "), model);
+			this.renderRegular(width, location, model);
 			return rows;
 		}
-		const inset = width >= 40 ? 2 : width >= 12 ? 1 : 0;
-		const pad = " ".repeat(inset);
-		const room = width - 2 * inset;
-		const prefix = branch ? (this.welcome ? " " : "") + branch + " " : "";
-		const location = theme.fg(this.welcome ? "dim" : "accent", prefix + directory);
 		if (height >= 14) rows.push("");
-		rows.push(pad + aligned(location, this.welcome ? "" : theme.fg("text", usage), room));
+		rows.push(this.renderLocation(width, location, this.welcome ? "" : usage));
 		if (!this.welcome || height < 14 || width < 16) return rows;
 
 		const items = this.notes.length ? this.notes : TIPS;
 		const info = [this.notes.length ? "Changelog" : "Shortcuts", "", ...items.map(item => `• ${item}`)]
 			.map(line => theme.fg("muted", line));
-		if (width >= 90 && height >= 26) this.renderWide(width, height, hints, info);
-		else this.renderStacked(width, height, room, hints, info);
+		if (width >= 90 && height >= 26) this.renderWide(width, height, hints);
+		else this.renderStacked(width, height, width - 2 * statusInset(width), hints, info);
 		return rows;
 	}
 }

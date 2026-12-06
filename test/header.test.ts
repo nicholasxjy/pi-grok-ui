@@ -9,17 +9,18 @@ import { testTheme } from "./fixtures.ts";
 
 function setup(mode: TUI["mode"], theme: Theme = testTheme) {
 	const terminal = { rows: 40 };
+	const location = { branch: "main", directory: "~/资料/界中語", diff: "" };
 	const view = { screen: [] as string[], focused: true, opened: [] as string[] };
 	const keys: Pick<KeybindingsManager, "getKeys" | "matches"> = {
 		getKeys: () => [], matches: (data, binding) => data === "\x1b[B" && binding === "tui.select.down",
 	};
 	const tui = { mode, terminal, requestRender() {}, getScreenLines: () => view.screen } as unknown as TUI;
 	const header = new SessionHeader(tui, theme, {
-		location: () => ({ branch: "main", directory: "~/资料/界中語" }), usage: () => "123 / 16k",
+		location: () => location, usage: () => "123 / 16k",
 		keys: () => keys, model: () => "Some Model", canNavigate: () => view.focused,
 		open: cmd => view.opened.push(cmd),
 	}, true);
-	return { header, terminal, view };
+	return { header, terminal, view, location };
 }
 
 test("welcome layouts fit the available display cells across width and height changes", () => {
@@ -39,11 +40,32 @@ test("welcome layouts fit the available display cells across width and height ch
 test("restored draft suppresses the regular card while a previously drawn card stays in scrollback", () => {
 	const { header } = setup("regular");
 	header.setWelcome(false);
-	assert.match(stripTerminalSequences(header.render(60).join("\n")), /^main ~\/资料\/界中語$/);
-	const fresh = setup("regular").header;
+	assert.equal(stripTerminalSequences(header.render(60).join("\n")), "~/资料/界中語 · main");
+	const { header: fresh, location } = setup("regular");
+	location.directory = "~/Projects/workspace";
+	assert.equal(stripTerminalSequences(fresh.render(9)[0]), "workspace");
 	assert.match(fresh.render(60).join("\n"), /Grok UI/);
 	fresh.setWelcome(false);
 	assert.match(fresh.render(60).join("\n"), /Grok UI/);
+});
+
+test("Git header fits whole fields and keeps the directory name at narrow widths", () => {
+	const { header, location } = setup("fullscreen");
+	location.directory = "~/Projects/超长的工作区名称/界中語";
+	location.diff = "+2 −3";
+	const row = (width: number) => stripTerminalSequences(header.render(width)[1]).trim();
+	assert.equal(row(100), `${location.directory} · main +2 −3`);
+	header.setWelcome(false);
+	assert.match(row(38), /^…\/界中語 · main \+2 −3 +123 \/ 16k$/);
+	assert.match(row(30), /^…\/界中語 · main +123 \/ 16k$/);
+	assert.match(row(20), /^…\/界中語 +123 \/ 16k$/);
+	assert.equal(row(10), "…/界中語");
+	location.branch = "detached";
+	assert.match(row(38), /^…\/界中語 · detached \+2 −3 +123 \/ 16k$/);
+	location.diff = "+9 −7";
+	assert.match(row(38), /\+9 −7/);
+	location.branch = "";
+	assert.match(row(100), new RegExp(`^${location.directory} +123 / 16k$`));
 });
 
 test("hidden or unfocused welcome actions cannot consume keys or open commands", () => {

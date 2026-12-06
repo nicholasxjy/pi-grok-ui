@@ -4,6 +4,7 @@ import { Text } from "@earendil-works/pi-tui";
 import type { TUI } from "@earendil-works/pi-tui";
 import { footer, formatUsage, grokTheme, resolveThemeAlias, themeNames, workspacePath } from "./appearance.ts";
 import { GrokEditor } from "./editor.ts";
+import { watchGitDiff } from "./git-diff.ts";
 import { SessionHeader } from "./header.ts";
 import { type CanvasBackgroundController, canvasBgAnsi, installCanvasBackground } from "./palette.ts";
 import { installStickyPrompt, type StickyPromptController } from "./sticky-prompt.ts";
@@ -36,6 +37,7 @@ export default function grokUI(pi: ExtensionAPI): void {
   let editorKeys: KeybindingsManager | undefined;
   let started: number | undefined;
   let transcript: ThinkingTranscript | undefined;
+  let gitDiff: ReturnType<typeof watchGitDiff> | undefined;
 
   function modelStatus(ctx: ExtensionContext): string {
     const model = ctx.model;
@@ -84,26 +86,57 @@ export default function grokUI(pi: ExtensionAPI): void {
     ctx.ui.setWorkingIndicator({ frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], intervalMs: 80 });
     ctx.ui.setWorkingMessage("Working");
     ctx.ui.setHiddenThinkingLabel("Thought");
-    let footerData: ReadonlyFooterDataProvider | undefined;
-    const directory = workspacePath(ctx.cwd);
+    const location = { directory: workspacePath(ctx.cwd), branch: "", diff: "" };
     const model = () => modelStatus(ctx);
+    let bindGit: ((data: ReadonlyFooterDataProvider) => void) | undefined;
     ctx.ui.setHeader((instance, theme) => {
       transcript?.dispose();
       transcript = new ThinkingTranscript(pi, instance, theme);
       transcript.restore(ctx.sessionManager);
-      header = new SessionHeader(instance, theme, {
+      let branch = "";
+      let unsubscribe: (() => void) | undefined;
+      function showLocation(diff: string) {
+        if (location.branch === branch && location.diff === diff) return;
+        if (!sessionHeader.canUpdateLocation()) return;
+        location.branch = branch;
+        location.diff = diff;
+        instance.requestRender();
+      }
+      const watcher = watchGitDiff(ctx.cwd, () => branch, showLocation);
+      const sessionHeader = new SessionHeader(instance, theme, {
+        dispose: () => {
+          unsubscribe?.();
+          watcher.dispose();
+          if (header === sessionHeader) header = undefined;
+          if (gitDiff === watcher) gitDiff = undefined;
+          bindGit = undefined;
+        },
         beforeRender: () => {
           stickyPrompt?.sync();
           transcript?.prepare(header);
         },
-        location: () => ({ branch: singleLine(footerData?.getGitBranch() ?? ""), directory }),
+        location: () => location,
         usage: () => contextUsage,
         keys: () => editorKeys,
         model,
         canNavigate: () => !!editor?.focused && !editor.getText() && !editor.isShowingAutocomplete(),
         open: command => editor?.onSubmit?.(command),
       }, welcome);
-      return header;
+      header = sessionHeader;
+      gitDiff = watcher;
+      bindGit = data => {
+        unsubscribe?.();
+        function updateBranch() {
+          const next = singleLine(data.getGitBranch() ?? "");
+          if (next === branch) return;
+          branch = next;
+          showLocation("");
+          watcher.refresh();
+        }
+        unsubscribe = data.onBranchChange(updateBranch);
+        updateBranch();
+      };
+      return sessionHeader;
     });
     ctx.ui.setEditorComponent((instance, editorTheme, keybindings) => {
       canvas?.dispose();
@@ -120,7 +153,7 @@ export default function grokUI(pi: ExtensionAPI): void {
       return editor;
     });
     ctx.ui.setFooter((instance, theme, data) => {
-      footerData = data;
+      bindGit?.(data);
       let lastName: string | undefined;
       let queued = false;
       function restorePaletteAfterHostReload() {
@@ -186,6 +219,7 @@ export default function grokUI(pi: ExtensionAPI): void {
   });
   pi.on("agent_settled", (event, ctx) => {
     if (ctx.mode !== "tui") return;
+    gitDiff?.refresh();
     const start = started;
     started = undefined;
     if (start !== undefined) {
@@ -205,6 +239,7 @@ export default function grokUI(pi: ExtensionAPI): void {
     if (ctx.mode === "tui") tui?.requestRender();
   });
   pi.on("session_shutdown", () => {
+    header?.dispose();
     canvas?.dispose();
     canvas = undefined;
     stickyPrompt?.dispose();
@@ -212,7 +247,6 @@ export default function grokUI(pi: ExtensionAPI): void {
     transcript?.dispose();
     transcript = undefined;
     tui = undefined;
-    header = undefined;
     editor = undefined;
     editorKeys = undefined;
     started = undefined;

@@ -57,9 +57,10 @@ STARTUP_ERROR = re.compile(
 class PiTerminal:
     def __init__(
         self, root, pi, tmux, extension, *, mode="fullscreen", package=None,
-        reasoning=False, skill=False, plugin_transcript=False,
+        reasoning=False, skill=False, plugin_transcript=False, workspace_name="workspace",
     ):
         self.root = root
+        self.workspace = root / workspace_name
         self.pi = pi
         self.tmux = [tmux, "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
         self.target = "pty:0.0"
@@ -76,12 +77,11 @@ class PiTerminal:
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
         }
-        workspace = root / "workspace"
         agent = root / "agent"
-        for directory in (workspace, agent, root / "home", root / "sessions"):
+        for directory in (self.workspace, agent, root / "home", root / "sessions"):
             directory.mkdir()
-        (workspace / "sample.txt").write_text("pty-read-output\n", encoding="utf-8")
-        (workspace / "nested.txt").write_text("pty-nested-output\n", encoding="utf-8")
+        (self.workspace / "sample.txt").write_text("pty-read-output\n", encoding="utf-8")
+        (self.workspace / "nested.txt").write_text("pty-nested-output\n", encoding="utf-8")
         self.skill_path = None
         if skill:
             self.skill_path = agent / "skills" / SKILL_NAME / "SKILL.md"
@@ -110,13 +110,13 @@ class PiTerminal:
         if self.package:
             subprocess.run(
                 [self.pi, "--agent-dir", str(self.root / "agent"), "install", str(self.package)],
-                cwd=self.root / "workspace", env=self.env, check=True, capture_output=True, timeout=10,
+                cwd=self.workspace, env=self.env, check=True, capture_output=True, timeout=10,
             )
         else:
             extensions = ["-ne", *extensions]
         self.run(
             "new-session", "-d", "-s", "pty", "-x", str(WIDE), "-y", str(HEIGHT),
-            "-c", str(self.root / "workspace"), ";", "set-option", "remain-on-exit", "on",
+            "-c", str(self.workspace), ";", "set-option", "remain-on-exit", "on",
             ";", "set-option", "-s", "extended-keys", "on",
             ";", "set-option", "-s", "extended-keys-format", "csi-u",
         )
@@ -173,9 +173,11 @@ class PiTerminal:
 
 
 @contextlib.contextmanager
-def terminal(pi, tmux, extension, **options):
+def terminal(pi, tmux, extension, *, prepare=None, **options):
     with tempfile.TemporaryDirectory(prefix="grok-pty-", dir=Path("/tmp").resolve()) as tmp:
         term = PiTerminal(Path(tmp), pi, tmux, extension, **options)
+        if prepare:
+            prepare(term)
         try:
             term.start()
             yield term
@@ -1043,6 +1045,72 @@ def verify_plugin_transcript(pi, tmux):
     print("PASS plugin bodies align with built-in tool output in fullscreen and regular modes", flush=True)
 
 
+def git(term, *args):
+    return subprocess.check_output(
+        ["git", *args], cwd=term.workspace, env=term.env,
+        text=True, stderr=subprocess.PIPE, timeout=10,
+    ).strip()
+
+
+def verify_git_header(pi, tmux):
+    def prepare(term):
+        git(term, "init", "--quiet", "--initial-branch=main")
+        git(term, "add", "sample.txt", "nested.txt")
+        git(term, "-c", "user.name=PTY Fixture", "-c", "user.email=pty@example.test",
+            "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "initial")
+
+    workspace_name = "项目工作区"
+    with terminal(pi, tmux, EXTENSION, prepare=prepare, workspace_name=workspace_name) as term:
+        def location(screen):
+            lines = screen.splitlines()
+            return lines[1].strip() if len(lines) > 1 else ""
+
+        def has_location(suffix):
+            return lambda screen: f"/{workspace_name} · {suffix}" in location(screen)
+
+        screen = term.wait("current directory before Git branch", has_location("main"))
+        assert location(screen).endswith(f"/{workspace_name} · main"), screen
+        sample = term.workspace / "sample.txt"
+        sample.write_text("stage 1\nstage 2\nstage 3\n", encoding="utf-8")
+        git(term, "add", "sample.txt")
+        term.wait("staged-only diff in the welcome header", has_location("main +3 −1"))
+
+        term.type("PTY draft")
+        term.wait("active draft", lambda s: has_prompt(s, WIDE, "PTY draft"))
+        (term.workspace / "untracked.txt").write_text("not staged\n" * 19, encoding="utf-8")
+        (term.workspace / "nested.txt").write_text("", encoding="utf-8")
+        sample.write_text("worktree 1\nworktree 2\n", encoding="utf-8")
+        term.wait("external edit shows the net diff without untracked lines or double counting", has_location("main +2 −2"))
+        git(term, "switch", "--quiet", "-c", "测试")
+        term.wait("external branch switch with diff", has_location("测试 +2 −2"))
+        term.resize(NARROW)
+        term.wait("CJK workspace and branch survive a narrow viewport",
+                  lambda s: f"…/{workspace_name} · 测试 +2 −2" in location(s))
+        term.resize(WIDE)
+        git(term, "switch", "--quiet", "--detach")
+        term.wait("detached HEAD with diff", has_location("detached +2 −2"))
+        git(term, "restore", "--source=HEAD", "--staged", "--worktree", "--", "sample.txt", "nested.txt")
+        term.wait("untracked-only directory has no line changes",
+                  lambda s: has_location("detached")(s) and "+2 −2" not in location(s))
+
+    with terminal(pi, tmux, EXTENSION, mode="regular", prepare=prepare) as term:
+        sample = term.workspace / "sample.txt"
+        sample.write_text("regular mode edit\n", encoding="utf-8")
+        visible_status = "/workspace · main +1 −1"
+        term.wait("regular card displays Git changes", lambda s: visible_status in s)
+        term.type("!printf 'scroll row %s\\n' $(seq 1 80)")
+        term.key("Enter")
+        term.wait("regular shell output", lambda s: "scroll row 80" in s)
+        term.key("C-o")
+        term.wait("regular header scrolls out of view", lambda s: "scroll row 80" in s and visible_status not in s)
+        sample.write_text("regular mode edit\nsecond line\n", encoding="utf-8")
+        # Allow a background refresh while the card is part of terminal history.
+        time.sleep(1.3)
+        history = term.run("capture-pane", "-p", "-S", "-", "-t", term.target)
+        assert visible_status in history and "/workspace · main +2 −1" not in history, history
+    print("PASS Git header order, net diff, external edit, branch switch, CJK path, detached HEAD and regular scrollback", flush=True)
+
+
 def executable(name):
     path = shutil.which(name)
     if path is None:
@@ -1052,7 +1120,9 @@ def executable(name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plugin-transcript", action="store_true", help="Run only the plugin transcript scenario")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--plugin-transcript", action="store_true", help="Run only the plugin transcript scenario")
+    options.add_argument("--git-header", action="store_true", help="Run only the Git header scenario")
     args = parser.parse_args()
     pi = executable(os.environ.get("PI_BIN", "pi"))
     tmux = executable("tmux")
@@ -1061,9 +1131,13 @@ def main():
         raise SystemExit(f"These tests require Pi 1.8.0, found {version}")
     if not EXTENSION.is_file():
         raise SystemExit(f"Extension entrypoint is missing: {EXTENSION}")
+    if args.git_header:
+        verify_git_header(pi, tmux)
+        return
     verify_plugin_transcript(pi, tmux)
     if args.plugin_transcript:
         return
+    verify_git_header(pi, tmux)
     with terminal(pi, tmux, EXTENSION) as term:
         verify_welcome(term)
         verify(term)

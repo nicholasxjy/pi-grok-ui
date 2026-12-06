@@ -8,7 +8,7 @@ import day from "../themes/grok-ui-day.json" with { type: "json" };
 import night from "../themes/grok-ui-night.json" with { type: "json" };
 import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
-import { aligned } from "./header.ts";
+import { aligned, statusInset } from "./header.ts";
 
 export const themeNames = [night.name, day.name];
 
@@ -76,12 +76,10 @@ interface FooterState {
 	syncPalette(): void;
 }
 
-export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider, state: FooterState): Component & { dispose(): void } {
-	const dispose = data.onBranchChange(() => tui.requestRender());
+export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider, state: FooterState): Component {
 	let lastKey = "";
 	let lines: string[] = [];
 	return {
-		dispose,
 		invalidate() { lastKey = ""; },
 		render(width) {
 			state.syncPalette();
@@ -108,7 +106,7 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 				lines = [theme.fg("muted", truncateToWidth(details, width))];
 				return lines;
 			}
-			const inset = width >= 40 ? 2 : width >= 12 ? 1 : 0;
+			const inset = statusInset(width);
 			const room = width - 2 * inset;
 			const extra = grokExtra(theme);
 			let right = "";
