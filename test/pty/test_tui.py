@@ -19,6 +19,7 @@ WIDE = 100
 NARROW = 38
 HEIGHT = 40
 MODEL = "PTY Model · pty-fixture"
+REASONING_MODEL = "PTY Reasoning(xhigh) · pty-fixture"
 MODEL_OPTION = "pty-model [pty-fixture]"
 WELCOME_OPTIONS = ("Resume session", "Select model", "Changelog", "Quit")
 SHORTCUTS = ("Enter:send", "Shift+Enter:newline", "Ctrl+O:tools", "/hotkeys:shortcuts")
@@ -129,7 +130,7 @@ class PiTerminal:
             self.pi, *extensions, "-e", str(HERE / "provider.mjs"),
             "-e", "builtin:codemode", "--tools", tools,
             "--model", "pty-fixture/pty-reasoning" if self.reasoning else "pty-fixture/pty-model",
-            "--thinking", "low" if self.reasoning else "off",
+            "--thinking", "xhigh" if self.reasoning else "off",
             "--agent-dir", str(self.root / "agent"), "--session-dir", str(self.root / "sessions"),
             "--name", SESSION_NAME, "--offline", "--no-approve", "--no-mcp",
             *([] if self.skill_path else ["--no-skills"]),
@@ -742,7 +743,8 @@ def verify_skill(term):
 
 
 def verify_reasoning(term):
-    wait_for_welcome(term)
+    screen = wait_for_welcome(term)
+    assert any("╰" in row and REASONING_MODEL in row for row in screen.splitlines()), screen
     term.type(REASONING_PROMPT)
     term.key("Enter")
     screen = term.wait("thinking header before the first text delta", lambda s: LIVE_THOUGHT in s)
@@ -915,7 +917,9 @@ def verify_reasoning(term):
 
 
 def verify_regular_reasoning(term):
-    term.wait("regular reasoning composer", lambda screen: "PTY Reasoning" in screen)
+    term.wait("thinking level beside the model name in the regular footer", lambda screen: (
+        screen.rstrip().rpartition("\n")[2].lstrip().startswith(REASONING_MODEL + " · ")
+    ))
     term.type(REASONING_PROMPT)
     term.key("Enter")
     term.wait("regular thinking starts", lambda screen: LIVE_THOUGHT in screen)

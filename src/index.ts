@@ -41,8 +41,8 @@ export default function grokUI(pi: ExtensionAPI): void {
     const model = ctx.model;
     if (!model) return "No model";
     const thinking = pi.getThinkingLevel();
-    const name = singleLine(`${model.name || model.id} · ${model.provider}`);
-    return thinking === "off" ? name : `${name} (${thinking})`;
+    const suffix = thinking === "off" ? "" : `(${thinking})`;
+    return singleLine(`${model.name || model.id}${suffix} · ${model.provider}`);
   }
 
   function refreshContext(ctx: ExtensionContext): void {

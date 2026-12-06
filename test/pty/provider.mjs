@@ -140,7 +140,7 @@ export default function (pi) {
     api: "pty-fixture-api",
     models: [
       { id: "pty-model", name: "PTY Model", reasoning: false },
-      { id: "pty-reasoning", name: "PTY Reasoning", reasoning: true },
+      { id: "pty-reasoning", name: "PTY Reasoning", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
     ].map((model) => ({
       ...model,
       input: ["text"],
