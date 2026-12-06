@@ -110,6 +110,10 @@ test("only tool output rows fill a panel in both Grok themes", () => {
 		{ name: "ls", args: { path: "." }, railed: false },
 		{ name: "write", args: { path: "sample.txt", content: "file contents" }, railed: false },
 		{ name: "bash", args: { command: "printf output" }, railed: true },
+		{ name: "Agent", args: { subagent_type: "tester", description: "Verify output" }, railed: true },
+		{ name: "SubagentWorkflow", args: { name: "verify" }, railed: true },
+		{ name: "get_subagent_result", args: { agent_id: "tester" }, railed: true },
+		{ name: "steer_subagent", args: { agent_id: "tester", message: "Check the logs" }, railed: true },
 		{ name: "bg_run", args: { command: "npm test" }, railed: true },
 		{ name: "bg_status", args: { id: "bg1", lines: 3 }, railed: true },
 		{ name: "bg_kill", args: { id: "bg1" }, railed: true },
@@ -441,6 +445,80 @@ test("custom interactive renderers are retained and unregistered MCP calls still
 	const expanded = mcp.call(args, testTheme, context({ expanded: true })).render(60);
 	assert.match(plain(expanded), /"query": "example"/);
 	assertDefaultBackground(expanded);
+});
+
+test("agent calls identify the task and target, and expand the original multiline input", () => {
+	const prompt = "Inspect the change.\nVerify under both themes.";
+	const args = { subagent_type: "tester", name: "qa", description: "验证显示", prompt };
+	const cases = [
+		["Agent", args, "Agent · tester / qa · 验证显示"],
+		["Agent", { ...args, resume: "a1" }, "Resume agent · a1 · 验证显示"],
+		["Agent", { ...args, schedule: "+10m" }, "Schedule agent · tester / qa · 验证显示"],
+		["get_subagent_result", { agent_id: "qa", verbose: true }, "Get agent result · qa"],
+		["steer_subagent", { agent_id: "qa", message: "Check narrow widths" }, "Steer agent · qa · Check narrow widths"],
+		["SubagentWorkflow", { name: "audit" }, "Agent workflow · audit"],
+		["SubagentWorkflow", { scriptPath: "flows/test.js", resumeFromRunId: "wf_123456" }, "Agent workflow · flows/test.js · wf_123456"],
+	] as const;
+	for (const fullscreen of [true, false]) {
+		for (const [name, input, title] of cases) {
+			const { call } = renderer(name, () => fullscreen);
+			const row = call(input, testTheme, context({ isPartial: true })).render(100);
+			assert.deepEqual(visible(row), [`${fullscreen ? gutter : "  "}◇ ${title}`]);
+			assertStyle(row[0], "◇", { fg: testTheme.getFgAnsi("accent") });
+		}
+		const expanded = renderer("Agent", () => fullscreen).call(args, testTheme, context({ expanded: true })).render(80);
+		const bodyPrefix = fullscreen ? gutter : "  │ ";
+		assert.ok(visible(expanded).includes(bodyPrefix + "Verify under both themes."));
+		assert.ok(plain(expanded).includes('"name": "qa"'));
+	}
+	const code = renderer("codemode").result({ content: [], details: {
+		calls: [{ name: "Agent", args: JSON.stringify(args), status: "running" }],
+	} }, { expanded: false, isPartial: true }, testTheme, context({ isPartial: true })).render(90);
+	assert.match(plain(code), /… Agent · tester \/ qa · 验证显示/);
+});
+
+test("stored agent results distinguish dispatch, completion and failure, with raw text on expansion", () => {
+	const view = renderer("Agent");
+	const render = (details: Record<string, unknown>, content: string, expanded = false, isError = false) =>
+		view.result({ details, content: [text(content)] }, { expanded, isPartial: false }, testTheme, context({ expanded, isError })).render(100);
+	const details = { status: "background", agentId: "a1", modelName: "local" };
+	assert.deepEqual(visible(render(details, "Diagnostics path /tmp/log")), [gap, `${gutter}Background agent · a1 · local`]);
+	assert.match(plain(render(details, "Diagnostics path /tmp/log", true)), /Diagnostics path \/tmp\/log/);
+	assert.match(plain(render({ status: "completed" }, "Final answer")), /Completed\n.*Final answer/);
+	assert.match(plain(render({ status: "aborted" }, "Partial answer")), /Aborted at turn limit\n.*Partial answer/);
+	const error = render({ status: "error", error: "Timeout" }, "Partial answer");
+	assert.match(plain(error), /Failed · Timeout\n.*Partial answer/);
+	assertStyle(error[1], "┃", { fg: testTheme.getFgAnsi("error") });
+	assert.deepEqual(visible(render({}, "Validation failed", false, true)), [gap, `${gutter}Validation failed`]);
+	assert.deepEqual(visible(render({ status: "future" }, "Saved result")), [gap, `${gutter}Saved result`]);
+});
+
+test("live agent activity and workflow trees redraw within the shared result panel", () => {
+	for (const [name, details] of [["Agent", { status: "running" }], ["SubagentWorkflow", { taskId: "wf_123456" }]] as const) {
+		let activity = "准备中";
+		let previous: unknown;
+		let invalidations = 0;
+		const native = { invalidate() {}, render: () => [activity + "\x1b]52;c;hidden\x07"] };
+		const resolved = resolveToolRenderer(name, () => ({ renderResult: (_result, _options, _theme, ctx) => {
+			assert.equal(ctx.lastComponent, previous);
+			previous = native;
+			ctx.invalidate();
+			return native;
+		} }));
+		assert.equal(resolved?.renderShell, "self");
+		const render = resolved!.renderResult!;
+		const result = { content: [text("Launch message")], details };
+		const options = { expanded: false, isPartial: name === "Agent" };
+		const ctx = context({ ...options, invalidate() { invalidations++; } });
+		const first = render(result, options, testTheme, ctx);
+		assert.deepEqual(visible(first.render(60)), [gap, gutter + activity]);
+		activity = "└─ updated";
+		const next = render(result, options, testTheme, { ...ctx, lastComponent: first });
+		assert.deepEqual(visible(next.render(60)), [gap, gutter + activity]);
+		assert.ok(!next.render(60).join("").includes("hidden"));
+		assert.ok(next.render(5).every(line => visibleWidth(line) <= 5));
+		assert.equal(invalidations, 2);
+	}
 });
 
 test("background launches use the shell layout and distinguish starting a job from its output", () => {

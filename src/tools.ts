@@ -37,6 +37,7 @@ type Block = {
 	rail?: ThemeColor;
 	background?: ThemeBg;
 	diff?: boolean;
+	component?: Component;
 	numbered?: boolean;
 	header?: readonly HeaderSpan[];
 	shell?: "bash" | "powershell";
@@ -248,6 +249,9 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 		const fit = stripTerminalSequences(truncateToWidth(text, room));
 		return paintPanelLine(rail, theme.fg(color, fit), visibleWidth(fit), room, theme, background);
 	}
+	if (row.component) {
+		return row.component.render(room).map(line => formatLine(terminalText(line).replace(/\n/g, " ").trimEnd(), row.color, row.background));
+	}
 	if (row.shell) {
 		const wrapped = drawCommand(row.text, row.shell, theme, room);
 		for (const line of wrapped.slice(0, limit)) rendered.push(rail + truncateToWidth(line, room) + "\x1b[39m");
@@ -326,7 +330,7 @@ class ToolRows implements Component {
 	): this {
 		const sameBlocks = this.blocks.length === blocks.length && blocks.every((value, index) => {
 			const old = this.blocks[index];
-			return value.text === old.text && value.lines === old.lines &&
+			return !value.component && !old.component && value.text === old.text && value.lines === old.lines &&
 				value.headLines === old.headLines && value.tailLines === old.tailLines &&
 				value.color === old.color && value.rail === old.rail &&
 				value.background === old.background && value.diff === old.diff &&
@@ -350,6 +354,11 @@ class ToolRows implements Component {
 
 	invalidate(): void {
 		this.width = undefined;
+		for (const row of this.blocks) row.component?.invalidate();
+	}
+
+	get childComponent(): Component | undefined {
+		return this.blocks[0]?.component;
 	}
 
 	render(width: number): string[] {
@@ -395,10 +404,11 @@ function rows(
 	fullscreen: boolean,
 	hasRail: boolean,
 	separateResult = false,
+	frameColor = statusColor(context),
 ): Component {
 	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
 	const key = context.keyText("app.tools.expand");
-	const frame = fullscreen && hasRail ? statusColor(context) : undefined;
+	const frame = fullscreen && hasRail ? frameColor : undefined;
 	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", frame, fullscreen, separateResult);
 }
 
@@ -412,7 +422,11 @@ const queryActions = new Map([
 const commandShells = new Map<string, "bash" | "powershell">([
 	["bash", "bash"], ["powershell", "powershell"], ["bg_run", "bash"],
 ]);
-const shellStyleTools = new Set([...commandShells.keys(), "bg_status", "bg_kill"]);
+const agentActions = new Map([
+	["Agent", "Agent"], ["SubagentWorkflow", "Agent workflow"],
+	["get_subagent_result", "Get agent result"], ["steer_subagent", "Steer agent"],
+]);
+const executionTools = new Set([...commandShells.keys(), "bg_status", "bg_kill", ...agentActions.keys()]);
 
 function hasEmptyShellPlaceholder(content: AgentToolResult<unknown>["content"]): boolean {
 	return content.length === 1 && content[0].type === "text" && content[0].text === "(no output)";
@@ -445,6 +459,22 @@ function headline(name: string, args: Fields, cwd: string, isPartial = false): {
 	const description = singleLine(string(args.description)) || singleLine(string(args.summary));
 	const path = pathLabel(string(args.path) || string(args.file_path), cwd);
 	const note = description ? ` · ${description}` : "";
+	const agentAction = agentActions.get(name);
+	if (agentAction) {
+		let verb = agentAction;
+		let subjects: string[];
+		if (name === "Agent") {
+			if (args.resume) verb = "Resume agent";
+			else if (args.schedule) verb = "Schedule agent";
+			const target = string(args.resume) || [string(args.subagent_type), string(args.name)].filter(Boolean).join(" / ");
+			subjects = [target, description || singleLine(string(args.prompt))];
+		} else if (name === "SubagentWorkflow") {
+			subjects = [string(args.scriptPath) || string(args.name), string(args.resumeFromRunId)];
+		} else {
+			subjects = [string(args.agent_id), name === "steer_subagent" ? singleLine(string(args.message)) : ""];
+		}
+		return { verb, text: [verb, ...subjects].filter(Boolean).join(" · ") };
+	}
 	const action = fileActions.get(name);
 	if (action) {
 		const range = name === "read" ? number(args.offset) : undefined;
@@ -503,7 +533,7 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 
 	const text = singleLine(info.text);
 	const verb = info.verb;
-	if (shellStyleTools.has(name)) {
+	if (executionTools.has(name)) {
 		const diamondColor = statusColor(context);
 		return [
 			{ text: context.isPartial ? "◇ " : "◆ ", color: diamondColor },
@@ -619,6 +649,27 @@ function readOutput(raw: string, args: Fields, details: Fields, background?: The
 	return blocks;
 }
 
+const agentStatuses = new Map<string, readonly [string, ThemeColor]>([
+	["queued", ["Queued", "muted"]], ["running", ["Running", "accent"]], ["background", ["Background agent", "accent"]],
+	["completed", ["Completed", "success"]], ["steered", ["Wrapped up at turn limit", "warning"]],
+	["aborted", ["Aborted at turn limit", "warning"]], ["stopped", ["Stopped", "muted"]], ["error", ["Failed", "error"]],
+]);
+
+function agentStatusBlock(details: Fields, expanded: boolean): Block | undefined {
+	const status = string(details.status);
+	const outcome = agentStatuses.get(status);
+	if (!outcome) return undefined;
+	const subject = status === "error" ? details.error : status === "running" ? details.activity : details.agentId;
+	const parts = [outcome[0], string(subject), string(details.modelName)];
+	if (expanded) {
+		if (Array.isArray(details.tags)) parts.push(...details.tags.filter(tag => typeof tag === "string"));
+		const turns = number(details.turnCount);
+		const limit = number(details.maxTurns);
+		if (turns !== undefined) parts.push(`${turns}${limit === undefined ? "" : `/${limit}`} turns`);
+	}
+	return preview(parts.map(singleLine).filter(Boolean).join(" · "), outcome[1], expanded ? undefined : 2);
+}
+
 const CALL_STATUS: ReadonlyMap<string, readonly [string, ThemeColor]> = new Map([
 	["running", ["…", "accent"]], ["error", ["×", "error"]],
 	["cancelled", ["⊘", "dim"]], ["ok", ["✓", "toolOutput"]],
@@ -711,10 +762,10 @@ function codemodeCalls(details: Fields, expanded: boolean, isPartial: boolean, c
 	return blocks;
 }
 
-function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
+function renderers(name: string, fullscreen: () => boolean, nativeResult?: ToolRenderers["renderResult"]): ToolRenderers {
 	const shell = commandShells.get(name);
-	const shellStyle = shellStyleTools.has(name);
-	const hasRail = shellStyle || name === "codemode";
+	const executionStyle = executionTools.has(name);
+	const hasRail = executionStyle || name === "codemode";
 	return {
 		renderShell: "self",
 		renderCall(value: unknown, theme, context: Context) {
@@ -730,6 +781,11 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 					if (string(args.cwd)) blocks.push(preview(`Working directory · ${args.cwd}`, "muted"));
 					if (string(args.wake_on)) blocks.push(preview(`Wake on · ${args.wake_on}`, "muted"));
 				}
+			} else if (context.expanded && agentActions.has(name)) {
+				const { prompt, message, script, ...options } = args;
+				const body = string(prompt) || string(message) || string(script);
+				if (body) blocks.push(preview(body, script ? "mdCode" : "toolOutput"));
+				if (Object.keys(options).length) blocks.push(preview(JSON.stringify(options, null, 2), "muted"));
 			} else if (context.expanded) {
 				const code = name === "codemode" ? string(args.code) : string(args.content);
 				if ((name === "codemode" || name === "write") && code) {
@@ -743,15 +799,26 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
 			const framed = fullscreen();
-			const color: ThemeColor = context.isError ? "error" : "toolOutput";
-			const background = framed && !(shellStyle && context.isError) ? "toolPendingBg" : undefined;
+			const status = name === "Agent" ? string(details.status) : "";
+			const failed = context.isError || status === "error";
+			const color: ThemeColor = failed ? "error" : "toolOutput";
+			const background = framed && !(executionStyle && failed) ? "toolPendingBg" : undefined;
+			// Only the provider can draw its live workflow tree and foreground handoff hint.
+			if (nativeResult && !failed && (status === "running" || (name === "SubagentWorkflow" && string(details.taskId)))) {
+				const lastComponent = context.lastComponent instanceof ToolRows ? context.lastComponent.childComponent : undefined;
+				const component = nativeResult(result, { expanded, isPartial }, theme, { ...context, lastComponent });
+				return rows(theme, context, [block("", color, { component, rail: statusColor(context), background })], framed, hasRail, true);
+			}
 			const blocks = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background) : [];
+			const summary = name === "Agent" && !context.isError ? agentStatusBlock(details, expanded) : undefined;
+			if (summary) blocks.push(summary);
 			const hiddenRead = name === "read" && !context.isError && !expanded;
 			const emptyShell = framed && details.grokEmptyShellOutput === true && shell && hasEmptyShellPlaceholder(result.content);
 			const startedId = name === "bg_run" && !expanded && !isPartial && !context.isError ? string(details.id) : "";
-			const hideOutput = emptyShell || hiddenRead || (name === "codemode" && isPartial);
-			const useHeadTail = shellStyle && !expanded && !context.isError;
-			const keepEnd = !expanded && !useHeadTail && (shellStyle || context.isError);
+			const compactLaunch = status === "background" && string(details.agentId) && !expanded && !isPartial && !failed;
+			const hideOutput = compactLaunch || emptyShell || hiddenRead || (name === "codemode" && isPartial);
+			const useHeadTail = executionStyle && !expanded && !failed;
+			const keepEnd = !expanded && !useHeadTail && (executionStyle || failed);
 			let maxChars = expanded ? Infinity : PREVIEW_CHARS;
 			if (hideOutput) maxChars = 0;
 			const output = getText(result.content, name, maxChars, keepEnd, useHeadTail);
@@ -764,9 +831,9 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			} else if (name === "read" && expanded && !context.isError && !output.images && output.text) {
 				blocks.push(...readOutput(output.text, fields(context.args), details, background));
 			} else if (output.text.trimEnd()) {
-				const lines = context.isError ? 4 : 5;
+				const lines = failed ? 4 : 5;
 				const style: Pick<Block, "rail" | "background" | "headLines" | "tailLines"> = { background };
-				if (shellStyle) style.rail = statusColor(context);
+				if (executionStyle) style.rail = failed ? "error" : statusColor(context);
 				if (useHeadTail) {
 					style.headLines = 2;
 					style.tailLines = 3;
@@ -794,14 +861,15 @@ function renderers(name: string, fullscreen: () => boolean): ToolRenderers {
 			if (fields(details.truncation).truncated) {
 				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
-			return rows(theme, context, blocks, framed, hasRail, true);
+			return rows(theme, context, blocks, framed, hasRail, true, summary?.color ?? statusColor(context));
 		},
 	};
 }
 
-const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "codemode", ...shellStyleTools]);
+const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "codemode", ...executionTools]);
 
 export function resolveToolRenderer(name: string, next: Parameters<ToolRendererResolver>[1], fullscreen = () => true): ToolRenderers | undefined {
+	if (name === "Agent" || name === "SubagentWorkflow") return renderers(name, fullscreen, next()?.renderResult);
 	if (styledPiTools.has(name)) return renderers(name, fullscreen);
 	const existing = next();
 	// A third-party renderer can have its own interactive controls, beyond drawing text.
