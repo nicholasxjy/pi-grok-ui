@@ -1,60 +1,63 @@
 # pi-grok-ui
 
-将 Grok Build 的终端交互用于 Pi。全屏欢迎页支持方向键和鼠标；开始输入后，画面切换到会话，命令补全显示在输入框上方，模型与提供商显示在下边框。
+A Grok Build-style terminal UI for Pi. Fullscreen mode adds a welcome menu, a Git status bar, and a sticky prompt you can click to jump back to your question. Regular mode keeps the conversation in terminal scrollback. Both modes show expandable tool calls, skills, and thinking blocks.
 
-## 使用
+## Install from Git
 
-需要 Pi 1.8.0 或同一主版本的更新版本，以及 Node.js 22.19 或更高版本。先从仓库目录试用。
-
-```sh
-pi -e ./src/index.ts --tui-mode fullscreen --tools +codemode
-```
-
-在本机安装整个包，Pi 会自动加载扩展和两套主题。
+Requires Git, Node.js 22.19.0 or later, and Pi `>=1.8.0 <2`. Install the extension and both themes, then launch Pi.
 
 ```sh
-pi install "$PWD"
-pi --tools +codemode
+pi install git:github.com/nicholasxjy/pi-grok-ui
+pi
 ```
 
-- 全屏模式在终端第一行固定显示顶部状态栏，依次列出当前目录、Git 分支和工作区相对 HEAD 的净增删行数，例如 `~/Projects/pi-grok-ui · main +12 −3`。已暂存和未暂存改动合并比较，未跟踪文件不计入。窗口过窄时优先保留目录名。
-- `/grok-theme day` 或 `/grok-theme night` 切换主题。安装整个包后，两套主题也可在 `/settings` 中选择。已配置的 Pi 主题优先。
-- `Ctrl+O`（默认）展开或收起工具输出。全屏模式也可点击工具行。状态栏显示 Pi 当前配置的展开键。
-- `/skill:名称` 在会话中显示为一行 `◆ Skill · 名称`。用工具展开键（默认 `Ctrl+O`）查看技能文件路径和 Markdown 正文，全屏模式也可点击技能行。随技能发送的提问单独显示。
-- `/model`、`/settings`、`/hotkeys`、`/new`、`/resume` 和 `/tree` 使用 Pi 原生界面和操作方式。
-- 全屏滚动经过用户提示词时，当前提示词会吸附在顶部状态栏下方（多行提示词保留 2 行并显示 `(+N lines)`），点击顶部提示词可跳回原文位置。
-- 全屏欢迎页可用 ↑、↓ 选择恢复会话、模型、更新日志或退出，按 Enter 执行。输入第一个字符即进入会话，`/new` 重新显示欢迎页。宽屏并排显示标志、Pi 更新摘要和菜单，小窗口把空间优先留给输入。Pi 的 `quietStartup` 设置控制欢迎页下方的扩展加载清单。
-- 输入 `/` 展开命令列表。横线右端显示候选总数，↑、↓ 切换选项，Tab 补全，Enter 确认，Esc 收起。页脚按窗口宽度显示当前绑定的发送、换行、工具展开等快捷键。
-- `--tui-mode regular` 参考 Grok 的 `--minimal`。启动卡片进入终端滚动历史，草稿使用无边框提示符，页脚显示模型和上下文用量。
+- **Project only.** Run `pi install -l git:github.com/nicholasxjy/pi-grok-ui` in the project root. Pi loads the package once you trust the project.
+- **Local checkout.** Run `pi -e ./src/index.ts` to try it once or `pi install "$PWD"` to install it.
+- **Manage.** Check the installation with `pi list`. Update with `pi update git:github.com/nicholasxjy/pi-grok-ui`.
 
-## 思考与回答
+## Configuration
 
-全屏和普通模式收到模型的思考内容时，`◆ Thinking…` 下方实时显示最近三行，长内容在顶部用 `…` 提示。输入框上方的动画显示已用时间。思考结束时，思考块自动收成一行，例如 `◆ Thought for 0.1s`。耗时以秒为单位，保留一位小数。恢复会话会显示当时记录的耗时，旧会话缺少计时时显示 `◆ Thought`。
+Merge the fields you want into `~/.pi/agent/settings.json` (user) or `.pi/settings.json` (trusted project). `pi install` writes the `packages` entry. The other fields below select the day theme and add Codemode to your existing tools.
 
-Pi 的 `Ctrl+T`（默认）切换思考正文的可见性。如果只看到 `◆ Thinking…`，可按此键切换到 `Thinking blocks: visible`。Pi 会记住这个选择。
-
-全屏模式下，点击思考块可以展开或收起全文，点选后也可用 ← 收起、→ 展开。两种模式下，输入框为空时可用 `Ctrl+E` 切换最近一次点选的思考块，未点选时切换最后一个。用户为 `Ctrl+E` 配置的 Pi 快捷键优先。
-
-全屏下，只有工具的实际输出使用面板底色，编辑差异沿用红绿行底色。思考、回答、工具标题、命令和耗时行沿用终端背景。
-
-## 工具记录
-
-每个执行步骤的标题概括动作和对象，例如 `Read src/index.ts · lines 1–40`。Shell 和 Codemode 支持用当前对话的语言说明本步目的：命令开头的 `# Summary: 检查工作区状态`、脚本开头的 `// Summary: 核对依赖版本` 都会成为标题。Codemode 使用 `// @options:` 时，把摘要放在下一行。展开步骤可以核对原始命令、脚本和已记录的子调用参数。旧会话也会按保存的参数生成子步骤摘要。
-
-全屏工具记录左侧的状态竖线贯穿整次调用。Shell 的 `◆ Ran` 摘要下紧接 `$` 命令行，命令和路径、选项、引号字符串及管道符分别着色。有输出时，命令下空一行，再显示**工具输出区**（tool output）。Shell 输出区显示标准输出和标准错误的合并文本，底色从正文列开始。成功且没有输出的命令只显示摘要和命令本身。
-
-文件读取默认显示文件名和请求的范围，展开后按实际偏移显示行号。搜索显示查询和范围，编辑用带符号的差异行显示增删。Shell 保留失败状态和截断提示。Codemode 单独展示脚本、嵌套调用、状态、耗时和输出。内置工具、扩展和 MCP 工具共用 Grok UI 的标题、状态和输出布局。插件的自定义调用和结果组件在公共布局内保留内容和交互。新增工具自动使用同一套布局。卸载插件后，恢复会话时仍可展开查看已保存的调用参数和原始结果。Pi 按扩展加载顺序运行解析器，Grok UI 需要排在会提前结束解析的扩展之前。
-
-插件通过 Pi 的公开扩展接口呈现 UI。Grok Build 的工作区 Dashboard、账户、权限模式和语音属于 Grok 自身的功能。参考画面采自本机 Grok Build 1.0.104。 [Grok Build](https://github.com/xai-org/grok-build)
-
-## 开发与验证
-
-```sh
-npm ci
-npm run check
-npm test
-npm run test:pty
-npm run bench
+```json
+{
+  "packages": ["git:github.com/nicholasxjy/pi-grok-ui"],
+  "theme": "grok-ui-day",
+  "defaultTools": ["+codemode"]
+}
 ```
 
-PTY 测试需要 Python 3、tmux、Git 和 Pi 1.8.0。可通过 `PI_BIN` 指定 Pi 可执行文件。测试使用隔离目录和本地模拟模型，执行真实的 Pi 工具调用。基准单独测量同宽缓存命中，以及 38 列窗口下的大输出流式更新。 [设计术语和验收范围](./DESIGN.md)
+| Pi setting | Values and effect |
+| --- | --- |
+| `theme` | `grok-ui-day`, `grok-ui-night`, or another Pi theme. Leave unset to match the terminal's light or dark appearance at startup. |
+| `tuiMode` | `fullscreen` (default) or `regular`. For one launch, use `pi --tui-mode regular`. |
+| `quietStartup` | `false` (default) shows loaded resources below the welcome screen. `true` or `"header"` hides the list. |
+| `hideThinkingBlock` | `false` (default) previews the last three lines during reasoning. `true` hides the body. Finished blocks collapse to a duration when available. |
+| `editorPaddingX` / `outputPad` | Horizontal padding in cells. The editor accepts `0`–`3` (default `0`), the transcript `0` or `1` (default `1`). |
+| `autocompleteMaxVisible` | `3`–`20` (Pi default `5`). The slash menu shows up to eight entries at the default and caps custom limits at eight. |
+| `defaultTools` | `"+codemode"` adds nested tool calls. For one launch, use `pi --tools +codemode`. |
+| `defaultProvider` / `defaultModel` / `defaultThinkingLevel` | Set the startup provider, model, and reasoning level shown in the editor or footer. `/model` opens Pi's model picker. |
+
+Use `/grok-theme` to open the picker or `/grok-theme day` to switch directly. All accepted arguments are listed below. Both themes also appear in `/settings`.
+
+- **Day** — `day`, `grokday`, `grok-day`, `light`, `grok-ui-day`
+- **Night** — `night`, `groknight`, `grok-night`, `dark`, `grok-ui-night`
+
+Use `/reload` after editing settings or keybindings. Pi also controls scrolling, terminal colors, and image display. [Full Pi settings reference](https://docs.pi.dev/latest/settings)
+
+## Controls
+
+| Action | Default controls |
+| --- | --- |
+| Navigate the welcome or `/` menu | ↑ / ↓ to select, Enter to confirm, Esc to clear the selection. Tab completes a command. `/new` reopens the welcome screen. |
+| Send or insert a newline | Enter to send, Shift+Enter or Ctrl+J for a newline. |
+| Expand tools or `/skill:name` | Ctrl+O (`app.tools.expand`), or click a row in fullscreen. |
+| Inspect thinking | Ctrl+T (`app.thinking.toggle`) toggles visibility. With an empty editor, Ctrl+E toggles the selected or latest block unless you rebound that key. In fullscreen, click a block, then use ← / → to collapse or expand it. |
+
+`/hotkeys` lists active bindings. To add a second expansion key, merge `{"app.tools.expand": ["ctrl+o", "ctrl+shift+o"]}` into `~/.pi/agent/keybindings.json`. [Pi keybindings reference](https://docs.pi.dev/latest/keybindings)
+
+The Git bar shows the branch and net lines added or removed across staged and unstaged changes to tracked files, relative to `HEAD`. Tool rows show commands, diffs, errors, and nested calls. Title a shell command with a leading `# Summary: ...` or a Codemode script with `// Summary: ...` (after `// @options:` if present). Load `pi-grok-ui` before extensions whose tool renderers stop the resolver chain.
+
+## Development
+
+Run `npm ci`, `npm run check`, and `npm test`. The offline TUI suite (`npm run test:pty`) requires Python 3, tmux, Git, and Pi 1.8.0. Override the executable with `PI_BIN` or the extension entry point with `GROK_EXTENSION`. `npm run bench` measures cached redraws and narrow-window streaming. [Design and acceptance criteria (Chinese)](./DESIGN.md)
