@@ -193,23 +193,21 @@ export default function grokUI(pi: ExtensionAPI): void {
   });
   pi.on("message_update", (event, ctx) => {
     if (ctx.mode !== "tui" || event.message.role !== "assistant" || !transcript) return;
-    const update = event.assistantMessageEvent;
-    const wasThinking = transcript.thinking;
-    if (update.type === "thinking_start" || update.type === "thinking_delta" || update.type === "thinking_end") {
-      transcript.updateMessage(event.message, update.contentIndex, update.type === "thinking_end");
-    } else transcript.updateMessage(event.message);
-    if (wasThinking !== transcript.thinking) {
-      ctx.ui.setWorkingMessage(transcript.thinking ? "Thinking…" : "Working");
-      editor?.setThinkingSince(transcript.thinkingSince);
+    const previousStart = transcript.thinkingSince;
+    transcript.updateMessage(event.message, event.assistantMessageEvent);
+    const start = transcript.thinkingSince;
+    if (start !== previousStart) {
+      ctx.ui.setWorkingMessage(start === undefined ? "Working" : "Thinking…");
+      editor?.setThinkingSince(start);
     }
   });
   pi.on("message_end", (event, ctx) => {
     if (ctx.mode !== "tui" || event.message.role !== "assistant" || !transcript) return;
-    if (transcript.thinking) {
+    if (transcript.thinkingSince !== undefined) {
       ctx.ui.setWorkingMessage("Working");
       editor?.setThinkingSince();
     }
-    transcript.updateMessage(event.message, undefined, true);
+    transcript.updateMessage(event.message, "message_end");
   });
   pi.on("turn_end", (event, ctx) => {
     if (ctx.mode === "tui" && event.message.role === "assistant") transcript?.save(event.message, event.messageEntryId);

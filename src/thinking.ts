@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { AssistantMessageComponent, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, type DefaultTextStyle, foregroundAnsi, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -31,7 +31,7 @@ const OSC133_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 type Durations = Record<number, number>;
 
 // Pi groups consecutive thinking chunks into a single interactive region.
-function* thinkingRuns(message: AssistantMessage, times?: Durations) {
+function* thinkingRuns(message: AssistantMessage, times?: Durations, starts?: ReadonlyMap<number, number>) {
 	let visibleBlocks = 0;
 	for (let i = 0; i < message.content.length;) {
 		const content = message.content[i];
@@ -43,14 +43,16 @@ function* thinkingRuns(message: AssistantMessage, times?: Durations) {
 		const start = i;
 		let ms: number | undefined;
 		let hasText = false;
+		let active = false;
 		for (; i < message.content.length; i++) {
 			const part = message.content[i];
 			if (part.type !== "thinking") break;
 			hasText ||= Boolean(part.thinking.trim());
+			active ||= starts?.has(i) === true;
 			const time = times?.[i];
 			if (typeof time === "number" && Number.isFinite(time) && time >= 0) ms = (ms ?? 0) + time;
 		}
-		yield { start, end: i, hasText, ms, visibleBlocks };
+		yield { active, hasText, ms, start, visibleBlocks };
 		if (hasText) visibleBlocks++;
 	}
 }
@@ -539,7 +541,7 @@ function styleAssistantMarkdown(
 export class ThinkingTranscript {
 	private durations = new WeakMap<AssistantMessage, Durations>();
 	private current: Durations = {};
-	private timer?: { index: number; start: number };
+	private readonly thinkingStarts = new Map<number, number>();
 	private currentMessage?: AssistantMessage;
 	private chat?: Container;
 	private mounted = new Map<Component, () => void>();
@@ -559,20 +561,29 @@ export class ThinkingTranscript {
 		this.theme = theme;
 	}
 
-	startMessage() { this.current = {}; this.currentMessage = undefined; this.timer = undefined; }
+	startMessage() { this.current = {}; this.currentMessage = undefined; this.thinkingStarts.clear(); }
 
-	updateMessage(message: AssistantMessage, index?: number, end = false) {
-		this.currentMessage = message;
-		this.durations.set(message, this.current);
-		if (this.timer && (index !== this.timer.index || end)) {
-			this.current[this.timer.index] = Math.round(performance.now() - this.timer.start);
-			this.timer = undefined;
-		}
-		if (!end && index !== undefined && !this.timer) this.timer = { index, start: performance.now() };
+	private finishThinking(index: number) {
+		const start = this.thinkingStarts.get(index);
+		if (start === undefined) return;
+		this.current[index] = Math.round(performance.now() - start);
+		this.thinkingStarts.delete(index);
 	}
 
-	get thinkingSince() { return this.timer?.start; }
-	get thinking() { return this.timer !== undefined; }
+	updateMessage(message: AssistantMessage, event: AssistantMessageEvent | "message_end") {
+		this.currentMessage = message;
+		this.durations.set(message, this.current);
+		if (event === "message_end") {
+			// An interrupted stream may never emit the matching thinking_end.
+			for (const index of this.thinkingStarts.keys()) this.finishThinking(index);
+		} else if (event.type === "thinking_end") {
+			this.finishThinking(event.contentIndex);
+		} else if (event.type === "thinking_start" || event.type === "thinking_delta") {
+			if (!this.thinkingStarts.has(event.contentIndex)) this.thinkingStarts.set(event.contentIndex, performance.now());
+		}
+	}
+
+	get thinkingSince() { return this.thinkingStarts.values().next().value; }
 
 	save(message: AssistantMessage, id: string) {
 		const ms = this.durations.get(message);
@@ -749,11 +760,10 @@ export class ThinkingTranscript {
 			const fullscreen = this.tui.mode === "fullscreen";
 			const slots = content.children.flatMap((child, index) => child instanceof MouseRegion || child instanceof Markdown ? [index] : []);
 			const thinkingObjects = new Set<Component>();
-			const activeIndex = message === this.currentMessage ? this.timer?.index : undefined;
+			const starts = message === this.currentMessage ? this.thinkingStarts : undefined;
 			let inserted = 0;
-			for (const run of thinkingRuns(message, this.durations.get(message))) {
-				const active = activeIndex !== undefined && activeIndex >= run.start && activeIndex < run.end;
-				if (!run.hasText && !active && run.ms === undefined) continue;
+			for (const run of thinkingRuns(message, this.durations.get(message), starts)) {
+				if (!run.hasText && !run.active && run.ms === undefined) continue;
 				const nativeSlot = slots[run.visibleBlocks];
 				if (run.hasText && nativeSlot === undefined) continue;
 				const body = run.hasText ? content.children[nativeSlot + inserted] : undefined;
@@ -770,7 +780,7 @@ export class ThinkingTranscript {
 				}
 				const block = blocks.get(run.start) ?? new ThinkingBlock(this.theme, this.tui, () => hidden);
 				blocks.set(run.start, block);
-				block.update(body, pad, active, run.ms);
+				block.update(body, pad, run.active, run.ms);
 				if (!body) {
 					// Pi omits empty thinking runs. Keep their measured duration in transcript order.
 					const afterPrevious = (slots[run.visibleBlocks - 1] ?? -1) + 1 + inserted;

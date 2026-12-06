@@ -111,11 +111,18 @@ async function streamReasoning(stream, message, last, userText, signal) {
       push("thinking_delta", 0, { delta });
     }
 
+    const answer = { type: "text", text: "" };
+    function startAnswer() {
+      message.content.push(answer);
+      push("text_start", 1);
+    }
     if (first) {
       await waitForGate("start-preview", signal);
       appendThinking(reasoningStart);
       await waitForGate("continue-preview", signal);
       appendThinking(` ${reasoningMiddle}`);
+      // A provider may open another output item before closing the reasoning item.
+      startAnswer();
       await waitForGate("finish-preview", signal);
       appendThinking(` ${reasoningTail}`);
       await waitForGate("finish-thinking", signal);
@@ -127,10 +134,7 @@ async function streamReasoning(stream, message, last, userText, signal) {
     }
     push("thinking_end", 0, { content: thinking.thinking });
     if (first) await waitForGate("start-answer", signal);
-
-    const answer = { type: "text", text: "" };
-    message.content.push(answer);
-    push("text_start", 1);
+    else startAnswer();
     answer.text = first ? "reasoning-answer-start" : "reasoning-answer-finished";
     push("text_delta", 1, { delta: answer.text });
     if (first) {
