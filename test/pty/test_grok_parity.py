@@ -358,16 +358,21 @@ def assert_cells(cells, *, fg=None, bg=None, bold=None, dim=None, underline=None
             assert ("underline" in attrs) == underline, f"{label}[{idx}] {ch!r} attrs={attrs} underline!={underline}"
 
 
+def assert_topbar(term: MiniTerm, theme_name: str, *, welcome=False):
+    ref = GROK_REF[theme_name]
+    _, column, path_cells = term.find_span("/workspace", row=0)
+    assert column >= 2
+    assert term.line_text(0).strip().endswith("/workspace"), term.text()
+    assert sum("/workspace" in row for row in term.lines()) == 1, term.text()
+    assert_cells(term.grid[0], bg=ref["bg_base"], label="topbar background")
+    assert_cells(path_cells, fg=ref["dim" if welcome else "accent"], label="topbar path")
+
+
 def assert_welcome_and_slash(term: MiniTerm, theme_name: str):
     ref = GROK_REF[theme_name]
     bg = ref["bg_base"]
 
-    # Blank row and margin cells carry exact bg_base
-    assert_cells(term.grid[0], bg=bg, label="top blank row")
-    # Welcome path uses dim
-    r_path, c_path, path_cells = term.find_span("/workspace", row=1)
-    assert c_path >= 2
-    assert_cells(path_cells, fg=ref["dim"], bg=bg, label="welcome path")
+    assert_topbar(term, theme_name, welcome=True)
     # Welcome card border & side-by-side 11-row structure
     r_top = term.find_row("╭───")
     r_bot = term.find_row("╰───")
@@ -422,11 +427,7 @@ def verify_tools_and_slash(pi_bin: str):
         def check_transcript(theme_name: str):
             ref = GROK_REF[theme_name]
             bg = ref["bg_base"]
-            # Active header path & usage
-            _, _, p_cells = s.term.find_span("/workspace", row=1)
-            assert_cells(p_cells, fg=ref["accent"], bg=bg, label=f"{theme_name} session path")
-            _, _, u_cells = s.term.find_span("2 / 16.4k", row=1)
-            assert_cells(u_cells, fg=ref["text"], bg=bg, label=f"{theme_name} session usage")
+            assert_topbar(s.term, theme_name)
             # User message band (2-col bg_base margin + bg_light band + accent chevron)
             r_user, c_user, u_chev = s.term.find_span("❯ PTY exercise")
             assert c_user == 5, f"user chevron col={c_user}"
@@ -526,42 +527,42 @@ def verify_sticky_prompt(pi_bin: str):
     with PiPtySession(pi_bin) as s:
         s.wait("sticky welcome", lambda t: "Resume session" in t.text())
 
-        # Turn 1: long reply forces auto-scroll past prompt 1 -> sticky header pinned at rows 0..2
+        # A long reply pins the sticky band below the fixed topbar.
         s.send(b"PTY sticky one\r")
         s.wait("sticky one finished", lambda t: "sticky-one-line-55" in t.text())
 
-        def assert_sticky_band(theme_name: str, row1_text: str, *, row2_text: str | None = None, row2_suffix: str | None = None):
+        def assert_sticky_band(theme_name: str, prompt: str, *, continuation: str | None = None, suffix: str | None = None):
             ref = GROK_REF[theme_name]
             bg = ref["bg_base"]
             band_bg = ref["bg_light"]
-            # Top vpad row (row 0)
-            assert_cells(s.term.grid[0][:2], bg=bg, label=f"{theme_name} sticky top margin")
-            assert_cells(s.term.grid[0][2:98], bg=band_bg, label=f"{theme_name} sticky top vpad")
-            # Content row 1: ❯ + prompt text
-            r1, c1, chev_cells = s.term.find_span(f"❯ {row1_text}", row=1)
-            assert r1 == 1 and c1 == 5, f"sticky row1 col={c1}"
-            assert_cells(s.term.grid[1][:2], bg=bg, label=f"{theme_name} sticky row1 outer margin")
-            assert_cells(s.term.grid[1][2:5], bg=band_bg, label=f"{theme_name} sticky row1 inner pad")
-            assert_cells(chev_cells[:1], fg=ref["accent"], bg=band_bg, label=f"{theme_name} sticky chevron")
-            assert_cells(chev_cells[2:], fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky text")
-            if row2_text is not None:
-                _, c2, r2_cells = s.term.find_span(row2_text, row=2)
-                assert c2 == 5, f"sticky row2 col={c2}"
-                assert_cells(r2_cells, fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky row2 text")
-                if row2_suffix is not None:
-                    _, _, suf_cells = s.term.find_span(row2_suffix, row=2)
-                    assert_cells(suf_cells, fg=ref["muted"], bg=band_bg, label=f"{theme_name} sticky row2 suffix")
-                bot = 3
-            else:
-                bot = 2
-            assert_cells(s.term.grid[bot][:2], bg=bg, label=f"{theme_name} sticky bottom margin")
-            assert_cells(s.term.grid[bot][2:98], bg=band_bg, label=f"{theme_name} sticky bottom vpad")
+            assert_topbar(s.term, theme_name)
+            assert_cells(s.term.grid[1][:2], bg=bg, label=f"{theme_name} sticky top margin")
+            assert_cells(s.term.grid[1][2:98], bg=band_bg, label=f"{theme_name} sticky top padding")
+            _, col, prompt_cells = s.term.find_span(f"❯ {prompt}", row=2)
+            assert col == 5, f"sticky prompt col={col}"
+            assert_cells(s.term.grid[2][:2], bg=bg, label=f"{theme_name} sticky outer margin")
+            assert_cells(s.term.grid[2][2:5], bg=band_bg, label=f"{theme_name} sticky inner padding")
+            assert_cells(prompt_cells[:1], fg=ref["accent"], bg=band_bg, label=f"{theme_name} sticky chevron")
+            assert_cells(prompt_cells[2:], fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky text")
+            bottom = 3
+            if continuation is not None:
+                _, col, cells = s.term.find_span(continuation, row=3)
+                assert col == 5, f"sticky continuation col={col}"
+                assert_cells(cells, fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky continuation")
+                if suffix is not None:
+                    _, _, cells = s.term.find_span(suffix, row=3)
+                    assert_cells(cells, fg=ref["muted"], bg=band_bg, label=f"{theme_name} sticky suffix")
+                bottom += 1
+            assert_cells(s.term.grid[bottom][:2], bg=bg, label=f"{theme_name} sticky bottom margin")
+            assert_cells(s.term.grid[bottom][2:98], bg=band_bg, label=f"{theme_name} sticky bottom padding")
 
         assert_sticky_band("night", "PTY sticky one")
 
-        # Click sticky header at (x=10, y=1) -> 1-based SGR (11, 2) -> jumps back to prompt 1
-        s.send(b"\x1b[<0;11;2M\x1b[<0;11;2m")
+        # SGR row 3 clicks the pinned prompt and jumps to the start of the turn.
+        s.send(b"\x1b[<0;11;3M\x1b[<0;11;3m")
         s.wait("jumped to prompt one", lambda t: "sticky-one-line-01" in t.text() and "sticky-one-line-55" not in t.text())
+        assert_topbar(s.term, "night")
+
         # Prompt 1 must appear once without sticky duplication
         prompt_rows = [r for r, line in enumerate(s.term.lines()) if "❯ PTY sticky one" in line]
         assert len(prompt_rows) == 1, f"Expected single prompt row after jump, got {prompt_rows}:\n{s.term.text()}"
@@ -570,6 +571,7 @@ def verify_sticky_prompt(pi_bin: str):
         r_jump, c_jump, _ = s.term.find_span("Jump to latest message")
         s.send(f"\x1b[<0;{c_jump + 1};{r_jump + 1}M\x1b[<0;{c_jump + 1};{r_jump + 1}m".encode("ascii"))
         s.wait("returned to bottom", lambda t: "sticky-one-line-55" in t.text())
+        assert_sticky_band("night", "PTY sticky one")
 
         # Turn 2: prompt 2 becomes active sticky header
         s.send(b"PTY sticky two")
@@ -590,7 +592,7 @@ def verify_sticky_prompt(pi_bin: str):
         s.wait("multiline sticky typed", lambda t: "line-four" in t.text())
         s.send(b"\r")
         s.wait("sticky multi finished", lambda t: "sticky-multi-line-55" in t.text())
-        assert_sticky_band("day", "PTY sticky multi", row2_text="line-two", row2_suffix="(+2 lines)")
+        assert_sticky_band("day", "PTY sticky multi", continuation="line-two", suffix="(+2 lines)")
 
 
 def main():

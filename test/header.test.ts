@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { ProcessTerminal, stripTerminalSequences, Text, TuiAltScreen, visibleWidth, VStack } from "@earendil-works/pi-tui";
 import type { TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { grokTheme } from "../src/appearance.ts";
-import { SessionHeader } from "../src/header.ts";
+import { installTopbar, SessionHeader } from "../src/header.ts";
 import { testTheme } from "./fixtures.ts";
 
 function setup(mode: TUI["mode"], theme: Theme = testTheme) {
@@ -16,7 +16,7 @@ function setup(mode: TUI["mode"], theme: Theme = testTheme) {
 	};
 	const tui = { mode, terminal, requestRender() {}, getScreenLines: () => view.screen } as unknown as TUI;
 	const header = new SessionHeader(tui, theme, {
-		location: () => location, usage: () => "123 / 16k",
+		location: () => location,
 		keys: () => keys, model: () => "Some Model", canNavigate: () => view.focused,
 		open: cmd => view.opened.push(cmd),
 	}, true);
@@ -31,7 +31,10 @@ test("welcome layouts fit the available display cells across width and height ch
 			for (const width of [1, 6, 12, 16, 22, 38, 89, 90, 100, 200]) {
 				const rows = header.render(width);
 				assert.ok(rows.every(row => visibleWidth(row) <= width), `${mode} at ${width}×${height}`);
-				if (mode === "fullscreen") assert.ok(rows.length <= height - 5);
+				if (mode === "fullscreen") {
+					assert.ok(rows.length <= height - 5);
+					assert.ok(visibleWidth(header.renderTopbar(width)) <= width, `topbar at ${width}×${height}`);
+				}
 			}
 		}
 	}
@@ -49,23 +52,51 @@ test("restored draft suppresses the regular card while a previously drawn card s
 	assert.match(fresh.render(60).join("\n"), /Grok UI/);
 });
 
-test("Git header fits whole fields and keeps the directory name at narrow widths", () => {
+test("fullscreen topbar shows only the directory and whole Git fields that fit", () => {
 	const { header, location } = setup("fullscreen");
 	location.directory = "~/Projects/超长的工作区名称/界中語";
 	location.diff = "+2 −3";
-	const row = (width: number) => stripTerminalSequences(header.render(width)[1]).trim();
+	const row = (width: number) => stripTerminalSequences(header.renderTopbar(width)).trim();
+	const welcome = header.render(100).map(stripTerminalSequences).join("\n");
+	assert.match(welcome, /Resume session/);
+	assert.ok(!welcome.includes(location.directory));
 	assert.equal(row(100), `${location.directory} · main +2 −3`);
 	header.setWelcome(false);
-	assert.match(row(38), /^…\/界中語 · main \+2 −3 +123 \/ 16k$/);
-	assert.match(row(30), /^…\/界中語 · main +123 \/ 16k$/);
-	assert.match(row(20), /^…\/界中語 +123 \/ 16k$/);
-	assert.equal(row(10), "…/界中語");
+	assert.deepEqual(header.render(100), []);
+	assert.equal(row(100), `${location.directory} · main +2 −3`);
+	assert.equal(row(25), "…/界中語 · main +2 −3");
+	assert.equal(row(19), "…/界中語 · main");
+	assert.equal(row(12), "…/界中語");
+	assert.equal(row(7), "界中語");
 	location.branch = "detached";
-	assert.match(row(38), /^…\/界中語 · detached \+2 −3 +123 \/ 16k$/);
+	assert.equal(row(33), "…/界中語 · detached +2 −3");
 	location.diff = "+9 −7";
-	assert.match(row(38), /\+9 −7/);
+	assert.equal(row(33), "…/界中語 · detached +9 −7");
 	location.branch = "";
-	assert.match(row(100), new RegExp(`^${location.directory} +123 / 16k$`));
+	assert.equal(row(100), location.directory);
+});
+
+test("topbar preserves unrestricted host output and detaches from nested layouts", () => {
+	class TestRenderer extends TuiAltScreen {
+		get root() { return this.getMountedRoots()[0]; }
+	}
+	const tui = new TestRenderer(new ProcessTerminal(), false);
+	const { header } = setup("fullscreen");
+	const host = new VStack([new Text("host output", 0, 0)]);
+	tui.setLayoutRoot(host);
+	const topbar = installTopbar(tui, header);
+	const lines = () => tui.render(80).map(line => stripTerminalSequences(line).trim());
+	assert.deepEqual(lines(), ["~/资料/界中語 · main", "host output"]);
+
+	const outer = new VStack([tui.root]);
+	tui.setLayoutRoot(outer);
+	topbar.sync();
+	assert.equal(tui.root, outer);
+	assert.deepEqual(lines(), ["~/资料/界中語 · main", "host output"]);
+
+	topbar.dispose();
+	assert.equal(tui.root, outer);
+	assert.deepEqual(lines(), ["host output"]);
 });
 
 test("hidden or unfocused welcome actions cannot consume keys or open commands", () => {
@@ -74,7 +105,7 @@ test("hidden or unfocused welcome actions cannot consume keys or open commands",
 	const { header, view } = setup("fullscreen", theme);
 	const rows = header.render(100);
 	assert.equal(header.handleWelcomeInput("\x1b[B"), false);
-	view.screen = rows;
+	view.screen = [header.renderTopbar(100), ...rows];
 	assert.equal(header.handleWelcomeInput("\x1b[B"), true);
 	const selected = header.render(100).map(stripTerminalSequences);
 	assert.ok(selected.some(row => row.includes("❯ Resume session")));
@@ -85,6 +116,9 @@ test("hidden or unfocused welcome actions cannot consume keys or open commands",
 	assert.equal(header.handleMouse(click), undefined);
 	assert.deepEqual(view.opened, []);
 	assert.ok(header.isWelcome);
+	view.focused = true;
+	assert.deepEqual(header.handleMouse(click), { handled: true, render: true });
+	assert.deepEqual(view.opened, ["/changelog"]);
 });
 
 test("wide welcome card matches Grok 1.0.104 side-by-side layout and header/menu colors", () => {
@@ -100,8 +134,7 @@ test("wide welcome card matches Grok 1.0.104 side-by-side layout and header/menu
 		const bottom = plain.findIndex((line) => line.includes("╰"));
 		assert.equal(bottom - top, 10);
 		assert.ok(welcomeRows[top].includes(borderHex));
-		// Welcome top bar path is dim
-		assert.ok(welcomeRows[1].includes(dimHex));
+		assert.ok(header.renderTopbar(100).includes(dimHex));
 		// Actions share lines with the right side of the Braille logo
 		const resumeRow = plain.findIndex((line) => line.includes("Resume session"));
 		assert.ok(resumeRow > top && resumeRow < bottom);
@@ -109,10 +142,7 @@ test("wide welcome card matches Grok 1.0.104 side-by-side layout and header/menu
 		assert.ok(welcomeRows[resumeRow].includes(`${textHex}\x1b[1mResume session`));
 		assert.ok(welcomeRows[resumeRow].includes(`${accentHex}\x1b[1m/resume`));
 
-		// Active session top bar path is accent and usage is text
 		header.setWelcome(false);
-		const sessionRows = header.render(100);
-		assert.ok(sessionRows[1].includes(accentHex));
-		assert.ok(sessionRows[1].includes(`${textHex}123 / 16k`));
+		assert.ok(header.renderTopbar(100).includes(accentHex));
 	}
 });

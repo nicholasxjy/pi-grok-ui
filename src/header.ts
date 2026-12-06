@@ -2,8 +2,8 @@ import { open } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Component, TUI, TuiMainScreenRenderState, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Container, isViewportTUI, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
+import type { Component, TUI, TuiMainScreenRenderState, TuiMouseEvent, ViewportTUI } from "@earendil-works/pi-tui";
 import { fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 
@@ -80,9 +80,9 @@ function formatLocation({ directory, branch, diff }: HeaderLocation, width: numb
 
 interface HeaderData {
 	beforeRender?(): void;
+	onInvalidate?(): void;
 	dispose?(): void;
 	location(): HeaderLocation;
-	usage(): string;
 	model(): string;
 	keys(): Pick<KeybindingsManager, "getKeys" | "matches"> | undefined;
 	canNavigate(): boolean;
@@ -170,7 +170,10 @@ export class SessionHeader implements Component {
 		return { handled: true, render: true };
 	}
 
-	invalidate() { this.cacheKey = ""; }
+	invalidate() {
+		this.cacheKey = "";
+		this.data.onInvalidate?.();
+	}
 
 	dispose() { this.data.dispose?.(); }
 
@@ -266,26 +269,21 @@ export class SessionHeader implements Component {
 		if (showInfo) this.rows.push("", ...info.map(line => pad + truncateToWidth(line, menuWidth, "…")));
 	}
 
-	private renderLocation(width: number, location: HeaderLocation, usage: string): string {
+	renderTopbar(width: number): string {
+		if (width < 1) return "";
 		const inset = statusInset(width);
-		const room = width - 2 * inset;
-		const usageWidth = visibleWidth(usage);
-		const directoryWidth = visibleWidth(basename(location.directory) || location.directory);
-		const showUsage = usageWidth > 0 && directoryWidth + usageWidth + 1 <= room;
-		const locationWidth = showUsage ? room - usageWidth - 1 : room;
-		const left = this.theme.fg(this.welcome ? "dim" : "accent", formatLocation(location, locationWidth));
-		return " ".repeat(inset) + aligned(left, showUsage ? this.theme.fg("text", usage) : "", room);
+		const location = formatLocation(this.data.location(), width - 2 * inset);
+		return " ".repeat(inset) + this.theme.fg(this.welcome ? "dim" : "accent", location);
 	}
 
 	render(width: number): string[] {
 		this.data.beforeRender?.();
 		const height = this.tui.terminal.rows;
-		const location = this.data.location();
-		const usage = this.data.usage();
+		const location = this.tui.mode === "regular" ? this.data.location() : undefined;
 		const model = this.data.model();
 		const keys = this.data.keys();
 		const hints = ACTIONS.map(action => ("binding" in action && keys?.getKeys(action.binding)[0]) || action.command);
-		const cacheKey = JSON.stringify([width, height, this.welcome, this.selected, location, usage, model, hints]);
+		const cacheKey = JSON.stringify([width, height, this.welcome, this.selected, location, model, hints]);
 		if (cacheKey === this.cacheKey) return this.rows;
 		this.cacheKey = cacheKey;
 		this.hits = [];
@@ -294,12 +292,10 @@ export class SessionHeader implements Component {
 		if (width < 1) return rows;
 		this.rendered = true;
 		const theme = this.theme;
-		if (this.tui.mode === "regular") {
+		if (location) {
 			this.renderRegular(width, location, model);
 			return rows;
 		}
-		if (height >= 14) rows.push("");
-		rows.push(this.renderLocation(width, location, this.welcome ? "" : usage));
 		if (!this.welcome || height < 14 || width < 16) return rows;
 
 		const items = this.notes.length ? this.notes : TIPS;
@@ -309,4 +305,56 @@ export class SessionHeader implements Component {
 		else this.renderStacked(width, height, width - 2 * statusInset(width), hints, info);
 		return rows;
 	}
+}
+
+function mountedRoot(tui: ViewportTUI): Component | undefined {
+	// Pi exposes a layout setter. The fullscreen renderer's mounted roots identify the host layout.
+	const roots = (tui as ViewportTUI & { getMountedRoots?(): readonly Component[] }).getMountedRoots?.();
+	return roots?.length === 1 ? roots[0] : undefined;
+}
+
+function containsLayout(root: Component, layout: VStack): boolean {
+	return root === layout || (root instanceof Container && root.children.some(child => containsLayout(child, layout)));
+}
+
+class TopbarLayout extends VStack {
+	// Pi also renders without a viewport height for debug output and terminal handoff.
+	override render(width: number): string[] {
+		return this.children.flatMap(child => child.render(width));
+	}
+}
+
+export function installTopbar(tui: TUI, header: SessionHeader) {
+	const row: Component = { render: width => [header.renderTopbar(width)], invalidate() {} };
+	let layout: { host: Component; fixed: VStack } | undefined;
+	let disposed = false;
+
+	function sync() {
+		if (disposed || !isViewportTUI(tui)) return;
+		const host = mountedRoot(tui);
+		if (!host || (layout && containsLayout(host, layout.fixed))) return;
+		if (host !== layout?.host) {
+			layout?.fixed.removeChild(row);
+			const fixed = new TopbarLayout([
+				{ component: row, basis: 1, shrink: 0 },
+				{ component: host, basis: 0, grow: 1 },
+			]);
+			layout = { host, fixed };
+		}
+		tui.setLayoutRoot(layout.fixed);
+	}
+
+	function dispose() {
+		disposed = true;
+		if (!layout) return;
+		const { host, fixed } = layout;
+		layout = undefined;
+		fixed.removeChild(row);
+		if (!isViewportTUI(tui)) return;
+		if (mountedRoot(tui) === fixed) tui.setLayoutRoot(host);
+		else tui.requestRender();
+	}
+
+	sync();
+	return { sync, dispose };
 }

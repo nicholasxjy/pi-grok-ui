@@ -5,7 +5,7 @@ import type { TUI } from "@earendil-works/pi-tui";
 import { footer, formatUsage, grokTheme, resolveThemeAlias, themeNames, workspacePath } from "./appearance.ts";
 import { GrokEditor } from "./editor.ts";
 import { watchGitDiff } from "./git-diff.ts";
-import { SessionHeader } from "./header.ts";
+import { installTopbar, SessionHeader } from "./header.ts";
 import { type CanvasBackgroundController, canvasBgAnsi, installCanvasBackground } from "./palette.ts";
 import { installStickyPrompt, type StickyPromptController } from "./sticky-prompt.ts";
 import { ThinkingTranscript } from "./thinking.ts";
@@ -105,6 +105,7 @@ export default function grokUI(pi: ExtensionAPI): void {
       const watcher = watchGitDiff(ctx.cwd, () => branch, showLocation);
       const sessionHeader = new SessionHeader(instance, theme, {
         dispose: () => {
+          topbar.dispose();
           unsubscribe?.();
           watcher.dispose();
           if (header === sessionHeader) header = undefined;
@@ -112,16 +113,19 @@ export default function grokUI(pi: ExtensionAPI): void {
           bindGit = undefined;
         },
         beforeRender: () => {
+          topbar.sync();
           stickyPrompt?.sync();
           transcript?.prepare(header);
         },
+        // Pi invalidates the remounted layout before starting a replacement renderer.
+        onInvalidate: () => topbar.sync(),
         location: () => location,
-        usage: () => contextUsage,
         keys: () => editorKeys,
         model,
         canNavigate: () => !!editor?.focused && !editor.getText() && !editor.isShowingAutocomplete(),
         open: command => editor?.onSubmit?.(command),
       }, welcome);
+      const topbar = installTopbar(instance, sessionHeader);
       header = sessionHeader;
       gitDiff = watcher;
       bindGit = data => {

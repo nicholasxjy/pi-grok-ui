@@ -246,11 +246,19 @@ def wait_for_welcome(term, width=WIDE):
     ))
 
 
+def assert_topbar(term, screen, *, shortened=False):
+    workspace = term.workspace.name
+    tmp_prefix = "/p/t" if Path("/tmp").resolve() == Path("/private/tmp") else "/t"
+    path = f"…/{workspace}" if shortened else f"{tmp_prefix}/{term.root.name}/{workspace}"
+    lines = screen.splitlines()
+    assert lines[0].strip() == path, screen
+    assert sum(workspace in row for row in lines) == 1, screen
+
+
 def verify_welcome(term):
     screen = wait_for_welcome(term)
+    assert_topbar(term, screen)
     lines = screen.splitlines()
-    tmp_prefix = "/p/t" if Path("/tmp").resolve() == Path("/private/tmp") else "/t"
-    assert lines[1].strip() == f"{tmp_prefix}/{term.root.name}/workspace", screen
     menu = welcome_rows(screen)
     top = next((index for index in range(menu[0] - 1, -1, -1) if "╭" in lines[index]), None)
     bottom = next((index for index in range(menu[-1] + 1, len(lines)) if "╰" in lines[index]), None)
@@ -258,13 +266,14 @@ def verify_welcome(term):
     border = re.fullmatch(r"( +)╭(─{88,})╮", lines[top])
     assert border and abs(len(border[1]) * 2 + len(border[2]) + 2 - WIDE) <= 1, screen
     assert lines[bottom] == border[1] + "╰" + border[2] + "╯", screen
-    assert abs((top + bottom) / 2 - HEIGHT / 2) <= 6, screen
+    frame = composer(screen, WIDE)
+    assert frame and MODEL in frame[1], screen
+    composer_top = lines.index(frame[0][0]) - 1
+    assert abs((top + bottom) / 2 - (1 + composer_top) / 2) <= 6, screen
     logo = [index for index in range(top + 1, bottom) if BRAILLE.search(lines[index])]
     assert len(logo) == 7 and logo == list(range(logo[0], logo[0] + 7)), screen
     assert menu == list(range(menu[0], menu[0] + len(WELCOME_OPTIONS))), screen
     assert all(lines[index].strip().startswith("│") and lines[index].strip().endswith("│") for index in menu), screen
-    frame = composer(screen, WIDE)
-    assert frame and MODEL in frame[1], screen
 
     term.key("Down", "Down", "Up", "Enter")
     term.wait("Up returns to the Resume session action", lambda screen: "Resume Session" in screen)
@@ -305,8 +314,7 @@ def verify_welcome(term):
     screen = term.wait("first draft character immediately switches to the session", lambda screen: (
         has_prompt(screen, WIDE, "x") and not welcome_rows(screen) and not BRAILLE.search(screen)
     ))
-    assert screen.splitlines()[1].rstrip().endswith("0 / 16.4k"), screen
-    assert screen.splitlines()[1].rindex("0 / 16.4k") >= WIDE - 12, screen
+    assert_topbar(term, screen)
     assert_footer_shortcuts(screen, WIDE, SHORTCUTS)
     term.key("C-u")
     screen = term.wait("clearing the draft stays in the session", lambda screen: empty_composer(screen, WIDE))
@@ -318,6 +326,68 @@ def verify_welcome(term):
     term.resize(WIDE)
     term.wait("wide session composer after shortcut clipping", lambda screen: empty_composer(screen, WIDE))
     print("PASS welcome layout, keyboard and mouse actions, and first-character dismissal")
+
+
+def verify_fixed_topbar(term):
+    stream_prompt = "PTY sticky topbar"
+    first, partial, last = (f"sticky-topbar-line-{number:02d}" for number in (1, 45, 55))
+    latest = "Jump to latest message"
+
+    def assert_sticky(screen):
+        lines = screen.splitlines()
+        assert not lines[1].rstrip("│┃ "), screen
+        assert lines[2].rstrip("│┃ ").lstrip() == f"❯ {stream_prompt}", screen
+        assert screen.count(f"❯ {stream_prompt}") == 1, screen
+
+    def jump_to_bottom(screen):
+        row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if latest in line)
+        term.click(line.index(latest) + 1, row)
+        return term.wait("restored the end of the transcript", lambda s: last in s and latest not in s)
+
+    assert_topbar(term, wait_for_welcome(term))
+    term.type(stream_prompt)
+    screen = term.wait("first input switches to the session", lambda s: (
+        has_prompt(s, WIDE, stream_prompt) and not welcome_rows(s)
+    ))
+    assert_topbar(term, screen)
+    term.key("Enter")
+    screen = term.wait("long partial response is still streaming", lambda s: partial in s)
+    assert last not in screen and "Worked for" not in screen, screen
+    assert_topbar(term, screen)
+    assert_sticky(screen)
+
+    (term.workspace / "finish-topbar-stream").touch()
+    screen = term.wait("long response finished at the bottom", lambda s: last in s and "Worked for" in s)
+    assert_topbar(term, screen)
+    assert_sticky(screen)
+
+    term.type("\x1b[<64;10;10M" * 6)
+    screen = term.wait("wheel scrolling reveals earlier output", lambda s: latest in s and last not in s)
+    assert_topbar(term, screen)
+    screen = jump_to_bottom(screen)
+    assert_topbar(term, screen)
+    assert_sticky(screen)
+
+    term.resize(NARROW)
+    screen = term.wait("narrow transcript still follows the end", lambda s: last in s and composer(s, NARROW))
+    assert_topbar(term, screen, shortened=True)
+    assert_sticky(screen)
+    term.click(10, 3)
+    screen = term.wait("clicking the shifted sticky prompt reveals the start of the turn", lambda s: (
+        first in s and last not in s
+    ))
+    assert_topbar(term, screen, shortened=True)
+    assert screen.count(f"❯ {stream_prompt}") == 1, screen
+
+    term.resize(WIDE)
+    screen = term.wait("wide composer and jump control", lambda s: latest in s and composer(s, WIDE))
+    assert_topbar(term, jump_to_bottom(screen))
+    term.type("/new")
+    term.key("Enter")
+    screen = wait_for_welcome(term)
+    assert_topbar(term, screen)
+    assert stream_prompt not in screen and last not in screen, screen
+    print("PASS fixed topbar through streaming, wheel scrolling, narrow resize, sticky click and /new", flush=True)
 
 
 def assert_footer_shortcuts(screen, width, shortcuts, usage=None):
@@ -471,6 +541,7 @@ def verify(term):
     term.type("/new")
     term.key("Enter")
     screen = wait_for_welcome(term)
+    assert_topbar(term, screen)
     assert FINISHED not in screen, screen
     term.key("Tab")
     term.wait("Tab opens file completion over the welcome menu", lambda s: "sample.txt" in s and "nested.txt" in s)
@@ -544,8 +615,8 @@ def verify_palette(term):
         SCRIPT_DETAIL in screen and f"❯ {PROMPT}" in screen
     ))
     if "pty-read-output" not in screen:
-        assert screen.splitlines()[1].strip() == f"❯ {PROMPT}", screen
-        term.click(10, 2)
+        assert screen.splitlines()[2].rstrip("│┃ ").lstrip() == f"❯ {PROMPT}", screen
+        term.click(10, 3)
         term.wait("clicking sticky prompt reveals expanded read output", lambda screen: (
             "pty-read-output" in screen and SCRIPT_DETAIL in screen
         ))
@@ -1234,14 +1305,13 @@ def verify_git_header(pi, tmux):
     workspace_name = "项目工作区"
     with terminal(pi, tmux, EXTENSION, prepare=prepare, workspace_name=workspace_name) as term:
         def location(screen):
-            lines = screen.splitlines()
-            return lines[1].strip() if len(lines) > 1 else ""
+            return screen.splitlines()[0].strip()
 
         def has_location(suffix):
-            return lambda screen: f"/{workspace_name} · {suffix}" in location(screen)
+            return lambda screen: location(screen).endswith(f"/{workspace_name} · {suffix}")
 
         screen = term.wait("current directory before Git branch", has_location("main"))
-        assert location(screen).endswith(f"/{workspace_name} · main"), screen
+        assert sum(workspace_name in row for row in screen.splitlines()) == 1, screen
         sample = term.workspace / "sample.txt"
         sample.write_text("stage 1\nstage 2\nstage 3\n", encoding="utf-8")
         git(term, "add", "sample.txt")
@@ -1257,13 +1327,12 @@ def verify_git_header(pi, tmux):
         term.wait("external branch switch with diff", has_location("测试 +2 −2"))
         term.resize(NARROW)
         term.wait("CJK workspace and branch survive a narrow viewport",
-                  lambda s: f"…/{workspace_name} · 测试 +2 −2" in location(s))
+                  lambda s: location(s) == f"…/{workspace_name} · 测试 +2 −2")
         term.resize(WIDE)
         git(term, "switch", "--quiet", "--detach")
         term.wait("detached HEAD with diff", has_location("detached +2 −2"))
         git(term, "restore", "--source=HEAD", "--staged", "--worktree", "--", "sample.txt", "nested.txt")
-        term.wait("untracked-only directory has no line changes",
-                  lambda s: has_location("detached")(s) and "+2 −2" not in location(s))
+        term.wait("untracked-only directory has no line changes", has_location("detached"))
 
     with terminal(pi, tmux, EXTENSION, mode="regular", prepare=prepare) as term:
         sample = term.workspace / "sample.txt"
@@ -1297,6 +1366,7 @@ def main():
     options.add_argument("--render-hooks", action="store_true", help="Run only the interactive tool render scenario")
     options.add_argument("--probe-hooks", action="store_true", help="Print render-hook checks and raw ANSI rows without failing on visual mismatches")
     options.add_argument("--git-header", action="store_true", help="Run only the Git header scenario")
+    options.add_argument("--fixed-topbar", action="store_true", help="Run only the fixed topbar scenario")
     args = parser.parse_args()
     pi = executable(os.environ.get("PI_BIN", "pi"))
     tmux = executable("tmux")
@@ -1311,11 +1381,17 @@ def main():
     if args.git_header:
         verify_git_header(pi, tmux)
         return
+    if args.fixed_topbar:
+        with terminal(pi, tmux, EXTENSION, workspace_name="workspace-topbar-fixture") as term:
+            verify_fixed_topbar(term)
+        return
     verify_plugin_transcript(pi, tmux)
     if args.plugin_transcript:
         return
     verify_render_hooks(pi, tmux)
     verify_git_header(pi, tmux)
+    with terminal(pi, tmux, EXTENSION, workspace_name="workspace-topbar-fixture") as term:
+        verify_fixed_topbar(term)
     with terminal(pi, tmux, EXTENSION) as term:
         verify_welcome(term)
         verify(term)

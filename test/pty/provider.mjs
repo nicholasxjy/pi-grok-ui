@@ -141,6 +141,32 @@ async function streamReasoning(stream, message, last, userText, signal) {
   }
 }
 
+const stickyStreamPrompt = "PTY sticky topbar";
+
+async function streamStickyReply(stream, message, text, signal) {
+  const block = { type: "text", text: "" };
+  message.content.push(block);
+  stream.push({ type: "text_start", contentIndex: 0, partial: message });
+  const split = text.indexOf("\n\nsticky-topbar-line-46");
+  function append(delta) {
+    block.text += delta;
+    stream.push({ type: "text_delta", contentIndex: 0, delta, partial: message });
+  }
+  try {
+    append(text.slice(0, split));
+    await waitForGate("finish-topbar-stream", signal);
+    append(text.slice(split));
+    stream.push({ type: "text_end", contentIndex: 0, content: block.text, partial: message });
+    stream.push({ type: "done", reason: message.stopReason, message });
+  } catch (error) {
+    message.stopReason = signal.aborted ? "aborted" : "error";
+    message.errorMessage = error.message;
+    stream.push({ type: "error", reason: message.stopReason, error: message });
+  } finally {
+    stream.end();
+  }
+}
+
 export default function (pi) {
   pi.registerMarkdownTransformer((text, { messageType }) => messageType === "custom"
     ? text.replace("skill-source-marker", "**skill-transformed**")
@@ -214,6 +240,10 @@ export default function (pi) {
         return stream;
       }
       stream.push({ type: "start", partial: message });
+      if (last?.role === "user" && userText === stickyStreamPrompt) {
+        void streamStickyReply(stream, message, text, options.signal);
+        return stream;
+      }
       if (call) {
         message.content.push({ ...call, arguments: {} });
         stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
