@@ -1,3 +1,4 @@
+import { appendFileSync, readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
@@ -188,6 +189,15 @@ async function streamStickyReply(stream, message, text, signal) {
 }
 
 export default function (pi) {
+  pi.registerCommand("pty-image", {
+    description: "Send a fixture image as a user message",
+    handler(args) {
+      const image = { type: "image", mimeType: "image/png", data: readFileSync("prompt.png").toString("base64") };
+      pi.sendUserMessage(args === "mixed"
+        ? [{ type: "text", text: "pty-prompt-image-mixed" }, image, image]
+        : [image]);
+    },
+  });
   pi.registerMarkdownTransformer((text, { messageType }) => messageType === "custom"
     ? text.replace("skill-source-marker", "**skill-transformed**")
     : text.replace("fixture-source-marker", "reasoning-begin"), { messageTypes: ["custom", "assistant-thinking"] });
@@ -200,7 +210,7 @@ export default function (pi) {
       { id: "pty-reasoning", name: "PTY Reasoning", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
     ].map((model) => ({
       ...model,
-      input: ["text"],
+      input: model.id === "pty-model" ? ["text", "image"] : ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 16384,
       maxTokens: 1024,
@@ -231,13 +241,20 @@ export default function (pi) {
         ? userText.split("\n")[0].slice("PTY sticky ".length).trim()
         : undefined;
       const skill = last?.role === "user" && skillInvocation.test(userText);
-      const text = stickyMatch
-        ? Array.from({ length: 55 }, (_, i) => `sticky-${stickyMatch}-line-${String(i + 1).padStart(2, "0")}`).join("\n\n")
-        : skill
-          ? "PTY skill finished"
-          : finished
-            ? "PTY fixture finished"
-            : `Unexpected fixture input: ${userText}`;
+      const regression = last?.role === "user" && (
+        userText.match(/\bpty-prompt-(\S+)/)?.[1] ??
+        (Array.isArray(last.content) && last.content.some((block) => block.type === "image") ? "image-only" : undefined)
+      );
+      if (regression) appendFileSync("prompt-input.jsonl", JSON.stringify(last.content) + "\n");
+      const text = regression
+        ? `PTY prompt received ${regression}`
+        : stickyMatch
+          ? Array.from({ length: 55 }, (_, i) => `sticky-${stickyMatch}-line-${String(i + 1).padStart(2, "0")}`).join("\n\n")
+          : skill
+            ? "PTY skill finished"
+            : finished
+              ? "PTY fixture finished"
+              : `Unexpected fixture input: ${userText}`;
       const message = {
         role: "assistant",
         content: [],

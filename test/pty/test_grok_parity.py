@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Cell-level RGB, SGR, glyph, and column parity verifier against Grok Build 1.0.104."""
 
+import base64
 import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -73,7 +75,9 @@ class MiniTerm:
     def __init__(self, cols=COLS, rows=ROWS):
         self.cols = cols
         self.rows = rows
-        self.grid = [[(" ", None, None, frozenset()) for _ in range(cols)] for _ in range(rows)]
+        self.grid: list[list[tuple[str, str | None, str | None, frozenset[str]]]] = [
+            [(" ", None, None, frozenset()) for _ in range(cols)] for _ in range(rows)
+        ]
         self.r = 0
         self.c = 0
         self.fg = None
@@ -256,7 +260,7 @@ class MiniTerm:
 
 
 class PiPtySession:
-    def __init__(self, pi_bin: str, *, reasoning: bool = False):
+    def __init__(self, pi_bin: str, *, reasoning: bool = False, argv: tuple[str, ...] = (), prompt_template: str | None = None):
         self.tmp = tempfile.TemporaryDirectory(prefix="grok-parity-", dir=Path("/tmp").resolve())
         self.root = Path(self.tmp.name)
         ws = self.root / "workspace"
@@ -267,6 +271,10 @@ class PiPtySession:
         (ws / "sample.txt").write_text("alpha\nbeta\n", encoding="utf-8")
         (ws / "nested.txt").write_text("nested-ok\n", encoding="utf-8")
         (agent / "settings.json").write_text(json.dumps({"quietStartup": True, "editorPaddingX": 3}), encoding="utf-8")
+        if prompt_template is not None:
+            prompts = agent / "prompts"
+            prompts.mkdir()
+            (prompts / "pty-template.md").write_text(prompt_template, encoding="utf-8")
 
         self.master, slave = pty.openpty()
         wsz = struct.pack("HHHH", ROWS, COLS, 0, 0)
@@ -295,8 +303,9 @@ class PiPtySession:
                 "--agent-dir", str(agent),
                 "--session-dir", str(sessions),
                 "--offline", "--no-approve", "--no-mcp", "--no-skills",
-                "--no-prompt-templates", "--no-context-files",
-                "--tui-mode", "fullscreen",
+                *(["--no-prompt-templates"] if prompt_template is None else []),
+                "--no-context-files", "--tui-mode", "fullscreen",
+                *argv,
             ],
             stdin=slave, stdout=slave, stderr=slave, cwd=str(ws), env=env,
             close_fds=True, start_new_session=True,
@@ -554,7 +563,7 @@ def verify_sticky_prompt(pi_bin: str):
             bottom = 3
             if continuation is not None:
                 _, col, cells = s.term.find_span(continuation, row=3)
-                assert col == 5, f"sticky continuation col={col}"
+                assert col == 7, f"sticky continuation col={col}"
                 assert_cells(cells, fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky continuation")
                 if suffix is not None:
                     _, _, cells = s.term.find_span(suffix, row=3)
@@ -602,12 +611,150 @@ def verify_sticky_prompt(pi_bin: str):
         assert_sticky_band("day", "PTY sticky multi", continuation="line-two", suffix="(+2 lines)")
 
 
+def prompt_bands(term: MiniTerm):
+    """Return submitted user bands with their cell rows and visible text."""
+    background = GROK_REF["night"]["bg_light"]
+    for row in range(term.rows):
+        if term.grid[row][2][2] != background or term.line_text(row)[5:7] != "❯ ":
+            continue
+        lines = [re.sub(r"  +\d{1,2}:\d{2} [AP]M$", "", term.line_text(row)[7:].rstrip())]
+        for tail in range(row + 1, term.rows):
+            if term.grid[tail][2][2] != background:
+                break
+            lines.append(term.line_text(tail)[7:].rstrip())
+        if len(lines) > 1 and lines[-1] == "":
+            lines.pop()  # The bottom padding row is part of the band.
+        yield row, tuple(lines)
+
+
+def assert_prompts(term: MiniTerm, *expected: tuple[str, ...]) -> list[int]:
+    bands = list(prompt_bands(term))
+    assert tuple(lines for _, lines in bands) == expected, (
+        f"Expected user prompts {expected!r}; found {bands!r}\n{term.text()}"
+    )
+    return [row for row, _ in bands]
+
+
+def text_block(text: str):
+    return {"type": "text", "text": text}
+
+
+def assert_model_inputs(session: PiPtySession, *expected):
+    capture = session.ws / "prompt-input.jsonl"
+    actual = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()] if capture.exists() else []
+    assert actual == list(expected), f"Model inputs: {actual!r} != {expected!r}\n{session.term.text()}"
+
+
+def verify_prompt_templates(pi_bin: str):
+    template = "pty-prompt-template-${1:-empty}\nexpanded template body: <$2>"
+    with PiPtySession(pi_bin, prompt_template=template) as s:
+        s.wait("template welcome", lambda t: "Resume session" in t.text())
+        with_args = '/pty-template alpha "two words"'
+        no_args = "/pty-template"
+        s.send(with_args.encode() + b"\r")
+        s.wait("model receives populated template", lambda t: "PTY prompt received template-alpha" in t.text())
+        assert_prompts(s.term, (with_args,))
+        s.send(no_args.encode() + b"\r")
+        s.wait("model receives template without arguments", lambda t: "PTY prompt received template-empty" in t.text())
+        assert_prompts(s.term, (with_args,), (no_args,))
+        inputs = (
+            [text_block("pty-prompt-template-alpha\nexpanded template body: <two words>")],
+            [text_block("pty-prompt-template-empty\nexpanded template body: <>")],
+        )
+        assert_model_inputs(s, *inputs)
+        s.send(b"/reload\r")
+        s.wait("reloaded templates", lambda t: "Reloaded keybindings" in t.text())
+        assert_prompts(s.term, (with_args,), (no_args,))
+        assert_model_inputs(s, *inputs)
+
+
+def verify_startup_file_prompt(pi_bin: str):
+    prompt = 'pty-prompt-file <file name="ordinary.txt">keep-inline-xml</file>'
+    with PiPtySession(pi_bin, argv=("@sample.txt", prompt)) as s:
+        s.wait("model receives startup file prompt", lambda t: "PTY prompt received file" in t.text())
+        row, = assert_prompts(s.term, ("@sample.txt", prompt))
+        ref = GROK_REF["night"]
+        assert_cells(s.term.find_span("@sample.txt", row)[2], fg=ref["text"], bg=ref["bg_light"], label="startup file reference")
+        expanded = f'<file name="{s.ws / "sample.txt"}">\nalpha\nbeta\n\n</file>\n{prompt}'
+        assert_model_inputs(s, [text_block(expanded)])
+        s.send(b"/reload\r")
+        s.wait("reloaded startup file reference", lambda t: "Reloaded keybindings" in t.text())
+        assert_prompts(s.term, ("@sample.txt", prompt))
+        assert_model_inputs(s, [text_block(expanded)])
+
+
+def verify_literal_prompt(pi_bin: str):
+    lines = (
+        "pty-prompt-literal **literal bold markers** @sample.txt",
+        '<file name="ordinary.txt">',
+        "ordinary XML body",
+        "</file>",
+        "last prompt line",
+    )
+    collapsed = (*lines[:2], lines[2] + " …")
+    with PiPtySession(pi_bin) as s:
+        s.wait("literal prompt welcome", lambda t: "Resume session" in t.text())
+        prompt = "\n".join(lines)
+        s.send(b"\x1b[200~" + prompt.encode() + b"\x1b[201~\r")
+        s.wait("model receives literal prompt", lambda t: "PTY prompt received literal" in t.text())
+        row, = assert_prompts(s.term, collapsed)
+        ref = GROK_REF["night"]
+        for token in ("**literal bold markers**", "@sample.txt"):
+            assert_cells(s.term.find_span(token, row)[2], fg=ref["text"], bg=ref["bg_light"], bold=False, label=token)
+        assert_model_inputs(s, [text_block(prompt)])
+        s.send(b"\x1b[C")
+        s.wait("Right expands the user band", lambda t: any(band == lines for _, band in prompt_bands(t)))
+        assert_prompts(s.term, lines)
+        s.send(b"\x1b[D")
+        s.wait("Left collapses the user band", lambda t: any(band == collapsed for _, band in prompt_bands(t)))
+        assert_prompts(s.term, collapsed)
+
+
+def verify_image_prompts(pi_bin: str):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    image = {"type": "image", "mimeType": "image/png", "data": png}
+    mixed = "pty-prompt-image-mixed"
+    with PiPtySession(pi_bin) as s:
+        (s.ws / "prompt.png").write_bytes(base64.b64decode(png))
+        s.wait("image prompt welcome", lambda t: "Resume session" in t.text())
+        s.send(b"/pty-image mixed\r")
+        s.wait("model receives text with images", lambda t: "PTY prompt received image-mixed" in t.text())
+        s.send(b"/pty-image only\r")
+        s.wait("model receives image-only prompt", lambda t: "PTY prompt received image-only" in t.text())
+
+        def check_images():
+            ref = GROK_REF["night"]
+            assert_model_inputs(s, [text_block(mixed), image, image], [text_block(""), image])
+            mixed_row, only_row = assert_prompts(s.term, (mixed + " [Image #1] [Image #2]",), ("[Image #1]",))
+            for row, labels in ((mixed_row, ("[Image #1]", "[Image #2]")), (only_row, ("[Image #1]",))):
+                for label in labels:
+                    _, _, cells = s.term.find_span(label, row)
+                    assert_cells(cells[1:-1], fg=ref["success"], bg=ref["bg_light"], label=label)
+                    assert_cells([cells[0], cells[-1]], fg=ref["muted"], bg=ref["bg_light"], label=f"{label} brackets")
+
+        check_images()
+        s.send(b"/reload\r")
+        s.wait("reloaded image prompts", lambda t: "Reloaded keybindings" in t.text())
+        check_images()
+        s.send(b"/new\r")
+        s.wait("new session before resuming image prompts", lambda t: "Resume session" in t.text())
+        s.send(b"/resume\r")
+        s.wait("resume selector for image prompts", lambda t: "Resume Session" in t.text())
+        s.send(b"\r")
+        s.wait("resumed image prompts", lambda t: "Resumed session" in t.text() and "PTY prompt received image-only" in t.text())
+        check_images()
+
+
 def main():
     pi_bin = os.path.abspath(shutil.which(os.environ.get("PI_BIN", "pi")) or str(PROJECT / "node_modules/.bin/pi"))
     verify_tools_and_slash(pi_bin)
     verify_reasoning(pi_bin)
     verify_sticky_prompt(pi_bin)
-    print("PASS grok 1.0.104 cell-level RGB/SGR/column parity for groknight and grokday")
+    verify_prompt_templates(pi_bin)
+    verify_startup_file_prompt(pi_bin)
+    verify_literal_prompt(pi_bin)
+    verify_image_prompts(pi_bin)
+    print("PASS grok 1.0.104 cell-level RGB/SGR/column parity for groknight and grokday and Pi user prompts")
 
 
 if __name__ == "__main__":

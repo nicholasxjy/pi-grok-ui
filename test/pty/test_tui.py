@@ -38,7 +38,7 @@ ANSWER_TAIL = "reasoning-answer-tail"
 ANSWER_FINISHED = "reasoning-answer-finished"
 REASONING_TOOL_OUTPUT = "reasoning-tool-output"
 SKILL_NAME = "pty-skill"
-SKILL_TITLE = f"◆ Skill · {SKILL_NAME}"
+SKILL_COMMAND = f"/skill:{SKILL_NAME}"
 SKILL_REQUEST = "PTY skill request"
 SKILL_FINISHED = "PTY skill finished"
 SKILL_RAIL = "  ┃  "
@@ -328,6 +328,10 @@ def verify_welcome(term):
     print("PASS welcome layout, keyboard and mouse actions, and first-character dismissal")
 
 
+def is_sent_prompt(row, text):
+    return re.fullmatch(rf"\s*❯ {re.escape(text)}\s+\d{{1,2}}:\d{{2}} [AP]M[│┃ ]*", row) is not None
+
+
 def verify_fixed_topbar(term):
     stream_prompt = "PTY sticky topbar"
     first, partial, last = (f"sticky-topbar-line-{number:02d}" for number in (1, 45, 55))
@@ -336,7 +340,7 @@ def verify_fixed_topbar(term):
     def assert_sticky(screen):
         lines = screen.splitlines()
         assert not lines[1].rstrip("│┃ "), screen
-        assert lines[2].rstrip("│┃ ").lstrip() == f"❯ {stream_prompt}", screen
+        assert is_sent_prompt(lines[2], stream_prompt), screen
         assert screen.count(f"❯ {stream_prompt}") == 1, screen
 
     def jump_to_bottom(screen):
@@ -462,7 +466,7 @@ def verify(term):
     term.wait("100-column prompt frame retains the draft", lambda screen: has_prompt(screen, WIDE, PROMPT))
     term.key("Enter")
     screen = term.wait("completed fixture turn", lambda screen: FINISHED in screen and composer(screen, WIDE))
-    assert any(re.search(rf"^\s*❯\s+{PROMPT}$", row.rstrip()) for row in screen.splitlines()), screen
+    assert any(is_sent_prompt(row, PROMPT) for row in screen.splitlines()), screen
     print("PASS resize, CJK editing and transcript prompt")
 
     rows = screen.splitlines()
@@ -611,7 +615,7 @@ def verify_palette(term):
         SCRIPT_DETAIL in screen and f"❯ {PROMPT}" in screen
     ))
     if "pty-read-output" not in screen:
-        assert screen.splitlines()[2].rstrip("│┃ ").lstrip() == f"❯ {PROMPT}", screen
+        assert is_sent_prompt(screen.splitlines()[2], PROMPT), screen
         term.click(10, 3)
         term.wait("clicking sticky prompt reveals expanded read output", lambda screen: (
             "pty-read-output" in screen and SCRIPT_DETAIL in screen
@@ -779,94 +783,149 @@ def new_then_resume(term, *, finished=ANSWER_FINISHED, before_resume=None):
 
 def verify_skill(term):
     fullscreen = term.mode == "fullscreen"
-    title = SKILL_RAIL + SKILL_TITLE if fullscreen else SKILL_TITLE
+    prompt_start = f"❯ {SKILL_COMMAND}"
     transformed = SKILL_PARAGRAPH.replace("skill-source-marker", "skill-transformed")
+    clock = re.compile(r"\s{2,}\d{1,2}:\d{2} [AP]M$")
 
-    def wait_for_skill(action, *, expanded=False, width=WIDE):
+    def style_before(styled, offset):
+        color, bold = None, False
+        for sgr in re.findall(r"\x1b\[([0-9;]*)m", styled[:offset]):
+            for code in re.findall(r"(?:38|48);(?:2;\d+;\d+;\d+|5;\d+)|\d+", sgr or "0"):
+                if code in ("0", "39"):
+                    color = None
+                elif code.startswith("38;") or re.fullmatch(r"[39][0-7]", code):
+                    color = code + "m"
+                if code in ("0", "22"):
+                    bold = False
+                elif code == "1":
+                    bold = True
+        return color, bold
+
+    def wait_for_skill(action, *, expanded=False, width=WIDE, palette="night", arguments=SKILL_REQUEST):
         def ready(screen):
             return (
-                SKILL_TITLE in screen and SKILL_FINISHED in screen and f"❯ {SKILL_REQUEST}" in screen
+                prompt_start in screen and SKILL_FINISHED in screen
                 and "Worked for" in screen.partition(SKILL_FINISHED)[2]
                 and (not fullscreen or empty_composer(screen, width))
                 and (SKILL_TAIL in screen) == expanded
             )
 
         screen = term.wait(action, ready)
-        lines = [line.rstrip() for line in screen.splitlines()]
+        lines = screen.splitlines()
+        prompts = [index for index, line in enumerate(lines) if line.strip().startswith(prompt_start)]
+        assert len(prompts) == 1, screen
+        header = prompts[0]
+        answer = next(index for index, line in enumerate(lines) if SKILL_FINISHED in line)
+        assert header < answer, screen
+        expected = f"{prompt_start} {arguments}".rstrip()
         if fullscreen:
-            assert lines.count(title) == 1, screen
-            header = lines.index(title)
+            assert header > 0 and not lines[header - 1].strip(), screen
+            if width == WIDE:
+                assert clock.search(lines[header]), screen
+            prompt_end = next(index for index in range(header + 1, answer) if not lines[index].strip())
+            assert " ".join(clock.sub("", line).strip() for line in lines[header:prompt_end]) == expected, screen
+            body_start = prompt_end + 1
         else:
-            headers = [index for index, line in enumerate(lines) if line.strip() == title]
-            assert len(headers) == 1, screen
-            header = headers[0]
-        user = [index for index, line in enumerate(lines) if line.strip() == f"❯ {SKILL_REQUEST}"]
-        assert len(user) == 1 and header < user[0], screen
-        assert "[skill]" not in screen and "<skill" not in screen and "skill-source-marker" not in screen, screen
-        body = [line for line in lines[header + 1:user[0]] if line]
+            assert lines[header] == expected, screen
+            body_start = header + 1
+        assert not any(marker in screen for marker in ("◆ Skill", "[skill]", "<skill", "skill-source-marker")), screen
+        assert all(line.strip() != f"❯ {SKILL_REQUEST}" for line in lines), screen
+        body = [line for line in lines[body_start:answer] if line.strip()]
         if expanded:
             if fullscreen:
                 assert all(line.startswith(SKILL_RAIL.rstrip()) for line in body), screen
-                body = [line.removeprefix(SKILL_RAIL).strip() for line in body if line != SKILL_RAIL.rstrip()]
+                body = [line.removeprefix(SKILL_RAIL).strip() for line in body if line.strip() != "┃"]
             else:
-                body = [line.strip().removeprefix("│ ").strip() for line in body]
+                assert all(line.lstrip().startswith("│ ") or line.strip() == "│" for line in body), screen
+                body = [line.strip().removeprefix("│ ").strip() for line in body if line.strip() != "│"]
             assert transformed in " ".join(body) and SKILL_TAIL in body, screen
             if width == WIDE:
-                assert any(str(term.skill_path) in line for line in body), screen
-                if fullscreen:
-                    assert_backgrounds(term.screen(styled=True), {
-                        title: theme_canvas_bg("night"),
-                        SKILL_TAIL: theme_canvas_bg("night"),
-                    })
+                assert str(term.skill_path) in body, screen
         else:
             assert not body, screen
-            if fullscreen and width == WIDE:
-                assert_backgrounds(term.screen(styled=True), {title: theme_canvas_bg("night")})
+        if width == WIDE:
+            styled = term.screen(styled=True)
+            band = theme_color(palette, "userMessageBg", background=True) if fullscreen else None
+            assert_backgrounds(styled, {expected: band})
+            command_offset = styled.index(SKILL_COMMAND)
+            command_color, command_bold = style_before(styled, command_offset)
+            assert command_color == theme_color(palette, "customMessageLabel"), styled
+            if not fullscreen:
+                assert command_bold and style_before(styled, styled.rindex("❯", 0, command_offset)) == ("36m", True), styled
+            if arguments:
+                argument_color = theme_color(palette, "userMessageText") if fullscreen else None
+                actual_color, actual_bold = style_before(styled, styled.index(arguments))
+                assert actual_color == argument_color and (fullscreen or actual_bold), styled
+            if fullscreen and expanded:
+                assert_backgrounds(styled, {SKILL_TAIL: theme_canvas_bg(palette)})
         return screen
 
-    def click_skill(screen):
-        row = next(index for index, line in enumerate(screen.splitlines(), 1) if line.rstrip() == title)
-        term.click(title.index("◆") + 1, row)
+    def click_skill(screen, marker=SKILL_COMMAND):
+        row, line = next((index, line) for index, line in enumerate(screen.splitlines(), 1) if marker in line)
+        term.click(line.index(marker) + 1, row)
+
+    def remove_saved_arguments():
+        # The offline provider expects arguments for the live call. Replay the same
+        # saved skill block without arguments to cover Pi's single-component path.
+        saved, = (term.root / "sessions").glob("*.jsonl")
+        entries = [json.loads(line) for line in saved.read_text(encoding="utf-8").splitlines()]
+        block, = (
+            block for entry in entries if entry.get("message", {}).get("role") == "user"
+            for block in entry["message"]["content"]
+            if block.get("text", "").endswith(f"</skill>\n\n{SKILL_REQUEST}")
+        )
+        block["text"] = block["text"].removesuffix(f"\n\n{SKILL_REQUEST}")
+        saved.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
 
     if fullscreen:
         wait_for_welcome(term)
-    term.type(f"/skill:{SKILL_NAME} {SKILL_REQUEST}")
+    else:
+        term.wait("regular composer before skill invocation", lambda screen: MODEL in screen)
+    term.type(f"{SKILL_COMMAND} {SKILL_REQUEST}")
     term.key("Enter")
-    wait_for_skill("collapsed skill invocation")
+    wait_for_skill("collapsed skill prompt")
     term.key("C-o")
     wait_for_skill("Ctrl+O expands the skill", expanded=True)
-    if not fullscreen:
+    if fullscreen:
+        term.resize(NARROW)
+        wait_for_skill("skill prompt and body wrap at 38 columns", expanded=True, width=NARROW)
+        term.key("C-o")
+        wait_for_skill("collapsed skill at 38 columns", width=NARROW)
+        term.resize(WIDE)
+        screen = wait_for_skill("wide collapsed skill after resize")
+        click_skill(screen)
+        screen = wait_for_skill("clicking the prompt expands the skill", expanded=True)
+        click_skill(screen, SKILL_TAIL)
+        wait_for_skill("clicking the skill body collapses it")
+    else:
         term.key("C-o")
         wait_for_skill("Ctrl+O collapses the regular-mode skill")
-        print("PASS regular-mode skill title and Ctrl+O toggling", flush=True)
-        return
 
-    term.resize(NARROW)
-    wait_for_skill("expanded skill body wraps at 38 columns", expanded=True, width=NARROW)
-    term.key("C-o")
-    wait_for_skill("collapsed skill at 38 columns", width=NARROW)
-    term.resize(WIDE)
-    screen = wait_for_skill("wide collapsed skill after resize")
-    click_skill(screen)
-    screen = wait_for_skill("click expands the skill", expanded=True)
-    click_skill(screen)
-    wait_for_skill("click collapses the skill")
-
+    term.type("/reload")
+    term.key("Enter")
+    term.wait("reloaded skill transcript", lambda screen: "Reloaded keybindings" in screen)
+    wait_for_skill("reloaded skill prompt is collapsed")
     new_then_resume(term, finished=SKILL_FINISHED)
-    screen = wait_for_skill("restored skill is collapsed")
-    click_skill(screen)
-    screen = wait_for_skill("click expands the restored skill", expanded=True)
-    click_skill(screen)
-    wait_for_skill("click collapses the restored skill")
+    screen = wait_for_skill("restored skill prompt is collapsed")
+    if fullscreen:
+        click_skill(screen)
+        screen = wait_for_skill("clicking the restored prompt expands the skill", expanded=True)
+        click_skill(screen, SKILL_TAIL)
+        wait_for_skill("clicking the restored skill body collapses it")
     term.key("C-o")
     wait_for_skill("Ctrl+O expands the restored skill", expanded=True)
     term.type("/grok-theme day")
     term.key("Enter")
-    term.wait("expanded skill uses the day palette", lambda _screen: theme_canvas_bg("day") in term.screen(styled=True))
-    assert_backgrounds(term.screen(styled=True), {title: theme_canvas_bg("day"), SKILL_TAIL: theme_canvas_bg("day")})
+    day_color = theme_color("day", "customMessageLabel")
+    term.wait("expanded skill uses the day palette", lambda _screen: day_color in term.screen(styled=True))
+    wait_for_skill("expanded skill prompt and body in the day palette", expanded=True, palette="day")
     term.key("C-o")
-    term.wait("Ctrl+O collapses the restored skill in day mode", lambda screen: title in screen and SKILL_TAIL not in screen)
-    print("PASS fullscreen skill title, rail, source, transformed body, resize, palette and restored toggles", flush=True)
+    wait_for_skill("Ctrl+O collapses the restored skill in day mode", palette="day")
+    new_then_resume(term, finished=SKILL_FINISHED, before_resume=remove_saved_arguments)
+    wait_for_skill("restored skill prompt has no arguments", palette="day", arguments="")
+    term.key("C-o")
+    wait_for_skill("skill without arguments expands", expanded=True, palette="day", arguments="")
+    print(f"PASS {term.mode} skill prompt, colors, expansion, reload and history", flush=True)
 
 
 def verify_reasoning(term):

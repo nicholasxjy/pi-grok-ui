@@ -1,9 +1,11 @@
-import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, UserMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageComponent, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, type DefaultTextStyle, foregroundAnsi, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
-import { decorateSkill } from "./skill.ts";
+import { PromptSources } from "./prompt-source.ts";
+import { decorateUserPrompt, type PromptOptions, setPromptExpanded } from "./user-prompt.ts";
+import { decorateSkill, skillArgumentRows } from "./skill.ts";
 import { alignNotice, alignPluginRecord, isPluginRecord } from "./plugin-output.ts";
 import { fgAnsiFor, fgSlot, grokExtra } from "./palette.ts";
 
@@ -25,9 +27,6 @@ function mouseRegionChild(region: MouseRegion): Component | undefined {
 
 const TIMING_ENTRY = "pi-grok-ui:thinking-duration";
 const ASSISTANT_PAD_X = 5;
-const USER_MARGIN_X = 2;
-const USER_PAD_X = 3;
-const OSC133_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 type Durations = Record<number, number>;
 
 // Pi groups consecutive thinking chunks into a single interactive region.
@@ -549,19 +548,47 @@ export class ThinkingTranscript {
 	private last?: Component;
 	private selected?: ThinkingBlock;
 	private latest?: ThinkingBlock;
+	private latestPrompt?: Component;
+	private selectedPrompt?: (open: boolean) => boolean;
+	private readonly promptSource = new PromptSources();
+	private skills?: Set<string>;
+	private manager?: ExtensionContext["sessionManager"];
 	private enabled = true;
 
 	private readonly pi: ExtensionAPI;
 	private readonly tui: TUI;
 	private readonly theme: Theme;
+	private readonly displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined;
 
-	constructor(pi: ExtensionAPI, tui: TUI, theme: Theme) {
+	constructor(pi: ExtensionAPI, tui: TUI, theme: Theme, displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined) {
 		this.pi = pi;
 		this.tui = tui;
 		this.theme = theme;
+		this.displayUser = displayUser;
 	}
 
 	startMessage() { this.current = {}; this.currentMessage = undefined; this.thinkingStarts.clear(); }
+
+	startUserMessage(message: UserMessage, header?: Component) {
+		this.prepare(header);
+		this.promptSource.start(message, this.chat, this.pi.getSettings().outputPad ?? 1);
+	}
+
+	private promptOptions(component: Component): PromptOptions {
+		// SAFETY: Pi sets these fields on restored user and skill components. Live rows have no ID.
+		const { messageId, timestamp } = component as { messageId?: string; timestamp?: string };
+		const entry = messageId ? this.manager?.getEntry(messageId) : undefined;
+		const message = this.promptSource.get(component, messageId) ?? (entry?.type === "message" && entry.message.role === "user" ? entry.message : undefined);
+		this.skills ??= new Set(this.pi.getCommands().filter(cmd => cmd.source === "skill" || cmd.source === "prompt").map(cmd => `/${cmd.name}`));
+		this.latestPrompt = component;
+		return {
+			timestamp: message?.timestamp ?? timestamp,
+			...(message && this.displayUser?.(message, messageId)),
+			skills: this.skills,
+			requestRender: () => this.tui.requestRender(),
+			onSelect: expand => { this.selectedPrompt = expand; this.selected = undefined; },
+		};
+	}
 
 	private finishThinking(index: number) {
 		const start = this.thinkingStarts.get(index);
@@ -591,6 +618,7 @@ export class ThinkingTranscript {
 	}
 
 	restore(manager: ExtensionContext["sessionManager"]) {
+		this.manager = manager;
 		for (const entry of manager.getEntries()) {
 			if (entry.type !== "custom" || entry.customType !== TIMING_ENTRY) continue;
 			const data = entry.data as { id?: string; ms?: Durations } | undefined;
@@ -605,6 +633,7 @@ export class ThinkingTranscript {
 		this.enabled = false;
 		for (const restore of this.mounted.values()) restore();
 		this.mounted.clear();
+		this.promptSource.dispose(this.chat);
 		this.selected = this.latest = undefined;
 	}
 
@@ -618,7 +647,12 @@ export class ThinkingTranscript {
 			block.setExpanded();
 			return true;
 		}
-		if (!this.selected) return false;
+		if (!this.selected) {
+			const open = matchesKey(data, "right");
+			if (!open && !matchesKey(data, "left")) return false;
+			if (this.selectedPrompt) return this.selectedPrompt(open);
+			return this.latestPrompt ? setPromptExpanded(this.latestPrompt, open) : false;
+		}
 		if (matchesKey(data, "right")) this.selected.setExpanded(true);
 		else if (matchesKey(data, "left")) this.selected.setExpanded(false);
 		else { this.selected = undefined; return false; }
@@ -632,25 +666,33 @@ export class ThinkingTranscript {
 			const document = this.tui.children.find(root => root instanceof Container &&
 				root.children[0] instanceof Container && root.children[0].children.includes(header));
 			const chat = document instanceof Container ? document.children[2] : undefined;
-			if (chat instanceof Container) this.chat = chat;
+			if (chat instanceof Container) {
+				this.chat = chat;
+				if (this.manager) this.promptSource.restoreImages(chat, this.manager, this.pi.getSettings().outputPad ?? 1);
+			}
 		}
 		if (!this.chat) return;
 		const children = this.chat.children;
 		if (children[this.count - 1] !== this.last) {
+			if (this.manager) this.promptSource.restoreImages(this.chat, this.manager, this.pi.getSettings().outputPad ?? 1);
 			const present = new Set(children);
 			for (const [component, restore] of this.mounted) {
 				if (!present.has(component)) { restore(); this.mounted.delete(component); }
 			}
 			this.count = 0;
+			this.selectedPrompt = undefined;
+			this.latestPrompt = undefined;
 			this.selected = this.latest = undefined;
 		}
 		for (; this.count < children.length; this.count++) {
 			const child = children[this.count];
 			if (this.mounted.has(child)) continue;
 			if (child instanceof AssistantMessageComponent) this.decorate(child);
-			else if (child instanceof UserMessageComponent) this.decorateUser(child);
-			else if (child instanceof SkillInvocationMessageComponent) {
-				this.mounted.set(child, decorateSkill(child, this.theme, () => this.tui.mode === "fullscreen"));
+			else if (child instanceof UserMessageComponent) {
+				if (skillArgumentRows(children, this.count - 2)) continue;
+				this.mounted.set(child, decorateUserPrompt(child, this.theme, () => this.tui.mode === "fullscreen", this.promptOptions(child)));
+			} else if (child instanceof SkillInvocationMessageComponent) {
+				this.mounted.set(child, decorateSkill(child, this.theme, () => this.tui.mode === "fullscreen", this.promptOptions(child), this.chat, this.count));
 			} else if (child instanceof Text) {
 				this.mounted.set(child, alignNotice(child, () => this.tui.mode === "fullscreen", () => this.pi.getSettings().outputPad ?? 1));
 			} else if (isPluginRecord(child)) {
@@ -661,74 +703,6 @@ export class ThinkingTranscript {
 		this.last = children.at(-1);
 	}
 
-	private decorateUser(component: UserMessageComponent) {
-		const originalRender = component.render.bind(component);
-		let cached: {
-			source: readonly string[];
-			width: number;
-			themeName: string | undefined;
-			colorMode: TerminalColorMode;
-			themeColors: unknown;
-			lines: string[];
-		} | undefined;
-		const getInner = () => component.children[0];
-		const applyPad = (width: number) => {
-			const inner = getInner();
-			if (inner instanceof Markdown) {
-				const md = mdInternals(inner);
-				const targetPad = this.tui.mode === "fullscreen" && width >= 12 ? USER_PAD_X : 1;
-				if (md.paddingX !== targetPad) {
-					md.paddingX = targetPad;
-					md.invalidate();
-				}
-			}
-		};
-		const decoratedRender = (width: number): readonly string[] => {
-			if (!this.enabled || this.tui.mode !== "fullscreen" || width < 12) {
-				applyPad(width);
-				return originalRender(width);
-			}
-			applyPad(width);
-			const innerLines = originalRender(width - USER_MARGIN_X * 2);
-			if (innerLines.length === 0) return innerLines;
-			const themeName = this.theme.name;
-			const colorMode = this.theme.getColorMode();
-			const themeColors = this.theme.colors;
-			if (
-				cached &&
-				cached.source === innerLines &&
-				cached.width === width &&
-				cached.themeName === themeName &&
-				cached.colorMode === colorMode &&
-				cached.themeColors === themeColors
-			) {
-				return cached.lines;
-			}
-			const chevronAnsi = this.theme.fg("accent", "❯") + this.theme.getFgAnsi("userMessageText");
-			const margin = " ".repeat(USER_MARGIN_X);
-			let coloredChevron = false;
-			const lines = innerLines.map((line) => {
-				const osc = OSC133_PREFIX.exec(line)?.[0] ?? "";
-				let body = osc ? line.slice(osc.length) : line;
-				if (!coloredChevron && body.includes("❯")) {
-					body = body.replace("❯", chevronAnsi);
-					coloredChevron = true;
-				}
-				return `${osc}${margin}${body}${margin}`;
-			});
-			cached = { source: innerLines, width, themeName, colorMode, themeColors, lines };
-			return lines;
-		};
-		component.render = decoratedRender;
-		this.mounted.set(component, () => {
-			if (component.render === decoratedRender) component.render = originalRender;
-			const inner = getInner();
-			if (inner instanceof Markdown) {
-				mdInternals(inner).paddingX = this.pi.getSettings().outputPad ?? 1;
-				inner.invalidate();
-			}
-		});
-	}
 
 	private decorate(component: AssistantMessageComponent) {
 		const content = component.children[0];

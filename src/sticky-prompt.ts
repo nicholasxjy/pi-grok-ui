@@ -1,3 +1,4 @@
+import { getPromptLines } from "./user-prompt.ts";
 import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
@@ -25,7 +26,7 @@ function isImageLine(line: string): boolean {
 }
 
 export interface PromptSpan {
-	component: UserMessageComponent;
+	component: Component;
 	startRow: number;
 	endRow: number;
 	lines: readonly string[];
@@ -103,6 +104,17 @@ export function collectUserPrompts(
 
 	const prompts: PromptSpan[] = [];
 	const cacheRefs: ChildLinesLayout[] = [rootLayout];
+	function collect(component: Component, part: readonly string[], startRow: number) {
+		if (!part.length) return;
+		const lines = getPromptLines(component);
+		if (component instanceof UserMessageComponent) {
+			prompts.push({ component, startRow, endRow: startRow + part.length, lines: lines ?? part });
+		} else if (lines) {
+			// A skill may show its expandable details below the user prompt zone.
+			const end = part.findIndex(line => line.startsWith("\x1b]133;B"));
+			prompts.push({ component, startRow, endRow: startRow + (end < 0 ? part.length : end + 1), lines });
+		}
+	}
 	let row = 0;
 
 	for (let i = 0; i < rootLayout.children.length; i++) {
@@ -110,15 +122,8 @@ export function collectUserPrompts(
 		const part = rootLayout.parts[i];
 		if (!part) continue;
 
-		if (child instanceof UserMessageComponent) {
-			if (part.length > 0) {
-				prompts.push({ component: child, startRow: row, endRow: row + part.length, lines: part });
-			}
-			row += part.length;
-			continue;
-		}
-
-		if (child instanceof Container) {
+		collect(child, part, row);
+		if (child instanceof Container && !(child instanceof UserMessageComponent) && !getPromptLines(child)) {
 			const nestedLayout = getChildLines(child);
 			if (nestedLayout && nestedLayout.width === width) {
 				cacheRefs.push(nestedLayout);
@@ -127,14 +132,7 @@ export function collectUserPrompts(
 					const nestedChild = nestedLayout.children[j];
 					const nestedPart = nestedLayout.parts[j];
 					if (!nestedPart) continue;
-					if (nestedChild instanceof UserMessageComponent && nestedPart.length > 0) {
-						prompts.push({
-							component: nestedChild,
-							startRow: nestedRow,
-							endRow: nestedRow + nestedPart.length,
-							lines: nestedPart,
-						});
-					}
+					collect(nestedChild, nestedPart, nestedRow);
 					nestedRow += nestedPart.length;
 				}
 			}
@@ -346,7 +344,7 @@ function cacheRefsMatch(refs: readonly ChildLinesLayout[], documentRoot: Compone
 	if (!rootLayout || rootLayout !== refs[0] || rootLayout.width !== width) return false;
 	let idx = 1;
 	for (const child of rootLayout.children) {
-		if (child instanceof Container) {
+		if (child instanceof Container && !(child instanceof UserMessageComponent) && !getPromptLines(child)) {
 			const nested = getChildLines(child);
 			if (nested && nested.width === width) {
 				if (refs[idx] !== nested) return false;

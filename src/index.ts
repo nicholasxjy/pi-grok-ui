@@ -7,6 +7,8 @@ import { GrokEditor } from "./editor.ts";
 import { watchGitDiff } from "./git-diff.ts";
 import { installTopbar, SessionHeader } from "./header.ts";
 import { type CanvasBackgroundController, canvasBgAnsi, installCanvasBackground } from "./palette.ts";
+import { projectPromptAttachments } from "./prompt-attachments.ts";
+import { installPromptDisplay } from "./prompt-display.ts";
 import { installStickyPrompt, type StickyPromptController } from "./sticky-prompt.ts";
 import { ThinkingTranscript } from "./thinking.ts";
 import { duration, markEmptyShellOutput, resolveToolRenderer, singleLine } from "./tools.ts";
@@ -27,6 +29,7 @@ function hasTranscript(ctx: ExtensionContext): boolean {
 }
 
 export default function grokUI(pi: ExtensionAPI): void {
+  const promptDisplay = installPromptDisplay(pi);
   let tui: TUI | undefined;
   let header: SessionHeader | undefined;
   let editor: GrokEditor | undefined;
@@ -61,11 +64,6 @@ export default function grokUI(pi: ExtensionAPI): void {
     );
   });
   pi.on("resources_discover", (_event, ctx) => ctx.mode === "tui" ? { themePaths: THEME_PATHS } : undefined);
-  pi.registerMarkdownTransformer((markdown) => {
-    if (!markdown.trim()) return markdown;
-    // Keep the first line at column zero when its position can affect Markdown syntax.
-    return !markdown.includes("\n") && /^[\p{L}\p{N}]/u.test(markdown) ? `❯ ${markdown}` : `❯\n\n${markdown}`;
-  }, { messageTypes: ["user"] });
 
   pi.registerEntryRenderer<{ ms: number; aborted: boolean }>(WORK_ENTRY, (entry, _options, theme) => {
     const data = entry.data;
@@ -89,7 +87,12 @@ export default function grokUI(pi: ExtensionAPI): void {
     let bindGit: ((data: ReadonlyFooterDataProvider) => void) | undefined;
     ctx.ui.setHeader((instance, theme) => {
       transcript?.dispose();
-      transcript = new ThinkingTranscript(pi, instance, theme);
+      transcript = new ThinkingTranscript(pi, instance, theme, (message, id) => {
+        const displayText = id ? promptDisplay.get(id) : promptDisplay.getLive(message);
+        const attachments = Array.isArray(message.content) && message.content.some(part => part.type === "image")
+          ? projectPromptAttachments(message.content, displayText) : undefined;
+        return { displayText, attachments, invocation: displayText?.match(/^\/\S+/u)?.[0] };
+      });
       transcript.restore(ctx.sessionManager);
       let branch = "";
       let unsubscribe: (() => void) | undefined;
@@ -187,7 +190,9 @@ export default function grokUI(pi: ExtensionAPI): void {
   });
 
   pi.on("message_start", (event, ctx) => {
-    if (ctx.mode === "tui" && event.message.role === "assistant") transcript?.startMessage();
+    if (ctx.mode !== "tui") return;
+    if (event.message.role === "user") transcript?.startUserMessage(event.message, header);
+    if (event.message.role === "assistant") transcript?.startMessage();
   });
   pi.on("message_update", (event, ctx) => {
     if (ctx.mode !== "tui" || event.message.role !== "assistant" || !transcript) return;

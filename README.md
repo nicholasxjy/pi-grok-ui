@@ -51,8 +51,11 @@ Use `/reload` after editing settings or keybindings. Pi also controls scrolling,
 | --- | --- |
 | Navigate the welcome or `/` menu | ↑ / ↓ to select, Enter to confirm, Esc to clear the selection. Tab completes a command. `/new` reopens the welcome screen. |
 | Send or insert a newline | Enter to send, Shift+Enter or Ctrl+J for a newline. |
-| Expand tools or `/skill:name` | Ctrl+O (`app.tools.expand`), or click a row in fullscreen. |
+| Inspect a long user prompt | In fullscreen, click the prompt to expand or collapse it. With an empty editor, → expands and ← collapses the selected or most recent long prompt. |
+| Expand tools or `/skill:name` | Ctrl+O (`app.tools.expand`), or click a row in fullscreen. A skill opens below its original invocation, showing its path and instructions. |
 | Inspect thinking | Ctrl+T (`app.thinking.toggle`) toggles visibility. With an empty editor, Ctrl+E toggles the selected or latest block unless you rebound that key. In fullscreen, click a block, then use ← / → to collapse or expand it. |
+
+Sent prompts preserve literal Markdown and inline `@file` references. Fullscreen shows the submission time on the first line and aligns wrapped text beneath it. Recognized skill and prompt-template names use the command color. Regular mode uses Grok’s minimal presentation with a bold prompt and the full text in terminal scrollback.
 
 `/hotkeys` lists active bindings. To add a second expansion key, merge `{"app.tools.expand": ["ctrl+o", "ctrl+shift+o"]}` into `~/.pi/agent/keybindings.json`. [Pi keybindings reference](https://docs.pi.dev/latest/keybindings)
 
