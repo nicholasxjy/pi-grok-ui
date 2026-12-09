@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Theme } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, BashExecutionComponent, type KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { GrokEditor } from "../src/editor.ts";
+import { SessionHeader } from "../src/header.ts";
 import { resolveThemeAlias } from "../src/appearance.ts";
 import { canvasBgAnsi, grokExtra, installCanvasBackground, paintFrameBackground } from "../src/palette.ts";
-import type { TUI } from "@earendil-works/pi-tui";
+import { ThinkingTranscript } from "../src/thinking.ts";
+import { resolveToolRenderer } from "../src/tools.ts";
+import { type AutocompleteItem, Container, type EditorTheme, type MarkdownTheme, type TUI, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { context } from "./fixtures.ts";
 import day from "../themes/grok-ui-day.json" with { type: "json" };
 import night from "../themes/grok-ui-night.json" with { type: "json" };
 
@@ -60,7 +65,7 @@ test("grokExtra and canvasBgAnsi stay strictly scoped to Grok themes", () => {
 	assert.equal(grokExtra(nightTheme)?.bgBase, "#141414");
 	assert.equal(grokExtra(nightTheme)?.unfocusedPlaceholder, "#4E4E4E");
 	assert.equal(grokExtra(dayTheme)?.bgBase, "#EEEEEE");
-	assert.equal(grokExtra(dayTheme)?.unfocusedPlaceholder, "#A5A5A5");
+	assert.equal(grokExtra(dayTheme)?.unfocusedPlaceholder, "#9F9F9F");
 	assert.equal("dimSuccess" in grokExtra(nightTheme)!, false);
 	assert.equal("dimError" in grokExtra(nightTheme)!, false);
 	assert.equal(canvasBgAnsi(nightTheme), "\x1b[48;2;20;20;20m");
@@ -173,4 +178,137 @@ test("paintFrameBackground preserves ST-terminated multi-chunk Kitty APC payload
 	assert.ok(painted.includes(chunks), "multi-chunk Kitty APC payload must stay untouched");
 	assert.ok(painted.includes("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"), "trailing OSC 8 BEL link must stay untouched");
 	assert.ok(painted.includes(`\x1b[0m${bg}\x1b[0m\x1b[?2026l`));
+});
+
+test("non-Grok custom theme falls back cleanly to host theme tokens across all components without leaking Grok hex colors", () => {
+	const base = Object.fromEntries(Object.entries(night.colors).map(([k, v]) => [k, v ? "#123456" : ""])) as typeof night.colors;
+	base.text = "#ABCDEF";
+	base.accent = "#FEDCBA";
+	base.muted = "#654321";
+	base.dim = "#456789";
+	base.success = "#11AA22";
+	base.error = "#DD2233";
+	base.toolTitle = "#EEEEEE";
+	base.toolOutput = "#CCCCCC";
+	base.toolPendingBg = "#232323";
+	base.toolSuccessBg = "#113311";
+	base.toolErrorBg = "#331111";
+	base.selectedBg = "#444444";
+	base.userMessageBg = "#222222";
+	const custom = new Theme(base, base, "truecolor", { name: "custom-fallback", appearance: "dark" });
+	assert.equal(grokExtra(custom), undefined);
+
+	const keys = {
+		getKeys: () => ["up"],
+		matches: () => false,
+	} as unknown as KeybindingsManager;
+	const doc = new Container();
+	const chat = new Container();
+	const headerContainer = new Container();
+	const tui = {
+		mode: "fullscreen",
+		terminal: { rows: 32, columns: 90 },
+		children: [doc],
+		requestRender() {},
+		getScreenLines: () => [],
+		startAnimation() {},
+		stopAnimation() {},
+	} as unknown as TUI;
+
+	const header = new SessionHeader(tui, custom, {
+		location: () => ({ branch: "main", directory: "~/repo", diff: "" }),
+		usage: () => "1k / 100k",
+		keys: () => keys,
+		model: () => "Custom · Host",
+		canNavigate: () => true,
+		open: () => {},
+	}, true);
+	headerContainer.addChild(header);
+	doc.addChild(headerContainer);
+	doc.addChild(new Container());
+	doc.addChild(chat);
+
+	const editorTheme: EditorTheme = {
+		borderColor: (s) => custom.fg("borderMuted", s),
+		selectList: {
+			selectedPrefix: (s) => custom.fg("accent", s),
+			selectedText: (s) => custom.fg("accent", s),
+			description: (s) => custom.fg("muted", s),
+			scrollInfo: (s) => custom.fg("muted", s),
+			noMatch: (s) => custom.fg("muted", s),
+		},
+	};
+	const editor = new GrokEditor(tui, editorTheme, keys, () => custom, () => "Custom · Host", undefined, undefined, () => false, () => {});
+	editor.focused = true;
+	const mdTheme: MarkdownTheme = {
+		heading: (t) => custom.fg("mdHeading", t),
+		link: (t) => custom.fg("mdLink", t),
+		linkUrl: (t) => custom.fg("mdLinkUrl", t),
+		code: (t) => custom.fg("mdCode", t),
+		codeBlock: (t) => custom.fg("mdCodeBlock", t),
+		codeBlockBorder: (t) => custom.fg("mdCodeBlockBorder", t),
+		quote: (t) => custom.fg("mdQuote", t),
+		quoteBorder: (t) => custom.fg("mdQuoteBorder", t),
+		hr: (t) => custom.fg("mdHr", t),
+		listBullet: (t) => custom.fg("mdListBullet", t),
+		bold: (t) => `\x1b[1m${t}\x1b[22m`,
+		italic: (t) => `\x1b[3m${t}\x1b[23m`,
+		underline: (t) => `\x1b[4m${t}\x1b[24m`,
+		strikethrough: (t) => `\x1b[9m${t}\x1b[29m`,
+	};
+	const themeKey = Symbol.for("@earendil-works/pi-coding-agent:theme");
+	const prevTheme = (globalThis as Record<symbol, unknown>)[themeKey];
+	(globalThis as Record<symbol, unknown>)[themeKey] = custom;
+	const transcript = new ThinkingTranscript({ getSettings: () => ({ outputPad: 1, hideThinkingBlock: false }), appendEntry() {} } as never, tui, custom);
+	try {
+		const asst = new AssistantMessageComponent({
+			role: "assistant",
+			content: [{ type: "text", text: "# H1\n\n> quote\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n```ts\nconst x = 1;\n```" }],
+			api: "anthropic-messages",
+			provider: "custom",
+			model: "custom",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		}, false, mdTheme, "Thought", 1, []);
+		const bashComp = new BashExecutionComponent("echo ok", tui, false, 1);
+		bashComp.appendOutput("ok\n");
+		bashComp.setComplete(0, false);
+		chat.addChild(asst);
+		chat.addChild(bashComp);
+		transcript.prepare(header);
+
+		editor.setText("!ls -la");
+		const popupItems: AutocompleteItem[] = [{ value: "tree", label: "tree", description: "View tree" }];
+		const menu = (editor as unknown as {
+			renderCommandMenu(menu: { text: string }[], items: readonly AutocompleteItem[], width: number, kind?: "command", query?: string): { rows: { text: string }[] };
+		}).renderCommandMenu([{ text: "→ tree" }], popupItems, 60, "command", "t");
+
+		const ctx = context({ cwd: "/repo", expanded: true, outputPad: 1, args: { path: "a.ts", oldText: "a", newText: "b" } });
+		const toolLines = [
+			resolveToolRenderer("read", () => undefined, () => true).renderCall!({ path: "a.ts" }, custom, ctx).render(80),
+			resolveToolRenderer("edit", () => undefined, () => true).renderResult!({ content: [], details: { diff: " 1 a\n-2 b\n+2 c" } }, { expanded: true, isPartial: false }, custom, ctx).render(80),
+			resolveToolRenderer("write", () => undefined, () => true).renderCall!({ path: "b.ts", content: "hi\n" }, custom, context({ cwd: "/repo", expanded: false, outputPad: 1 })).render(80),
+			resolveToolRenderer("bash", () => undefined, () => true).renderResult!({ content: [{ type: "text", text: "out" }], details: {} }, { expanded: true, isPartial: false }, custom, ctx).render(80),
+			resolveToolRenderer("grep", () => undefined, () => true).renderCall!({ pattern: "alpha", path: "." }, custom, ctx).render(80),
+		].flat();
+
+		const allLines = [
+			...header.render(90),
+			...editor.render(90),
+			...menu.rows.map((r) => r.text),
+			...asst.render(90),
+			...bashComp.render(90),
+			...toolLines,
+		];
+		for (const line of allLines) {
+			assert.ok(visibleWidth(line) <= 90, `overflow in non-Grok fallback: ${JSON.stringify(stripTerminalSequences(line))}`);
+			for (const grokRgb of ["20;20;20m", "28;28;28m", "54;54;54m", "120;120;120m", "255;158;100m"]) {
+				assert.ok(!line.includes(grokRgb), `Grok-only RGB ${grokRgb} leaked into custom fallback theme: ${JSON.stringify(line)}`);
+			}
+		}
+	} finally {
+		transcript.dispose();
+		(globalThis as Record<symbol, unknown>)[themeKey] = prevTheme;
+	}
 });

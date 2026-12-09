@@ -45,8 +45,8 @@ export default function grokUI(pi: ExtensionAPI): void {
     const model = ctx.model;
     if (!model) return "No model";
     const thinking = pi.getThinkingLevel();
-    const suffix = thinking === "off" ? "" : `(${thinking})`;
-    return singleLine(`${model.name || model.id}${suffix} · ${model.provider}`);
+    const suffix = thinking === "off" ? "" : ` (${thinking})`;
+    return singleLine(`${model.name || model.id} · ${model.provider}${suffix}`);
   }
 
   function refreshContext(ctx: ExtensionContext): void {
@@ -185,7 +185,11 @@ export default function grokUI(pi: ExtensionAPI): void {
       return footer(instance, theme, data, {
         keys: () => editorKeys, welcome: () => header?.isWelcome ?? false,
         working: () => started !== undefined, completing: () => editor?.isShowingCommandMenu() ?? false,
-        hasDraft: () => Boolean(editor?.getText()),
+        hasDraft: () => {
+          const text = editor?.getText() ?? "";
+          const trimmed = text.trim();
+          return Boolean(text && trimmed !== "!" && trimmed !== "!!");
+        },
         usage: () => contextUsage, model,
         syncPalette: restorePaletteAfterHostReload,
       });

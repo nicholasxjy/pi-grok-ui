@@ -405,8 +405,55 @@ test("Grok Markdown renders • bullets, ─── hr, non-italic quote, first-l
 	assert.ok(plain.some((l) => l.includes("Summary line") && l.trimEnd().endsWith("10:47 AM")), plain.join("\n"));
 	const quoteRow = rendered.find((l) => l.includes("Quoted text"))!;
 	assert.ok(!quoteRow.includes("\x1b[3m"), "blockquote body must not be italic");
+	assert.ok(rendered.some((l) => stripTerminalSequences(l).trim() === "◇ quote" && l.includes(night.getFgAnsi("dim"))), "blockquote emits ◇ quote footer in dim");
 	assert.ok(plain.some((l) => l.trimStart().startsWith("• item one")), plain.join("\n"));
 	assert.ok(plain.some((l) => l.trim() === "───"), plain.join("\n"));
+
+	// Heading clock resets bold, paragraph link keeps mdLink fg, tables style borders & emit ◇ table, code blocks use mdCodeBlock & uniform dim ◇ ts
+	const richMsg = {
+		role: "assistant" as const,
+		content: [{
+			type: "text" as const,
+			text: [
+				"# Bold Heading",
+				"",
+				"Paragraph with [Example Link](https://example.com) here.",
+				"",
+				"| A | B |",
+				"| --- | --- |",
+				"| x │ y | z |",
+				"",
+				"```ts",
+				`const s = ${night.fg("text", "val")};`,
+				"```",
+			].join("\n"),
+		}],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "test",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "stop" as const,
+		timestamp: ts,
+	};
+	const richComp = new AssistantMessageComponent(richMsg, false, makeMarkdownTheme(proxyTheme), "Thought", 1, []);
+	chat.addChild(richComp);
+	transcript.prepare(dummyHeader);
+	const richLines = richComp.render(90);
+	const h1Row = richLines.find((l) => l.includes("Bold Heading"))!;
+	assert.ok(h1Row.includes("\x1b[22;23;24;39m") && h1Row.includes("10:47 AM"), "H1 timestamp resets bold before rendering time");
+	const linkRow = richLines.find((l) => l.includes("Example Link"))!;
+	assert.ok(linkRow.includes(night.getFgAnsi("mdLink")), "paragraph link must use mdLink fg");
+	assert.ok(!linkRow.slice(linkRow.indexOf("Example Link") - 30, linkRow.indexOf("Example Link") + 12).includes(fgAnsiFor(night, grokExtra(night)!.mdText, "text")));
+	const tblTop = richLines.find((l) => l.includes("┌"))!;
+	assert.ok(tblTop.includes(night.style("┌", { fg: "muted", dim: true }).slice(0, 10)), "table top border uses muted+dim");
+	const tblCellRow = richLines.find((l) => l.includes("x │ y"))!;
+	assert.ok(tblCellRow.includes("x │ y") && !tblCellRow.includes(`x ${night.style("│", { fg: "muted", dim: true })} y`), "literal │ inside table cell must not be recolored as border");
+	assert.ok(richLines.some((l) => stripTerminalSequences(l).trim() === "◇ table" && l.includes(night.getFgAnsi("dim"))), "table emits ◇ table in dim");
+	const tsFooter = richLines.find((l) => stripTerminalSequences(l).trim() === "◇ ts")!;
+	assert.ok(
+		tsFooter.includes(night.fg("dim", "◇ ts")) && !tsFooter.includes(night.getFgAnsi("muted")),
+		`code block footer ◇ ts uses uniform dim: ${JSON.stringify(tsFooter)}`,
+	);
 
 	const bashUi = { requestRender() {}, startAnimation() {}, stopAnimation() {} } as unknown as TUI;
 	const bash = new BashExecutionComponent("echo hi", bashUi, false, 1);
@@ -416,10 +463,22 @@ test("Grok Markdown renders • bullets, ─── hr, non-italic quote, first-l
 	transcript.prepare(dummyHeader);
 	const bashLines = bash.render(80);
 	const bashPlain = bashLines.map(stripTerminalSequences);
-	assert.ok(bashPlain.some((l) => l.includes("┃  ◆ Ran echo hi")), bashPlain.join("\n"));
+	assert.ok(bashPlain.some((l) => l.includes("┃  ◆ Ran (user) echo hi")), bashPlain.join("\n"));
 	assert.ok(bashPlain.some((l) => l.includes("┃  $ echo hi")), bashPlain.join("\n"));
-	assert.ok(bashLines.some((l) => l.includes("hi-out") && l.includes(night.getBgAnsi("toolPendingBg"))), "bash output must use bg_dark panel");
+	const bashOutRow = bashLines.find((l) => l.includes("hi-out"))!;
+	assert.ok(bashOutRow.includes(night.getBgAnsi("toolPendingBg")) && bashOutRow.includes(night.getFgAnsi("text")), "bash output must use text fg on bg_dark panel");
+	assert.ok(bashOutRow.endsWith("    \x1b[49m"), `panel must end at width - 4: ${JSON.stringify(bashOutRow)}`);
+	assert.ok(bashOutRow.includes(night.getFgAnsi("muted")) === false);
+	assert.ok(bashLines.find((l) => l.includes("(user)"))!.includes(night.getFgAnsi("muted")), "(user) label must use muted fg");
 	assert.ok(bashPlain.some((l) => l.includes("┃  exit code 2")), bashPlain.join("\n"));
+
+	const noCtxBash = new BashExecutionComponent("pwd", bashUi, true, 1);
+	noCtxBash.setComplete(0, false);
+	chat.addChild(noCtxBash);
+	transcript.prepare(dummyHeader);
+	const noCtxPlain = noCtxBash.render(80).map(stripTerminalSequences);
+	assert.ok(noCtxPlain.some((l) => l.includes("┃  ◆ Ran (user) pwd · no context")), noCtxPlain.join("\n"));
+
 	transcript.dispose();
 	assert.notDeepEqual(bash.render(80), bashLines, "dispose must restore original BashExecutionComponent render");
 });

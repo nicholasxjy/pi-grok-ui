@@ -20,6 +20,151 @@ type Row = { text: string; nativeRow?: number };
 type PopupKind = "command" | "file" | "arg";
 type PopupState = { items: readonly AutocompleteItem[]; kind: PopupKind; query: string };
 
+function sgrResetsForegroundSpan(line: string, start: number, end: number): boolean {
+	if (start === end) return true;
+	let resets = false;
+	let i = start;
+	while (i <= end) {
+		let num = 0;
+		let hasDigit = false;
+		let colon = false;
+		while (i < end) {
+			const c = line.charCodeAt(i);
+			if (c === 59 /* ; */) break;
+			if (c === 58 /* : */) {
+				colon = true;
+				break;
+			}
+			if (c >= 48 && c <= 57) {
+				num = num * 10 + (c - 48);
+				hasDigit = true;
+			} else {
+				num = -1;
+			}
+			i++;
+		}
+		const code = !hasDigit && !colon ? 0 : num;
+		if (colon) {
+			if (code === 38) resets = false;
+			while (i < end && line.charCodeAt(i) !== 59) i++;
+		} else if (code === 0 || code === 39) {
+			resets = true;
+		} else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+			resets = false;
+		} else if (code === 38 || code === 48) {
+			if (i < end && line.charCodeAt(i) === 59) {
+				let j = i + 1;
+				let kind = 0;
+				let hasKind = false;
+				while (j < end) {
+					const c = line.charCodeAt(j);
+					if (c === 59) break;
+					if (c >= 48 && c <= 57) {
+						kind = kind * 10 + (c - 48);
+						hasKind = true;
+					} else {
+						kind = -1;
+					}
+					j++;
+				}
+				if (hasKind && (kind === 2 || kind === 5)) {
+					if (code === 38) resets = false;
+					let skip = kind === 2 ? 3 : 1;
+					i = j;
+					while (skip > 0 && i < end) {
+						if (line.charCodeAt(i) === 59) {
+							i++;
+							while (i < end && line.charCodeAt(i) !== 59) i++;
+							skip--;
+						} else {
+							break;
+						}
+					}
+				}
+			}
+		}
+		if (i >= end) break;
+		i++;
+	}
+	return resets;
+}
+
+function paintDefaultFg(line: string, fgAnsi: string): string {
+	if (!fgAnsi || fgAnsi === "\x1b[39m" || !line) return line;
+	const len = line.length;
+	let out = fgAnsi;
+	let flushStart = 0;
+	let i = 0;
+	while (i < len) {
+		const esc = line.indexOf("\x1b", i);
+		if (esc < 0) break;
+		const next = line.charCodeAt(esc + 1);
+		if (next === 91 /* [ */) {
+			let j = esc + 2;
+			while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
+			if (j >= len) break;
+			if (line.charCodeAt(j) === 109 /* m */ && sgrResetsForegroundSpan(line, esc + 2, j)) {
+				out += line.slice(flushStart, j + 1);
+				if (j + 1 < len) out += fgAnsi;
+				flushStart = j + 1;
+			}
+			i = j + 1;
+		} else if (next === 93 /* ] */ || next === 95 /* _ */ || next === 80 /* P */) {
+			const bel = line.indexOf("\x07", esc + 2);
+			const st = line.indexOf("\x1b\\", esc + 2);
+			if (bel !== -1 && (st === -1 || bel < st)) i = bel + 1;
+			else if (st !== -1) i = st + 2;
+			else break;
+		} else {
+			i = esc + 2;
+		}
+	}
+	out += line.slice(flushStart);
+	return `${out}\x1b[39m`;
+}
+
+function wrapPlainLines(text: string, maxWidth: number, maxLines: number): string[] {
+	const clean = singleLine(text).trim();
+	if (!clean || maxWidth < 1 || maxLines < 1) return [];
+	const words = clean.split(/\s+/);
+	const lines: string[] = [];
+	let current = "";
+	for (let i = 0; i < words.length; i++) {
+		const word = words[i];
+		if (!current) {
+			if (visibleWidth(word) <= maxWidth) {
+				current = word;
+			} else {
+				if (lines.length + 1 >= maxLines) {
+					lines.push(truncateToWidth(words.slice(i).join(" "), maxWidth, "…"));
+					return lines;
+				}
+				const head = truncateToWidth(word, maxWidth, "");
+				if (!head) {
+					lines.push(truncateToWidth(words.slice(i).join(" "), maxWidth, "…"));
+					return lines;
+				}
+				lines.push(head);
+				words.splice(i + 1, 0, word.slice(head.length));
+			}
+			continue;
+		}
+		const next = `${current} ${word}`;
+		if (visibleWidth(next) <= maxWidth) {
+			current = next;
+		} else if (lines.length + 1 < maxLines) {
+			lines.push(current);
+			current = "";
+			i--;
+		} else {
+			lines.push(truncateToWidth(`${current} ${words.slice(i).join(" ")}`, maxWidth, "…"));
+			return lines;
+		}
+	}
+	if (current) lines.push(truncateToWidth(current, maxWidth, "…"));
+	return lines;
+}
+
 function commandLabel(label: string): string {
 	return label.startsWith("/") ? label : `/${label}`;
 }
@@ -53,24 +198,34 @@ function styleMatchedLabel(
 	matchFg: string,
 	rowBg: "selectedBg" | "userMessageBg" | undefined,
 	selected: boolean,
+	splitArgPlaceholder = false,
 ): string {
+	const argAt = splitArgPlaceholder ? label.indexOf(" <") : -1;
+	const head = argAt > 0 ? label.slice(0, argAt) : label;
+	const arg = argAt > 0 ? label.slice(argAt) : "";
 	const prefixStyled = theme.style(prefix, { fg: "text", bg: rowBg, bold: selected });
-	const ranges = findMatchedRanges(label, query, minStart);
-	if (!ranges) return prefixStyled + theme.style(label, { fg: "text", bg: rowBg, bold: selected });
-	const bgAnsi = rowBg ? theme.getBgAnsi(rowBg) : "";
-	const baseFg = theme.getFgAnsi("text");
-	const boldOn = selected ? "\x1b[1m" : "";
-	const boldOff = selected ? "\x1b[22m" : "";
-	const bgOff = bgAnsi ? "\x1b[49m" : "";
-	let out = prefixStyled;
-	let cursor = 0;
-	for (const [start, end] of ranges) {
-		if (start > cursor) out += `${bgAnsi}${baseFg}${boldOn}${label.slice(cursor, start)}`;
-		out += `${bgAnsi}${matchFg}${boldOn}${label.slice(start, end)}`;
-		cursor = end;
+	const ranges = findMatchedRanges(head, query, minStart);
+	let headStyled: string;
+	if (!ranges) {
+		headStyled = theme.style(head, { fg: "text", bg: rowBg, bold: selected });
+	} else {
+		const bgAnsi = rowBg ? theme.getBgAnsi(rowBg) : "";
+		const baseFg = theme.getFgAnsi("text");
+		const boldOn = selected ? "\x1b[1m" : "";
+		const boldOff = selected ? "\x1b[22m" : "";
+		const bgOff = bgAnsi ? "\x1b[49m" : "";
+		let out = "";
+		let cursor = 0;
+		for (const [start, end] of ranges) {
+			if (start > cursor) out += `${bgAnsi}${baseFg}${boldOn}${head.slice(cursor, start)}`;
+			out += `${bgAnsi}${matchFg}${boldOn}${head.slice(start, end)}`;
+			cursor = end;
+		}
+		if (cursor < head.length) out += `${bgAnsi}${baseFg}${boldOn}${head.slice(cursor)}`;
+		headStyled = `${out}${boldOff}\x1b[39m${bgOff}`;
 	}
-	if (cursor < label.length) out += `${bgAnsi}${baseFg}${boldOn}${label.slice(cursor)}`;
-	return `${out}${boldOff}\x1b[39m${bgOff}`;
+	const argStyled = arg ? theme.style(arg, { fg: "muted", bg: rowBg }) : "";
+	return prefixStyled + headStyled + argStyled;
 }
 
 function commandMenuHint(keys: KeybindingsManager): string {
@@ -99,6 +254,7 @@ export class GrokEditor extends CustomEditor {
 	private readonly defaultAutocompleteLimit = this.getAutocompleteMaxVisible();
 	private nativeAutocompleteLimit = this.defaultAutocompleteLimit;
 	private popupState: PopupState | undefined;
+	private fileTotal?: number;
 	private bottomBorder = "";
 	private hasHiddenLinesBelow = false;
 	private rows: Row[] = [];
@@ -169,6 +325,7 @@ export class GrokEditor extends CustomEditor {
 
 	override setAutocompleteProvider(provider: AutocompleteProvider): void {
 		this.popupState = undefined;
+		this.fileTotal = undefined;
 		super.setAutocompleteProvider({
 			triggerCharacters: provider.triggerCharacters,
 			shouldTriggerFileCompletion: (...args) => provider.shouldTriggerFileCompletion?.(...args) ?? true,
@@ -186,12 +343,18 @@ export class GrokEditor extends CustomEditor {
 						beforeCursor.startsWith("/") && !beforeCursor.includes(" ") && suggestions.prefix === beforeCursor;
 					const kind: PopupKind = isCommand ? "command" : suggestions.prefix.startsWith("@") ? "file" : "arg";
 					const query = kind === "command" || kind === "file" ? suggestions.prefix.slice(1) : suggestions.prefix;
+					if (kind === "file") {
+						if (query === "") this.fileTotal = suggestions.items.length;
+					} else {
+						this.fileTotal = undefined;
+					}
 					this.popupState = { items: suggestions.items, kind, query };
 					const commandLimit = this.nativeAutocompleteLimit === this.defaultAutocompleteLimit
 						? COMMAND_MENU_LIMIT : Math.min(this.nativeAutocompleteLimit, COMMAND_MENU_LIMIT);
 					super.setAutocompleteMaxVisible(commandLimit);
 				} else {
 					this.popupState = undefined;
+					this.fileTotal = undefined;
 					super.setAutocompleteMaxVisible(this.nativeAutocompleteLimit);
 				}
 				return suggestions;
@@ -261,13 +424,13 @@ export class GrokEditor extends CustomEditor {
 		const bottom = native.indexOf(BOTTOM_BORDER, 1);
 		const topBorder = { text: native[0], nativeRow: 0 };
 		const bottomBorder = { text: this.bottomBorder, nativeRow: bottom };
-		const chevron = composerFocused
-			? theme.fg("accent", "❯")
-			: fgSlot(theme, extra?.unfocusedChevron, "dim", "❯");
-		const prompt = this.textColumn && !isBash ? `${chevron} ` : "";
+		const prompt = this.textColumn && !isBash
+			? (composerFocused ? theme.fg("accent", "❯ ") : fgSlot(theme, extra?.unfocusedChevron, "dim", "❯ "))
+			: "";
 		const left = this.framed ? `${FRAME_MARGIN}${frameBorder("│")} ` : "";
 		const right = this.framed ? `${frameBorder("│")}${FRAME_MARGIN}` : "";
 		const menu = native.slice(bottom + 1).map((text, index) => ({ text, nativeRow: bottom + 1 + index }));
+		if (!this.isShowingAutocomplete()) this.fileTotal = undefined;
 		const popup = this.isShowingAutocomplete() ? this.popupState : undefined;
 		const commands = width >= MIN_FRAME_WIDTH && popup?.items.length && menu.length
 			? this.renderCommandMenu(menu, popup.items, width, popup.kind, popup.query)
@@ -275,6 +438,7 @@ export class GrokEditor extends CustomEditor {
 		const ghost = popup?.kind === "command" ? this.commandSuffix(commands?.selectedItem, composerFocused) : "";
 		const slashColor = this.framed ? fgAnsiFor(theme, extra?.command, "customMessageLabel") : "";
 		const bashColor = isBash ? theme.getFgAnsi(isNoContextBash ? "dim" : "bashMode") : "";
+		const textFg = theme.getFgAnsi("text");
 		const showPlaceholder = this.framed && !composerFocused && !this.getText();
 		const lines = native.slice(1, bottom).map((line, index) => {
 			if (index === 0 && showPlaceholder) {
@@ -288,6 +452,7 @@ export class GrokEditor extends CustomEditor {
 			let body = this.withCommandSuffix(line, ghost);
 			if (index === 0 && isBash && bashColor) body = this.highlightLeadingToken(body, bashColor, /^(\s*)(!+)/);
 			else if (index === 0 && slashColor) body = this.highlightSlashCommand(body, slashColor);
+			body = paintDefaultFg(body, textFg);
 			return {
 				text: left + (index === 0 ? prompt : " ".repeat(prompt ? 2 : 0)) + body + right,
 				nativeRow: index + 1,
@@ -328,12 +493,7 @@ export class GrokEditor extends CustomEditor {
 		const colorize = composerFocused
 			? (s: string) => fgSlot(theme, extra?.grayBright, "muted", s)
 			: (s: string) => fgSlot(theme, extra?.grayBrightUnfocused, "dim", s);
-		const sep = " · ";
-		const sepAt = overrideLabel ? -1 : label.indexOf(sep);
-		const styledLabel = sepAt < 0
-			? colorize(label)
-			: colorize(label.slice(0, sepAt)) + theme.fg("dim", sep) + colorize(label.slice(sepAt + sep.length));
-		return `${frameBorder(fill)} ${styledLabel} ${frameBorder("─")}`;
+		return `${frameBorder(`${fill} `)}${colorize(label)}${frameBorder(" ─")}`;
 	}
 
 	private highlightSlashCommand(line: string, fgAnsi: string): string {
@@ -468,20 +628,6 @@ export class GrokEditor extends CustomEditor {
 		const extra = grokExtra(theme);
 		const panelBg = this.framed && theme.getBgAnsi("userMessageBg") !== "\x1b[49m" ? "userMessageBg" : undefined;
 		const selBg = theme.getBgAnsi("selectedBg") !== "\x1b[49m" ? "selectedBg" : panelBg;
-		const hasScrollbar = this.framed && items.length > candidates.length && menuWidth > 6;
-		const rowWidth = menuWidth - (hasScrollbar ? 1 : 0);
-		const count = String(items.length);
-		const ruleColor = (s: string) => (this.framed && extra?.bgLight ? fgSlot(theme, extra.bgLight, "borderMuted", s) : this.borderColor(s));
-		const topRule = () => {
-			if (!this.framed || count.length + 2 > menuWidth) return { text: margin + ruleColor("─".repeat(menuWidth)) + margin };
-			const lead = "─".repeat(menuWidth - count.length - 1);
-			return { text: margin + ruleColor(lead) + theme.fg("muted", count) + ruleColor("─") + margin };
-		};
-		const bottomRule = () => ({ text: margin + ruleColor("─".repeat(menuWidth)) + margin });
-		const outerIndent = this.framed ? 2 : 0;
-		const innerPadRight = this.framed ? 1 : 0;
-		const innerWidth = Math.max(1, rowWidth - outerIndent - innerPadRight);
-		const room = Math.max(1, innerWidth - 2);
 		const formatLabel = (raw: string) => (kind === "command" ? commandLabel(singleLine(raw)) : singleLine(raw));
 		let widest = 0;
 		for (let i = 0; i < items.length; i++) {
@@ -496,59 +642,148 @@ export class GrokEditor extends CustomEditor {
 			const w = ascii ? raw.length + (kind === "command" && raw.charCodeAt(0) !== 47 ? 1 : 0) : visibleWidth(formatLabel(raw));
 			if (w > widest) widest = w;
 		}
-		const descriptionStart = Math.min(room - 10, 32, Math.max(12, widest + 2));
+		const count = kind === "file"
+			? `${items.length}/${Math.max(items.length, this.fileTotal ?? items.length)}`
+			: String(items.length);
+		const ruleColor = (s: string) => (this.framed && extra?.bgLight ? fgSlot(theme, extra.bgLight, "borderMuted", s) : this.borderColor(s));
+		const topRule = () => {
+			if (!this.framed || count.length + 2 > menuWidth) return { text: margin + ruleColor("─".repeat(menuWidth)) + margin };
+			const lead = "─".repeat(menuWidth - count.length - 1);
+			return { text: margin + ruleColor(lead) + theme.fg("muted", count) + ruleColor("─") + margin };
+		};
+		const bottomRule = () => ({ text: margin + ruleColor("─".repeat(menuWidth)) + margin });
 
+		const buildLayout = (hasScrollbar: boolean) => {
+			const rowWidth = menuWidth - (hasScrollbar ? 1 : 0);
+			const outerIndent = this.framed ? 2 : 0;
+			const innerPadRight = this.framed && hasScrollbar ? 1 : 0;
+			const innerWidth = Math.max(1, rowWidth - outerIndent - innerPadRight);
+			const room = Math.max(1, innerWidth - 2);
+			const descriptionStart = Math.min(room - 10, 32, Math.max(12, widest + 2));
+			const prepared = candidates.map((row, index) => {
+				const item = firstIndex === undefined ? undefined : items[firstIndex + index];
+				const name = formatLabel(item ? item.label || item.value : nativeText[index].slice(2));
+				const rawDesc = item?.description ? singleLine(item.description) : "";
+				const description = kind === "file" && (rawDesc === name || rawDesc === singleLine(item?.value ?? "")) ? "" : rawDesc;
+				let cmdText: string;
+				let descLines: string[] = [];
+				if (description && descriptionStart >= 12) {
+					cmdText = truncateToWidth(name, descriptionStart - 2, "…");
+					const descWidth = room - descriptionStart;
+					descLines = descWidth >= 12
+						? wrapPlainLines(description, descWidth, 3)
+						: [truncateToWidth(description, descWidth, "…")];
+				} else {
+					cmdText = truncateToWidth(name, room, "…");
+				}
+				return { row, index, cmdText, descLines };
+			});
+			let winStart = 0;
+			let totalRows = 0;
+			const targetEnd = selectedRow >= 0 ? selectedRow : prepared.length - 1;
+			for (let i = 0; i <= targetEnd && i < prepared.length; i++) {
+				totalRows += Math.max(1, prepared[i].descLines.length);
+				if (selectedRow >= 0) {
+					while (totalRows > COMMAND_MENU_LIMIT && winStart < i) {
+						totalRows -= Math.max(1, prepared[winStart].descLines.length);
+						winStart++;
+					}
+				} else if (totalRows > COMMAND_MENU_LIMIT && i > 0) {
+					break;
+				}
+			}
+			let winEnd = winStart;
+			let usedRows = 0;
+			for (let i = winStart; i < prepared.length; i++) {
+				const h = Math.max(1, prepared[i].descLines.length);
+				if (i > winStart && usedRows + h > COMMAND_MENU_LIMIT) break;
+				usedRows += h;
+				winEnd = i + 1;
+			}
+			return {
+				hasScrollbar,
+				outerIndent,
+				innerPadRight,
+				innerWidth,
+				descriptionStart,
+				visible: prepared.slice(winStart, winEnd),
+				winStart,
+				winEnd,
+			};
+		};
+
+		let layout = buildLayout(this.framed && items.length > candidates.length && menuWidth > 6);
+		if (!layout.hasScrollbar && this.framed && items.length > layout.visible.length && menuWidth > 6) {
+			layout = buildLayout(true);
+		}
+		const { hasScrollbar, outerIndent, innerPadRight, innerWidth, descriptionStart, visible, winStart } = layout;
+		const visualCount = visible.reduce((sum, item) => sum + Math.max(1, item.descLines.length), 0);
 		let thumbStart = 0;
 		let thumbEnd = 0;
 		if (hasScrollbar) {
-			const thumbHeight = Math.max(1, Math.round((candidates.length / items.length) * candidates.length));
-			const maxScroll = Math.max(1, items.length - candidates.length);
-			const ratio = Math.min(1, Math.max(0, (firstIndex ?? 0) / maxScroll));
-			thumbStart = Math.round(ratio * (candidates.length - thumbHeight));
+			const visibleItems = Math.max(1, visible.length);
+			const firstVisible = (firstIndex ?? 0) + winStart;
+			const thumbHeight = Math.max(1, Math.round((visibleItems / items.length) * visualCount));
+			const maxScroll = Math.max(1, items.length - visibleItems);
+			const ratio = Math.min(1, Math.max(0, firstVisible / maxScroll));
+			thumbStart = Math.round(ratio * (visualCount - thumbHeight));
 			thumbEnd = thumbStart + thumbHeight;
 		}
 		const hasTrackBg = theme.getBgAnsi("toolPendingBg") !== "\x1b[49m";
 		const thumbColor = theme.colors.scrollbarThumb;
 		const thumbAnsi = thumbColor ? `${backgroundAnsi(thumbColor, theme.getColorMode())} \x1b[49m` : theme.style(" ", { fg: "scrollbarThumb", inverse: true });
 		const matchFg = fgAnsiFor(theme, extra?.command, "customMessageLabel");
+		const lead = outerIndent ? theme.style(" ".repeat(outerIndent), { bg: panelBg }) : "";
+		const trail = innerPadRight ? theme.style(" ".repeat(innerPadRight), { bg: panelBg }) : "";
+		const scrollCell = (visualRow: number) => {
+			if (!hasScrollbar) return "";
+			if (visualRow >= thumbStart && visualRow < thumbEnd) return thumbAnsi;
+			return hasTrackBg ? theme.bg("toolPendingBg", " ") : " ";
+		};
+
+		const candidateRows: Row[] = [];
+		let visualRow = 0;
+		for (const { row, index, cmdText, descLines } of visible) {
+			const selected = index === selectedRow;
+			const rowBg = selected ? selBg : panelBg;
+			const prefix = selected ? "❯ " : "  ";
+			const firstDesc = descLines[0] ?? "";
+			const styledCmd = styleMatchedLabel(
+				prefix,
+				cmdText,
+				query,
+				kind === "command" && cmdText.startsWith("/") ? 1 : 0,
+				theme,
+				matchFg,
+				rowBg,
+				selected,
+				kind === "command",
+			);
+			const gapWidth = firstDesc ? Math.max(0, descriptionStart - visibleWidth(cmdText)) : 0;
+			const styledGap = gapWidth ? theme.style(" ".repeat(gapWidth), { bg: rowBg }) : "";
+			const styledDesc = firstDesc ? theme.style(firstDesc, { fg: "muted", bg: rowBg }) : "";
+			const usedWidth = visibleWidth(prefix + cmdText) + gapWidth + visibleWidth(firstDesc);
+			const tail = " ".repeat(Math.max(0, innerWidth - usedWidth));
+			const styledTail = tail ? theme.style(tail, { bg: rowBg }) : "";
+			const inner = styledCmd + styledGap + styledDesc + styledTail;
+			candidateRows.push({ ...row, text: margin + lead + inner + trail + scrollCell(visualRow++) + margin });
+
+			for (let lineIdx = 1; lineIdx < descLines.length; lineIdx++) {
+				const contDesc = descLines[lineIdx];
+				const emptyCmd = theme.style(" ".repeat(2 + descriptionStart), { bg: rowBg });
+				const styledContDesc = theme.style(contDesc, { fg: "muted", bg: rowBg });
+				const contTailLen = Math.max(0, innerWidth - (2 + descriptionStart + visibleWidth(contDesc)));
+				const contTail = contTailLen ? theme.style(" ".repeat(contTailLen), { bg: rowBg }) : "";
+				candidateRows.push({
+					...row,
+					text: margin + lead + emptyCmd + styledContDesc + contTail + trail + scrollCell(visualRow++) + margin,
+				});
+			}
+		}
 
 		const rows = [
 			topRule(),
-			...candidates.map((row, index) => {
-				const item = firstIndex === undefined ? undefined : items[firstIndex + index];
-				const name = formatLabel(item ? item.label || item.value : nativeText[index].slice(2));
-				const rawDesc = item?.description ? singleLine(item.description) : "";
-				const description = kind === "file" && (rawDesc === name || rawDesc === singleLine(item?.value ?? "")) ? "" : rawDesc;
-				const selected = index === selectedRow;
-				const rowBg = selected ? selBg : panelBg;
-				const prefix = selected ? "❯ " : "  ";
-				let cmdPart: string;
-				let descPart = "";
-				if (description && descriptionStart >= 12) {
-					cmdPart = truncateToWidth(truncateToWidth(name, descriptionStart - 2, "…"), descriptionStart, "", true);
-					descPart = truncateToWidth(description, room - descriptionStart, "…");
-				} else {
-					cmdPart = truncateToWidth(name, room, "…");
-				}
-				const styledCmd = styleMatchedLabel(prefix, cmdPart, query, kind === "command" && cmdPart.startsWith("/") ? 1 : 0, theme, matchFg, rowBg, selected);
-				const styledDesc = descPart ? theme.style(descPart, { fg: "muted", bg: rowBg }) : "";
-				const usedWidth = visibleWidth(prefix + cmdPart + descPart);
-				const tail = " ".repeat(Math.max(0, innerWidth - usedWidth));
-				const styledTail = tail ? theme.style(tail, { bg: rowBg }) : "";
-				const inner = styledCmd + styledDesc + styledTail;
-				const lead = outerIndent ? theme.style(" ".repeat(outerIndent), { bg: panelBg }) : "";
-				const trail = innerPadRight ? theme.style(" ".repeat(innerPadRight), { bg: panelBg }) : "";
-				let scrollbar = "";
-				if (hasScrollbar) {
-					const isThumb = index >= thumbStart && index < thumbEnd;
-					if (isThumb) {
-						scrollbar = thumbAnsi;
-					} else {
-						scrollbar = hasTrackBg ? theme.bg("toolPendingBg", " ") : " ";
-					}
-				}
-				return { ...row, text: margin + lead + inner + trail + scrollbar + margin };
-			}),
+			...candidateRows,
 			this.framed ? bottomRule() : {
 				text: margin + theme.fg("muted", truncateToWidth(commandMenuHint(this.hostKeys), menuWidth, "…")),
 			},

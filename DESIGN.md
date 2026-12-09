@@ -10,7 +10,7 @@
 | 2 | 工具渲染器解析器（tool renderer resolver） | 它根据工具名决定谁渲染调用和结果。它命名了内置工具、历史 MCP 工具和第三方工具如何共用布局。 | 通过 `registerToolRenderer` 统一工具记录的标题、状态和输出布局，在公共布局内组合插件组件，并为无渲染器的历史调用呈现保存的参数和结果。 | [Pi `registerToolRenderer`](https://docs.pi.dev/latest/extensions#piregistertoolrendererresolver) |
 | 3 | 逐步披露（progressive disclosure） | 默认给最重要的信息，用户主动展开时提供细节。它命名了「像 Grok 那样显示工具输出」。 | 默认压缩读取和长结果，保留展开键、错误与截断提示。 | [Nielsen Norman Group](https://www.nngroup.com/articles/progressive-disclosure/) |
 | 4 | 父子 Span | 每个 Span 是一次带时间和状态的操作，子 Span 让读者看出它归属于哪个操作。它命名了 Codemode 脚本与嵌套调用的关系。 | 在脚本下呈现子调用、状态、耗时、错误和输出，并在恢复会话时重建。 | [OpenTelemetry Traces](https://opentelemetry.io/docs/concepts/signals/traces/) |
-| 5 | 状态栏（status line） | 在固定位置显示当前会话信息。它命名了路径、分支、上下文使用和模型标签。 | 输入框下边框显示模型、provider 和推理级别。全屏会话在终端第一行固定显示目录、Git 分支和净增删行数，输入框下方显示按键提示和扩展状态。普通模式在启动卡片中显示目录，在页脚显示模型和上下文用量。 | [Grok Build Status Line](https://raw.githubusercontent.com/xai-org/grok-build/main/crates/codegen/xai-grok-pager/docs/user-guide/25-status-line.md) |
+| 5 | 状态栏（status line） | 在固定位置显示当前会话信息。它命名了路径、分支、上下文使用和模型标签。 | 输入框下边框显示模型、provider 与思考级别，全屏顶部在空一行的边距下固定显示目录、分支、净增删行数与统一主色上下文用量，下方再留一行呼吸空行；顶部消息固定时居中显示 `▲` 收起提示。 | [Grok Build Status Line](https://raw.githubusercontent.com/xai-org/grok-build/main/crates/codegen/xai-grok-pager/docs/user-guide/25-status-line.md) |
 | 6 | 主题令牌（theme tokens） | 按语义角色分配颜色，让同一种状态在不同组件中用同一颜色。它命名了「沿用 Grok 的设计规范」中的配色规则。 | 用 `toolDiffAdded` 等 Pi 令牌定义深浅两套主题，并一起验证菜单、Markdown、差异和提示。 | [Pi Themes](https://docs.pi.dev/latest/themes) |
 | 7 | 局部结果（partial results） | 工具结束前提供仍会更新的结果。它命名了运行中的 Shell 输出和 Codemode 状态。 | 用同一个结果组件处理连续更新，再替换成最终结果，并对流式预览设上限。 | [Pi Terminal UI](https://docs.pi.dev/latest/tui) |
 | 8 | 差分渲染（differential rendering） | 比较前后画面，只把改变的终端单元写回屏幕。它命名了「性能极致」里避免无效重绘的部分。 | 复用 Pi 的渲染器，对插件的行布局按内容和宽度缓存，分开测缓存命中和真实更新。 | [Ratatui Buffer](https://docs.rs/ratatui/latest/ratatui/buffer/struct.Buffer.html#method.diff) |
@@ -30,4 +30,4 @@
 
 ## 改写后的需求
 
-实现并打包一个 Pi 交互终端的展示层扩展，以实测 Grok Build 1.0.104 的全屏交互为视觉参照。使用 Pi 的主题令牌、编辑器和状态栏接口对齐欢迎区、圆角输入框、斜杠补全、模型状态、Markdown 和工具记录。通过工具渲染器解析器，把文件、搜索、差异和 Shell 结果做成可展开的记录，并用同一套逐步披露规则呈现 Codemode 的脚本、父子调用、运行状态、耗时和输出。沿用 Pi 的快捷键、会话恢复、模型选择和第三方交互组件。用显示列宽处理窄窗和中文，复用宿主的差分渲染，为同宽重绘和流式预览设置可测的工作范围。用真实伪终端验证全屏、普通模式、主题切换、工具完成及会话恢复。
+实现并打包一个 Pi 交互终端的展示层扩展，以实测 Grok Build 1.0.106 的全屏与常规模式交互为逐格（cell-by-cell）视觉参照。使用 Pi 的主题令牌、编辑器、顶部固定栏、Sticky Prompt（含 `▲` 指示）和状态栏接口对齐欢迎区（含 Changelog 与窄高叠放布局）、圆角输入框、`/` 与 `@` 补全面板、`!` Shell 模式、模型状态、Markdown（含非粗体首行时间戳、段落链接配色、均匀 `dim` 的 `◇ lang` / `◇ quote` / `◇ table` 落款与表格边框着墨）以及工具记录（无左轨 `Edit` 差异、统一 `width - 4` 输出面板、`! (user)` 直接执行、`Write` 行数增量、`Search` 高亮、Shell 重定向着色与 `bash` 主色输出）。通过工具渲染器解析器，把文件、搜索、差异和 Shell 结果做成可展开的记录，并用同一套逐步披露规则呈现 Codemode 的脚本、父子调用、运行状态、耗时和输出。沿用 Pi 的快捷键、会话恢复、模型选择和第三方交互组件，并保持非 Grok 主题完整回退到宿主令牌。用显示列宽处理窄窗和中文，复用宿主的差分渲染，为同宽重绘和流式预览设置可测的工作范围。用真实伪终端与双终端逐格比对验证全屏、常规模式、主题切换、工具完成及会话恢复。

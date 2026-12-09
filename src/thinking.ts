@@ -218,7 +218,14 @@ function createAssistantMarkdownTheme(base: MarkdownTheme, theme: Theme): Markdo
 			const clean = text.replace(/\x1b\[(?:4|24)m/g, "");
 			return fgSlot(theme, isH1 ? extra.mdH1 : extra.mdH2, "mdHeading", clean, { bold: true });
 		},
-		link: (text) => theme.style(text, { fg: "mdLink", underline: true }),
+		link(text) {
+			const extra = grokExtra(theme);
+			if (!extra) return theme.style(text, { fg: "mdLink", underline: true });
+			const mdTextAnsi = fgAnsiFor(theme, extra.mdText, "text");
+			const linkAnsi = theme.getFgAnsi("mdLink");
+			const recolored = mdTextAnsi && mdTextAnsi !== linkAnsi ? text.replaceAll(mdTextAnsi, linkAnsi) : text;
+			return theme.style(recolored, { fg: "mdLink", underline: true });
+		},
 		code: (text) => theme.style(text, { fg: "mdCode", bold: true }),
 		quote(text) {
 			if (!grokExtra(theme)) return base.quote(text);
@@ -468,10 +475,74 @@ function appendFirstLineClock(line: string, clock: string, width: number, rightP
 	if (contentWidth + 2 + clock.length > rightEdge) return line;
 	const trimmedLine = trimmedText.length === stripped.length ? line : sliceByColumn(line, 0, contentWidth, true);
 	const gap = " ".repeat(rightEdge - contentWidth - clock.length);
-	return `${trimmedLine}\x1b[39m${gap}${theme.fg("muted", clock)}`;
+	return `${trimmedLine}\x1b[22;23;24;39m${gap}${theme.fg("muted", clock)}`;
 }
 
-function paintCodeLine(line: string, leftPad: number, width: number, bgAnsi: string): string {
+const tableGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function collectBorderColumns(stripped: string): Set<number> {
+	const cols = new Set<number>();
+	let col = 0;
+	for (const { segment } of tableGraphemes.segment(stripped)) {
+		if (segment === "┌" || segment === "┬" || segment === "┐") cols.add(col);
+		col += visibleWidth(segment);
+	}
+	return cols;
+}
+
+function styleTableCellBorders(line: string, borderCols: ReadonlySet<number>, styledBar: string): string {
+	const len = line.length;
+	let out = "";
+	let flushStart = 0;
+	let col = 0;
+	let i = 0;
+	let segments: Intl.Segments | undefined;
+	while (i < len) {
+		if (line.charCodeAt(i) === 0x1b) {
+			const next = line.charCodeAt(i + 1);
+			if (next === 91 /* [ */) {
+				let j = i + 2;
+				while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
+				i = Math.min(len, j + 1);
+				continue;
+			}
+			if (next === 93 /* ] */ || next === 95 /* _ */ || next === 80 /* P */) {
+				const bel = line.indexOf("\x07", i + 2);
+				const st = line.indexOf("\x1b\\", i + 2);
+				i = bel !== -1 && (st === -1 || bel < st) ? bel + 1 : st !== -1 ? st + 2 : len;
+				continue;
+			}
+			i = Math.min(len, i + 2);
+			continue;
+		}
+		const code = line.charCodeAt(i);
+		if (code === 0x2502 /* │ */ && borderCols.has(col)) {
+			out += line.slice(flushStart, i) + styledBar;
+			i += 1;
+			flushStart = i;
+			col += 1;
+			continue;
+		}
+		if (code >= 0x20 && code <= 0x7e) {
+			const next = i + 1 < len ? line.charCodeAt(i + 1) : 0x20;
+			if ((next >= 0x20 && next <= 0x7e) || next === 0x1b) {
+				col += 1;
+				i += 1;
+				continue;
+			}
+		}
+		segments ??= tableGraphemes.segment(line);
+		const seg = segments.containing(i);
+		const g = seg?.segment ?? line[i];
+		const gEnd = seg ? seg.index + g.length : i + g.length;
+		col += visibleWidth(g);
+		i = gEnd;
+	}
+	if (flushStart === 0) return line;
+	return flushStart < len ? out + line.slice(flushStart) : out;
+}
+
+function paintCodeLine(line: string, leftPad: number, width: number, bgAnsi: string, textFg = "", codeBlockFg = ""): string {
 	const rightPad = width >= leftPad + 12 ? 4 : 0;
 	const boxEnd = width - rightPad;
 	const plainLen = visibleWidth(line);
@@ -482,6 +553,9 @@ function paintCodeLine(line: string, leftPad: number, width: number, bgAnsi: str
 	const fill = " ".repeat(Math.max(0, boxEnd - leftPad - bodyWidth));
 	let paintedBody = body;
 	if (paintedBody.includes("\x1b")) {
+		if (textFg && codeBlockFg && textFg !== codeBlockFg && paintedBody.includes(textFg)) {
+			paintedBody = paintedBody.replaceAll(textFg, codeBlockFg);
+		}
 		if (paintedBody.includes("\x1b[49m")) paintedBody = paintedBody.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
 		if (paintedBody.includes("\x1b[0m")) paintedBody = paintedBody.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
 		if (paintedBody.includes("\x1b[m")) paintedBody = paintedBody.replaceAll("\x1b[m", `\x1b[m${bgAnsi}`);
@@ -558,16 +632,31 @@ function styleAssistantMarkdown(
 		const h3Sgr = fgSgrPayload(h3Ansi);
 		const codeBgAnsi = theme.getBgAnsi("toolPendingBg");
 		const hasCodeBg = codeBgAnsi !== "\x1b[49m";
+		const textFg = theme.getFgAnsi("text");
+		const codeBlockFg = theme.getFgAnsi("mdCodeBlock");
+		const styledQuoteGlyph = theme.style("│", { fg: "mdQuoteBorder", dim: true });
+		const quoteBorderPrefix = styledQuoteGlyph.slice(0, styledQuoteGlyph.indexOf("│") + 1);
+		const tableBorderStyle = (s: string) => theme.style(s, { fg: "muted", dim: true });
+		const styledTableBar = tableBorderStyle("│");
 		let inCode = false;
 		let codeLang = "";
 		let firstLineIsCode = false;
 		let inH3 = false;
+		let inQuote = false;
+		let tableCols: Set<number> | undefined;
 		let changed = false;
 		const out: string[] = [];
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
-			const trimmed = (line.includes("\x1b") ? stripTerminalSequences(line) : line).trim();
+			const raw = line.includes("\x1b") ? stripTerminalSequences(line) : line;
+			const trimmed = raw.trim();
 			if (!inCode && trimmed.startsWith("```")) {
+				if (inQuote) {
+					inQuote = false;
+					changed = true;
+					out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇ quote"));
+				}
+				tableCols = undefined;
 				inCode = true;
 				codeLang = trimmed.slice(3).trim();
 				if (i === 0) firstLineIsCode = true;
@@ -580,18 +669,61 @@ function styleAssistantMarkdown(
 				inH3 = false;
 				changed = true;
 				const label = codeLang || "code";
-				out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇") + " " + theme.fg("muted", label));
+				out.push(" ".repeat(md.paddingX) + theme.fg("dim", `◇ ${label}`));
 				codeLang = "";
 				continue;
 			}
 			if (inCode) {
 				if (hasCodeBg) {
 					changed = true;
-					out.push(paintCodeLine(line, md.paddingX, width, codeBgAnsi));
+					out.push(paintCodeLine(line, md.paddingX, width, codeBgAnsi, textFg, codeBlockFg));
 				} else {
 					out.push(line);
 				}
-			} else if (trimmed === "") {
+				continue;
+			}
+			const isQuoteLine = !tableCols && (trimmed === "│" || trimmed.startsWith("│ ")) && line.includes(quoteBorderPrefix);
+			if (inQuote && !isQuoteLine) {
+				inQuote = false;
+				changed = true;
+				out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇ quote"));
+			}
+			if (isQuoteLine) {
+				inQuote = true;
+				inH3 = false;
+				out.push(line);
+				continue;
+			}
+			if (!tableCols && /^┌─[─┬]*─┐$/.test(trimmed)) {
+				inH3 = false;
+				tableCols = collectBorderColumns(raw);
+				changed = true;
+				out.push(" ".repeat(md.paddingX) + tableBorderStyle(trimmed));
+				continue;
+			}
+			if (tableCols) {
+				if (/^├─[─┼]*─┤$/.test(trimmed)) {
+					changed = true;
+					out.push(" ".repeat(md.paddingX) + tableBorderStyle(trimmed));
+					continue;
+				}
+				if (/^└─[─┴]*─┘$/.test(trimmed)) {
+					changed = true;
+					out.push(
+						" ".repeat(md.paddingX) + tableBorderStyle(trimmed),
+						" ".repeat(md.paddingX) + theme.fg("dim", "◇ table"),
+					);
+					tableCols = undefined;
+					continue;
+				}
+				if (trimmed.startsWith("│") && trimmed.endsWith("│")) {
+					changed = true;
+					out.push(styleTableCellBorders(line, tableCols, styledTableBar));
+					continue;
+				}
+				tableCols = undefined;
+			}
+			if (trimmed === "") {
 				inH3 = false;
 				out.push(line);
 			} else if (h2Sgr && h2Sgr !== h3Sgr && /^###+\s/.test(trimmed) && isRealH3HeadingStart(line, h2Sgr)) {
@@ -607,6 +739,10 @@ function styleAssistantMarkdown(
 				inH3 = false;
 				out.push(line);
 			}
+		}
+		if (inQuote) {
+			changed = true;
+			out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇ quote"));
 		}
 		if (clock && out.length > 0 && !firstLineIsCode) {
 			const stamped = appendFirstLineClock(out[0], clock, width, 4, theme);
@@ -997,7 +1133,7 @@ function decorateBashExecution(
 		const verb = host.status === "running" ? "Run" : "Ran";
 		const cmdText = terminalText(host.command);
 		const noCtx = host.colorKey === "dim" ? " · no context" : "";
-		const title = `${theme.fg(statusColor, glyph)}${theme.style(verb, { fg: "toolTitle", bold: true })} ${theme.fg("toolTitle", singleLine(cmdText) + noCtx)}`;
+		const title = `${theme.fg(statusColor, glyph)}${theme.style(`${verb} `, { fg: "toolTitle", bold: true })}${theme.fg("muted", "(user) ")}${theme.fg("toolTitle", singleLine(cmdText))}${noCtx ? theme.fg("muted", noCtx) : ""}`;
 		const rows: string[] = [
 			"",
 			layout.prefix + truncateToWidth(title, room),
@@ -1007,7 +1143,7 @@ function decorateBashExecution(
 		if (nonEmpty.length > 0) {
 			const panelBg = full ? theme.getBgAnsi("toolPendingBg") : "\x1b[49m";
 			const hasPanelBg = full && panelBg !== "\x1b[49m";
-			const paintLine = (rawLine: string, fgColor: "toolOutput" | "dim") => {
+			const paintLine = (rawLine: string, fgColor: "text" | "toolOutput" | "dim") => {
 				const clean = truncateToWidth(terminalText(rawLine), room);
 				if (!hasPanelBg) return prefix + theme.fg(fgColor, clean);
 				const fill = " ".repeat(Math.max(0, room - visibleWidth(clean)));
@@ -1015,14 +1151,14 @@ function decorateBashExecution(
 			};
 			if (full) rows.push(layout.separator);
 			if (host.expanded || nonEmpty.length <= 5) {
-				for (const line of nonEmpty) rows.push(paintLine(line, "toolOutput"));
+				for (const line of nonEmpty) rows.push(paintLine(line, "text"));
 			} else {
-				rows.push(paintLine(nonEmpty[0], "toolOutput"));
-				rows.push(paintLine(nonEmpty[1], "toolOutput"));
+				rows.push(paintLine(nonEmpty[0], "text"));
+				rows.push(paintLine(nonEmpty[1], "text"));
 				rows.push(prefix + theme.fg("dim", "… more · ctrl+o"));
-				rows.push(paintLine(nonEmpty[nonEmpty.length - 3], "toolOutput"));
-				rows.push(paintLine(nonEmpty[nonEmpty.length - 2], "toolOutput"));
-				rows.push(paintLine(nonEmpty[nonEmpty.length - 1], "toolOutput"));
+				rows.push(paintLine(nonEmpty[nonEmpty.length - 3], "text"));
+				rows.push(paintLine(nonEmpty[nonEmpty.length - 2], "text"));
+				rows.push(paintLine(nonEmpty[nonEmpty.length - 1], "text"));
 			}
 		}
 		if (host.status === "error" && host.exitCode !== undefined) {

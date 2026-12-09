@@ -225,15 +225,28 @@ test("installStickyPrompt composites into TuiAltScreen, preserves scrollbar & ov
 	const root = new VStack([{ component: scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 }]);
 	tui.setLayoutRoot(root);
 
-	let activeTheme = testTheme;
+	const customTheme = Object.create(testTheme, { name: { value: "custom" } }) as Theme;
+	let activeTheme = customTheme;
 	const controller = installStickyPrompt(tui, () => activeTheme);
 
 	// Initial frame scrolls to end (body-line-30); sticky prompt should be pinned at top
 	tui.renderNow();
 	let screen = tui.getScreenLines().map(stripTerminalSequences);
 	assert.ok(screen[1].includes("❯ sticky prompt target"), screen.join("\n"));
+	assert.ok(!screen[3].includes("▲"), "non-Grok theme must not draw sticky ▲ indicator");
 	// Scrollbar column (col 79) preserved when scrollbar is always visible
 	assert.ok(screen[1][79] === "│" || screen[1][79] === "█", `scrollbar cell=${JSON.stringify(screen[1][79])}`);
+
+	// Grok theme draws centered muted ▲ indicator immediately below sticky band while preserving scrollbar
+	activeTheme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	tui.renderNow();
+	const styledArrowRow = tui.getScreenLines()[3];
+	const plainArrowRow = stripTerminalSequences(styledArrowRow);
+	assert.equal(plainArrowRow[40], "▲", `expected centered ▲ at col 40: ${JSON.stringify(plainArrowRow)}`);
+	assert.ok(styledArrowRow.includes(activeTheme.fg("muted", "▲")), "▲ must use muted fg");
+	assert.ok(plainArrowRow[79] === "│" || plainArrowRow[79] === "█", `scrollbar cell preserved on ▲ row: ${JSON.stringify(plainArrowRow[79])}`);
+	activeTheme = testTheme;
+	tui.renderNow();
 
 	// Overlay renders on top of sticky prompt
 	const overlayHandle = tui.showOverlay(new Text("MODAL OVERLAY", 1, 0), { anchor: "top-left", width: 20 });

@@ -1207,7 +1207,7 @@ export function toolRowLayout(width: number, fullscreen: boolean, pad: number, f
 	const bar = innerWidth >= 4 ? frame : "";
 	const gutter = bar ? `${bar}  ` : "";
 	const afterGutter = innerWidth - visibleWidth(gutter);
-	const desiredRight = fullscreen ? (frame ? 2 : 4) : 0;
+	const desiredRight = fullscreen ? 4 : 0;
 	const bodyWidth = afterGutter - Math.min(desiredRight, Math.max(0, afterGutter - 1));
 	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth };
 }
@@ -1549,11 +1549,19 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 	const glyph = context.isPartial ? "◇ " : "◆ ";
 
 	if (isCollapsedMuted) {
-		return [
+		const spans: HeaderSpan[] = [
 			{ text: glyph, color: "muted" },
 			{ text: verb, color: "muted", bold: true },
 			{ text: text.slice(verb.length) + suffix, color: "muted" },
 		];
+		if (name === "write") {
+			const content = string(args.content);
+			if (content) {
+				const count = content.replace(/\r?\n$/, "").split(/\r?\n/).length;
+				spans.push({ text: ` +${count}`, color: "success" });
+			}
+		}
+		return spans;
 	}
 
 	const diamondSpan: HeaderSpan = context.isError
@@ -1574,6 +1582,16 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 		spans.push({ text: info.path, color: "toolTitle", hex: extra?.path });
 		const tail = rest.slice(1 + info.path.length) + suffix;
 		if (tail) spans.push({ text: tail, color: "muted" });
+	} else if ((name === "grep" || name === "search") && !context.isError) {
+		const match = /^ ("(?:[^"\\]|\\.)*")(.*)$/.exec(rest);
+		if (match) {
+			spans.push({ text: " ", color: "toolTitle" });
+			spans.push({ text: match[1], color: "success" });
+			const tail = match[2] + suffix;
+			if (tail) spans.push({ text: tail, color: "toolTitle" });
+		} else if (rest + suffix) {
+			spans.push({ text: rest + suffix, color: verbColor });
+		}
 	} else {
 		if (rest + suffix) spans.push({ text: rest + suffix, color: verbColor });
 	}
@@ -1952,7 +1970,7 @@ function splitShellErrorStatus(text: string): { body: string; status?: string } 
 function renderers(name: string, fullscreen: () => boolean, native?: ToolRenderers): ToolRenderers {
 	const shell = commandShells.get(name);
 	const executionStyle = executionTools.has(name);
-	const hasRail = executionStyle || name === "codemode" || name === "edit";
+	const hasRail = executionStyle || name === "codemode";
 	const agent = name === "Agent" || name === "SubagentWorkflow";
 	const { renderCall: nativeCall, renderResult: nativeResult } = native ?? {};
 	return {
@@ -1994,7 +2012,7 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 			const framed = fullscreen();
 			const status = name === "Agent" ? string(details.status) : "";
 			const failed = context.isError || status === "error";
-			const color: ThemeColor = failed ? "error" : "toolOutput";
+			const color: ThemeColor = failed ? "error" : shell ? "text" : "toolOutput";
 			const background = framed && !(executionStyle && failed) ? "toolPendingBg" : undefined;
 			// Only the provider can draw its live workflow tree and foreground handoff hint.
 			const liveAgent = !failed && (status === "running" || (name === "SubagentWorkflow" && string(details.taskId)));
@@ -2044,7 +2062,7 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 				if (shellSplit?.status && shellSplit.body.trimEnd()) {
 					const body = preview(
 						shellSplit.body.replace(/\r?\n$/, ""),
-						"toolOutput",
+						"text",
 						expanded ? undefined : lines,
 						{
 							rail: "error",

@@ -145,6 +145,7 @@ export function highlightCommand(source: string, shell: "bash" | "powershell", t
 	let index = 0;
 	let inWord = false;
 	let atCommand = true;
+	let afterFdDup = false;
 	let runStart = 0;
 	let runColor: ThemeColor | undefined;
 	const len = source.length;
@@ -154,6 +155,8 @@ export function highlightCommand(source: string, shell: "bash" | "powershell", t
 		const chCode = source.charCodeAt(start);
 		let spanEnd = start;
 		let color: ThemeColor | undefined;
+		const prevFdDup = afterFdDup;
+		afterFdDup = false;
 
 		if (chCode < 128 && (CHAR_FLAGS[chCode] & FLAG_WS) !== 0) {
 			spanEnd = start + 1;
@@ -185,7 +188,13 @@ export function highlightCommand(source: string, shell: "bash" | "powershell", t
 			((separator.lastIndex = start), separator.test(source))
 		) {
 			spanEnd = separator.lastIndex;
-			color = "syntaxKeyword";
+			const sep = source.slice(start, spanEnd);
+			if (!powershell && (sep.includes(">") || sep.includes("<"))) {
+				color = "syntaxOperator";
+				if (sep === ">&" || sep === "<&") afterFdDup = true;
+			} else {
+				color = "syntaxKeyword";
+			}
 			for (let k = start; k < spanEnd; k++) {
 				const c = source.charCodeAt(k);
 				if (c < 128 && (CHAR_FLAGS[c] & FLAG_CMD_BREAK) !== 0) {
@@ -264,7 +273,14 @@ export function highlightCommand(source: string, shell: "bash" | "powershell", t
 				inWord = true;
 				continue;
 			}
-			if (wholeWord && (chCode === 33 || chCode === 123 || chCode === 125 || chCode === 91 || chCode === 93 || powershell) && wordOperator.test(text)) {
+			if (
+				!powershell &&
+				wholeWord &&
+				((prevFdDup && /^(?:\d+|-)$/.test(text)) || ((nextCode === 60 || nextCode === 62) && /^\d+$/.test(text)))
+			) {
+				color = "syntaxNumber";
+				atCommand = false;
+			} else if (wholeWord && (chCode === 33 || chCode === 123 || chCode === 125 || chCode === 91 || chCode === 93 || powershell) && wordOperator.test(text)) {
 				color = "syntaxKeyword";
 				atCommand = true;
 			} else if (!inWord && atCommand) {

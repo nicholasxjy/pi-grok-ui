@@ -15,6 +15,7 @@ export interface GrokExtraPalette {
 	readonly bgDark: string;
 	readonly bgLight: string;
 	readonly bgHighlight: string;
+	readonly welcomeSelectedBg: string;
 	readonly welcomeBorder: string;
 	readonly grayBright: string;
 	readonly grayBrightUnfocused: string;
@@ -35,6 +36,7 @@ const NIGHT_EXTRA: GrokExtraPalette = {
 	bgDark: "#1C1C1C",
 	bgLight: "#242424",
 	bgHighlight: "#363636",
+	welcomeSelectedBg: "#363636",
 	welcomeBorder: "#333333",
 	grayBright: "#808080",
 	grayBrightUnfocused: "#5C5C5C",
@@ -55,11 +57,12 @@ const DAY_EXTRA: GrokExtraPalette = {
 	bgDark: "#E4E4E4",
 	bgLight: "#DEDEDE",
 	bgHighlight: "#C6C6C6",
+	welcomeSelectedBg: "#DCDCDC",
 	welcomeBorder: "#CDCDCD",
 	grayBright: "#888888",
 	grayBrightUnfocused: "#AAAAAA",
 	unfocusedChevron: "#BEBEBE",
-	unfocusedPlaceholder: "#A5A5A5",
+	unfocusedPlaceholder: "#9F9F9F",
 	accentTool: "#626262",
 	path: "#C3691E",
 	command: "#2F64D2",
@@ -120,6 +123,19 @@ export function fgSlot(
 		return styleTextWithAnsi(text, cachedFgAnsi(hex, theme.getColorMode()), undefined, options);
 	}
 	return theme.style(text, { fg: fallback, ...options });
+}
+
+export function bgSlot(
+	theme: Theme,
+	hex: string | undefined,
+	fallback: Parameters<Theme["bg"]>[0],
+	text: string,
+): string {
+	if (hex) {
+		const bg = cachedBgAnsi(hex, theme.getColorMode());
+		return `${bg}${text.replaceAll("\x1b[49m", bg)}\x1b[49m`;
+	}
+	return theme.bg(fallback, text);
 }
 
 export function fgAnsiFor(theme: Theme, hex: string | undefined, fallback: ThemeColor): string {

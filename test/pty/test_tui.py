@@ -19,7 +19,7 @@ WIDE = 100
 NARROW = 38
 HEIGHT = 40
 MODEL = "PTY Model · pty-fixture"
-REASONING_MODEL = "PTY Reasoning(xhigh) · pty-fixture"
+REASONING_MODEL = "PTY Reasoning · pty-fixture (xhigh)"
 MODEL_OPTION = "pty-model [pty-fixture]"
 WELCOME_OPTIONS = ("Resume session", "Select model", "Changelog", "Quit")
 SHORTCUTS = ("Enter:send", "Shift+Enter:newline", "Ctrl+O:tools", "/hotkeys:shortcuts")
@@ -210,7 +210,7 @@ def welcome_rows(screen):
     return [
         index for index, line in enumerate(screen.splitlines())
         if any(
-            re.match(rf"^\s*(?:│\s*[\u2800-\u28ff ]+\s+)?{re.escape(label)}\s{{2,}}\S", line)
+            re.match(rf"^\s*(?:│\s*[\u2800-\u28ff ]+\s+)?{re.escape(label)}\s{{2,}}[^\s│]", line)
             for label in WELCOME_OPTIONS
         )
     ]
@@ -346,7 +346,8 @@ def verify_fixed_topbar(term):
     def assert_sticky(screen):
         lines = screen.splitlines()
         assert not lines[2].rstrip("│┃ "), screen
-        assert is_sent_prompt(lines[3], stream_prompt), screen
+        assert not lines[3].rstrip("│┃ "), screen
+        assert is_sent_prompt(lines[4], stream_prompt), screen
         assert screen.count(f"❯ {stream_prompt}") == 1, screen
 
     def jump_to_bottom(screen):
@@ -382,7 +383,7 @@ def verify_fixed_topbar(term):
     screen = term.wait("narrow transcript still follows the end", lambda s: last in s and composer(s, NARROW))
     assert_topbar(term, screen, shortened=True)
     assert_sticky(screen)
-    term.click(10, 4)
+    term.click(10, 5)
     screen = term.wait("clicking the shifted sticky prompt reveals the start of the turn", lambda s: (
         first in s and last not in s
     ))
@@ -518,7 +519,7 @@ def verify(term):
     assert_tool_background(styled, "pty-bash-output", "night", WIDE)
     assert_tool_background(styled, "pty-code-output", "night", WIDE)
     assert SCRIPT_DETAIL not in screen, screen
-    expanded_height = HEIGHT + 8
+    expanded_height = HEIGHT + 12
     term.resize(WIDE, expanded_height)
     term.wait("taller viewport for expanded tool rows", lambda screen: len(screen.splitlines()) == expanded_height)
     term.key("C-o")
@@ -621,8 +622,8 @@ def verify_palette(term):
         SCRIPT_DETAIL in screen and f"❯ {PROMPT}" in screen
     ))
     if "pty-read-output" not in screen:
-        assert is_sent_prompt(screen.splitlines()[3], PROMPT), screen
-        term.click(10, 4)
+        assert is_sent_prompt(screen.splitlines()[4], PROMPT), screen
+        term.click(10, 5)
         term.wait("clicking sticky prompt reveals expanded read output", lambda screen: (
             "pty-read-output" in screen and SCRIPT_DETAIL in screen
         ))
@@ -747,7 +748,7 @@ def assert_tool_background(styled, marker, palette, width, *, railed=True):
     row_end = text.index("\n", start)
     row = text[row_start:row_end]
     prefix = re.match(r"^ *┃  " if railed else r"^     ", row)
-    end_margin = 2 if railed else 4
+    end_margin = 4
     assert prefix and len(row) == width, (marker, row, styled)
     fill = theme_color(palette, "toolPendingBg", background=True)
     canvas = theme_canvas_bg(palette)

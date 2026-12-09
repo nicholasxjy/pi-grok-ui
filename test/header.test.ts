@@ -87,7 +87,7 @@ test("fullscreen topbar uses the theme's diff colors for Git counts", () => {
 		const path = `${location.directory} · main`;
 		assert.equal(header.renderTopbar(80), `  ${theme.fg("dim", path)} ${counts}`);
 		header.setWelcome(false);
-		const expectedUsage = `${theme.fg("text", "1.3k")}${theme.fg("muted", " / 200k")}`;
+		const expectedUsage = theme.fg("text", "1.3k / 200k");
 		const left = `${theme.fg("accent", path)} ${counts}`;
 		const gap = " ".repeat(76 - visibleWidth(left) - visibleWidth(expectedUsage));
 		assert.equal(header.renderTopbar(80), `  ${left}${gap}${expectedUsage}`);
@@ -104,13 +104,13 @@ test("topbar preserves unrestricted host output and detaches from nested layouts
 	tui.setLayoutRoot(host);
 	const topbar = installTopbar(tui, header);
 	const lines = () => tui.render(80).map(line => stripTerminalSequences(line).trim());
-	assert.deepEqual(lines(), ["", "~/资料/界中語 · main", "host output"]);
+	assert.deepEqual(lines(), ["", "~/资料/界中語 · main", "", "host output"]);
 
 	const outer = new VStack([tui.root]);
 	tui.setLayoutRoot(outer);
 	topbar.sync();
 	assert.equal(tui.root, outer);
-	assert.deepEqual(lines(), ["", "~/资料/界中語 · main", "host output"]);
+	assert.deepEqual(lines(), ["", "~/资料/界中語 · main", "", "host output"]);
 
 	topbar.dispose();
 	assert.equal(tui.root, outer);
@@ -162,6 +162,72 @@ test("wide welcome card matches Grok 1.0.104 side-by-side layout and header/menu
 
 		header.setWelcome(false);
 		assert.ok(header.renderTopbar(100).includes(accentHex));
+	}
+});
+
+test("welcome card styles selection per theme, colors truncated notes, expands wide changelog, and formats 60x24 stacked", () => {
+	for (const [appearance, selBg, accentToolHex] of [
+		["dark", "\x1b[48;2;54;54;54m", "\x1b[38;2;120;120;120m"],
+		["light", "\x1b[48;2;220;220;220m", "\x1b[38;2;98;98;98m"],
+	] as const) {
+		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
+		const { header, terminal, view } = setup("fullscreen", theme);
+		terminal.rows = 35;
+		const internals = header as unknown as { notes: string[] };
+		internals.notes = [
+			"First very long release note entry designed to overflow seventy-one display cells cleanly",
+			"Second release note entry",
+			"Third release note entry",
+		];
+		header.invalidate();
+		const expanded = header.render(100);
+		const plainExpanded = expanded.map(stripTerminalSequences);
+		const top = plainExpanded.findIndex((line) => line.includes("╭"));
+		const bottom = plainExpanded.findIndex((line) => line.includes("╰"));
+		assert.equal(bottom - top, 15, `${appearance} expanded card must be 16 rows tall`);
+		const headerLine = expanded.find((line) => line.includes("Changelog") && line.includes("\x1b[2m"));
+		assert.ok(headerLine?.includes(`${accentToolHex}\x1b[2mChangelog`), "Changelog header uses accentTool + dim");
+		const bulletLine = expanded.find((line) => line.includes("First very long release note"));
+		assert.ok(bulletLine?.includes("• First"), "wide changelog bullet uses leading space and bullet");
+		assert.ok(!bulletLine?.includes("\x1b[39m…"), "truncated ellipsis must stay colored");
+
+		// Select first item in expanded layout and verify hit + theme selection bg
+		view.screen = [header.renderTopbar(100), ...expanded];
+		assert.equal(header.handleWelcomeInput("\x1b[B"), true);
+		const selectedWide = header.render(100);
+		const selRow = selectedWide.find((line) => line.includes("Resume session"))!;
+		assert.ok(selRow.includes(selBg), `${appearance} welcome selection must use ${selBg}`);
+		const resumeIdx = selectedWide.indexOf(selRow);
+		assert.ok(resumeIdx > top + 9 && resumeIdx < bottom, "actions sit below logo in expanded card");
+		const quitPlain = stripTerminalSequences(selectedWide.find((l) => l.includes("Quit"))!);
+		const quitIdx = selectedWide.findIndex((l) => l.includes("Quit"));
+		assert.deepEqual(
+			header.handleMouse({ type: "click", button: "left", x: quitPlain.indexOf("Quit"), y: quitIdx } as TuiMouseEvent),
+			{ handled: true, render: true },
+		);
+		assert.deepEqual(view.opened, ["/quit"]);
+
+		// Compact wide subtitle ellipsis stays colored inside muted span
+		internals.notes = [];
+		header.clearSelection();
+		header.invalidate();
+		const { header: longCompact } = setup("fullscreen", theme);
+		(longCompact as unknown as { notes: string[] }).notes = ["A".repeat(120)];
+		terminal.rows = 35;
+		const longNarrowHeight = longCompact.render(100);
+		assert.ok(longNarrowHeight.every((l) => !l.includes("\x1b[39m…")), "ellipsis must not reset color before drawing");
+
+		// 60x24 stacked layout shows actions + dimmed Changelog header + accentTool bullets
+		const { header: stacked, terminal: stTerm } = setup("fullscreen", theme);
+		stTerm.rows = 24;
+		(stacked as unknown as { notes: string[] }).notes = internals.notes = ["First item", "Second item", "Third item"];
+		stacked.invalidate();
+		const stackedRows = stacked.render(60);
+		assert.ok(stackedRows.length <= 19, `60x24 stacked rows ${stackedRows.length} must fit height - 5`);
+		const chRow = stackedRows.find((r) => r.includes("Changelog") && r.includes("\x1b[2m"))!;
+		assert.ok(chRow.includes(`${accentToolHex}\x1b[2mChangelog`));
+		const stBullet = stackedRows.find((r) => r.includes("• First item"))!;
+		assert.ok(stBullet.includes(accentToolHex));
 	}
 });
 

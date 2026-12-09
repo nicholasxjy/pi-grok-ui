@@ -4,7 +4,7 @@ import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, isViewportTUI, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
 import type { Component, TerminalColorMode, TUI, TuiMainScreenRenderState, TuiMouseEvent, ViewportTUI } from "@earendil-works/pi-tui";
-import { fgSlot, grokExtra } from "./palette.ts";
+import { bgSlot, fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 
 // Braille silhouettes as displayed by the full and compact Grok welcome screens.
@@ -258,7 +258,7 @@ export class SessionHeader implements Component {
 		if (this.theme.getBgAnsi("selectedBg") === "\x1b[49m") {
 			return aligned(this.theme.style(`❯ ${action.label}`, { fg: "text", bold: true }), keyHint, width);
 		}
-		return this.theme.bg("selectedBg", content);
+		return bgSlot(this.theme, grokExtra(this.theme)?.welcomeSelectedBg, "selectedBg", content);
 	}
 
 	private renderWide(width: number, height: number, hints: string[]) {
@@ -272,9 +272,32 @@ export class SessionHeader implements Component {
 		const edge = fgSlot(this.theme, extra?.welcomeBorder, "borderMuted", "│");
 		const row = (s: string) => margin + edge + truncateToWidth(s, boxWidth - 2, "…", true) + edge;
 		const border = (left: string, right: string) => margin + fgSlot(this.theme, extra?.welcomeBorder, "borderMuted", left + "─".repeat(boxWidth - 2) + right);
-		for (let i = 0; i < Math.floor((height - 19) / 3); i++) this.rows.push("");
+		if (this.notes.length > 0 && height >= 26) {
+			for (let i = 0; i < Math.max(0, Math.floor((height - 24) / 3) - 1); i++) this.rows.push("");
+			this.rows.push(border("╭", "╮"), row(""));
+			const rightPane = [
+				this.title,
+				"",
+				fgSlot(this.theme, extra?.accentTool, "muted", "Changelog", { dim: true }),
+				"",
+				...this.notes.slice(0, 3).map((note) =>
+					fgSlot(this.theme, extra?.accentTool, "muted", truncateToWidth(` • ${note}`, menuWidth, "…")),
+				),
+			];
+			for (let i = 0; i < LOGO.length; i++) {
+				const logo = `  ${this.theme.fg("muted", LOGO[i])}   `;
+				this.rows.push(row(logo + truncateToWidth(rightPane[i] ?? "", menuWidth, "…")));
+			}
+			this.rows.push(row(""));
+			for (let i = 0; i < ACTIONS.length; i++) {
+				this.rows.push(row(" ".repeat(labelInset) + this.menuRow(i, menuX, menuWidth, hints[i])));
+			}
+			this.rows.push(row(""), border("╰", "╯"));
+			return;
+		}
+		for (let i = 0; i < Math.max(0, Math.floor((height - 19) / 3) - 1); i++) this.rows.push("");
 		this.rows.push(border("╭", "╮"), row(""));
-		const subtitle = this.theme.fg("muted", this.notes[0] ?? TIPS[0]);
+		const subtitle = this.theme.fg("muted", truncateToWidth(this.notes[0] ?? TIPS[0], menuWidth, "…"));
 		const rightPane = [this.title, subtitle, ""];
 		for (let i = 0; i < LOGO.length; i++) {
 			const logo = `  ${this.theme.fg("muted", LOGO[i])}   `;
@@ -288,19 +311,33 @@ export class SessionHeader implements Component {
 		this.rows.push(row(""), border("╰", "╯"));
 	}
 
-	private renderStacked(width: number, height: number, room: number, hints: string[], info: string[]) {
+	private renderStacked(width: number, height: number, room: number, hints: string[], info: { text: string; header?: boolean }[]) {
+		const extra = grokExtra(this.theme);
 		const menuWidth = Math.min(room, 50);
 		const menuX = Math.floor((width - menuWidth) / 2);
 		const pad = " ".repeat(menuX);
-		let logo: readonly string[] = height >= 23 ? SMALL_LOGO : [];
+		let logo: readonly string[] = height >= 26 ? SMALL_LOGO : [];
 		if (height >= 32) logo = LOGO;
-		const showInfo = height >= 26;
+		const showInfo = height >= 20;
 		const spare = height - 10 - logo.length - ACTIONS.length - (showInfo ? info.length + 1 : 0);
-		for (let i = 0; i < Math.floor(spare / 3); i++) this.rows.push("");
+		for (let i = 0; i < Math.max(0, Math.floor(spare / 3) - 1); i++) this.rows.push("");
 		for (const line of logo) this.rows.push(" ".repeat(Math.floor((width - visibleWidth(line)) / 2)) + this.theme.fg("muted", line));
 		this.rows.push("");
 		for (const [i, hint] of hints.entries()) this.rows.push(pad + this.menuRow(i, menuX, menuWidth, hint));
-		if (showInfo) this.rows.push("", ...info.map(line => pad + truncateToWidth(line, menuWidth, "…")));
+		if (showInfo) {
+			this.rows.push("");
+			for (const item of info) {
+				if (!item.text) {
+					this.rows.push("");
+					continue;
+				}
+				const clipped = truncateToWidth(item.text, menuWidth, "…");
+				const styled = item.header
+					? fgSlot(this.theme, extra?.accentTool, "muted", clipped, { dim: true })
+					: fgSlot(this.theme, extra?.accentTool, "muted", clipped);
+				this.rows.push(pad + styled);
+			}
+		}
 	}
 
 	renderTopbar(width: number): string {
@@ -310,10 +347,7 @@ export class SessionHeader implements Component {
 		const usage = !this.welcome ? (this.data.usage?.() ?? "") : "";
 		let right = "";
 		if (usage && room - visibleWidth(usage) >= 10) {
-			const slashAt = usage.indexOf(" / ");
-			right = slashAt >= 0
-				? this.theme.fg("text", usage.slice(0, slashAt)) + this.theme.fg("muted", usage.slice(slashAt))
-				: this.theme.fg("muted", usage);
+			right = this.theme.fg("text", usage);
 		}
 		const leftRoom = right ? room - visibleWidth(right) - 2 : room;
 		const { label, counts } = formatLocation(this.data.location(), leftRoom);
@@ -381,8 +415,11 @@ export class SessionHeader implements Component {
 
 		const hints = [h0, h1, h2, h3];
 		const items = this.notes.length ? this.notes : TIPS;
-		const info = [this.notes.length ? "Changelog" : "Shortcuts", "", ...items.map(item => `• ${item}`)]
-			.map(line => theme.fg("muted", line));
+		const info = [
+			{ text: this.notes.length ? "Changelog" : "Shortcuts", header: true },
+			{ text: "" },
+			...items.map(item => ({ text: `• ${item}` })),
+		];
 		if (width >= 90 && height >= 26) this.renderWide(width, height, hints);
 		else this.renderStacked(width, height, width - 2 * statusInset(width), hints, info);
 		return rows;
@@ -408,7 +445,7 @@ class TopbarLayout extends VStack {
 
 export function installTopbar(tui: TUI, header: SessionHeader) {
 	const row: Component = {
-		render: width => (tui.terminal.rows >= 14 ? ["", header.renderTopbar(width)] : [header.renderTopbar(width)]),
+		render: width => (tui.terminal.rows >= 14 ? ["", header.renderTopbar(width), ""] : [header.renderTopbar(width)]),
 		invalidate() {},
 	};
 	let layout: { host: Component; fixed: VStack } | undefined;

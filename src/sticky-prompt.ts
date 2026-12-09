@@ -10,6 +10,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { Component, ScrollView, TerminalColorMode, TUI } from "@earendil-works/pi-tui";
+import { grokExtra } from "./palette.ts";
 
 const MAX_STICKY_CONTENT_LINES = 2;
 const MIN_VIEWPORT_HEIGHT = 5;
@@ -35,6 +36,7 @@ export interface PromptSpan {
 export interface StickyOverlay {
 	lines: readonly string[];
 	targetRow: number;
+	showArrow?: boolean;
 }
 
 export interface StickyPromptController {
@@ -326,7 +328,8 @@ export function resolveStickyPrompt(
 		}
 	}
 
-	return { lines: visibleLines, targetRow: active.startRow };
+	const showArrow = !compact && visibleLines.length === stickyHeight && viewportHeight >= FULL_STICKY_MIN_VIEWPORT_HEIGHT + 2;
+	return { lines: visibleLines, targetRow: active.startRow, showArrow };
 }
 
 function findScrollViewBox(box: LayoutBox, scrollView: ScrollView): LayoutBox | undefined {
@@ -408,9 +411,10 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 			const documentRoot = box?.children[0]?.component;
 			if (!box || !documentRoot || box.clip.width <= 0 || box.clip.height <= 0) return base;
 
+			const theme = getTheme();
 			const contentWidth = scrollView.getContentWidth(box.rect.width);
 			const prompts = getPrompts(documentRoot, contentWidth);
-			const sticky = resolveStickyPrompt(prompts, scrollView.scrollTop, box.clip.height, contentWidth, getTheme(), formatCache);
+			const sticky = resolveStickyPrompt(prompts, scrollView.scrollTop, box.clip.height, contentWidth, theme, formatCache);
 			if (!sticky) return base;
 
 			const scrollbarCol = scrollView.isScrollbarVisible ? box.rect.x + box.rect.width - 1 : undefined;
@@ -438,6 +442,19 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 					out[row] = line;
 				} else {
 					out[row] = compositeTuiLine(out[row] ?? "", line, startCol, compositeWidth, width);
+				}
+			}
+
+			if (sticky.showArrow && grokExtra(theme)) {
+				const arrowRow = topRow + sticky.lines.length;
+				if (arrowRow < maxRow - 1 && !isImageLine(out[arrowRow] ?? "")) {
+					const arrowCol = Math.min(compositeWidth - 1, Math.max(0, Math.floor(width / 2) - startCol));
+					const arrowLine = " ".repeat(arrowCol) + theme.fg("muted", "▲") + " ".repeat(Math.max(0, compositeWidth - arrowCol - 1));
+					if (startCol === 0 && compositeWidth >= width) {
+						out[arrowRow] = arrowLine;
+					} else {
+						out[arrowRow] = compositeTuiLine(out[arrowRow] ?? "", arrowLine, startCol, compositeWidth, width);
+					}
 				}
 			}
 

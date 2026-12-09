@@ -80,7 +80,7 @@ function assertPanel(
 	const innerWidth = width - outer;
 	const prefixWidth = fullscreen && hasRail && innerWidth >= 4 ? 3 : 0;
 	const afterGutter = innerWidth - prefixWidth;
-	const desiredRight = fullscreen ? (hasRail ? 2 : 4) : 0;
+	const desiredRight = fullscreen ? 4 : 0;
 	const endMargin = fullscreen ? Math.min(desiredRight, Math.max(0, afterGutter - 1)) : 0;
 	const start = outer + (fullscreen ? prefixWidth : 0);
 	const end = width - (fullscreen ? endMargin : 0);
@@ -322,30 +322,40 @@ test("local search quotes patterns and shows the glob and directory", () => {
 		const workspace = search({ ...args, path: "." }, testTheme, context());
 		assert.deepEqual(visible(workspace.render(100)), [`${indent}◆ Search "one \\"two\\"" in *.ts`]);
 		const unfiltered = search({ pattern: "one", path: "." }, testTheme, context());
-		assert.deepEqual(visible(unfiltered.render(100)), [`${indent}◆ Search "one" in .`]);
+		const [searchLine] = unfiltered.render(100);
+		assert.deepEqual(visible([searchLine]), [`${indent}◆ Search "one" in .`]);
+		assertStyle(searchLine, '"one"', { fg: testTheme.getFgAnsi("success") });
+		assertStyle(searchLine, "in .", { fg: testTheme.getFgAnsi("toolTitle") });
 	}
+	const writeCollapsed = renderer("write").call({ path: "created.txt", content: "one\ntwo\n" }, testTheme, context()).render(100);
+	assert.deepEqual(visible(writeCollapsed), [`${indent}◆ Write created.txt +2`]);
+	assertStyle(writeCollapsed[0], "Write created.txt", { fg: testTheme.getFgAnsi("muted") });
+	assertStyle(writeCollapsed[0], "+2", { fg: testTheme.getFgAnsi("success") });
 });
 
-test("diff additions and removals match Grok 1.0.104 line numbers, code colors, and backgrounds", () => {
+test("diff additions and removals match Grok 1.0.106 line numbers, code colors, and backgrounds without a left rail", () => {
 	const diff = " 1 before\n-2 removed\n+2 added";
 	for (const appearance of ["dark", "light"] as const) {
 		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
 		const rowsFull = renderer("edit", () => true).result(
 			{ content: [text("Applied")], details: { diff } }, { expanded: false, isPartial: false }, theme, context()).render(70);
-		assert.equal(visible(rowsFull)[0], "  ┃");
+		assert.equal(visible(rowsFull)[0], "");
 		const [, before, removed, added] = rowsFull;
 		assertDefaultBackground([before]);
-		assertStyle(before, "┃", { fg: theme.getFgAnsi("toolDiffAdded") });
+		assert.ok(!stripTerminalSequences(before).includes("┃"));
 		assertStyle(before, "1", { fg: theme.getFgAnsi("muted"), bg: "" });
 		assertStyle(before, "before", { fg: theme.getFgAnsi("toolOutput"), bg: "" });
 		assertStyle(removed, "2", { fg: theme.getFgAnsi("toolDiffRemoved"), bg: "" });
 		assertStyle(removed, "removed", { fg: theme.getFgAnsi("toolOutput"), bg: theme.getBgAnsi("toolErrorBg") });
 		assertStyle(added, "2", { fg: theme.getFgAnsi("toolDiffAdded"), bg: "" });
 		assertStyle(added, "added", { fg: theme.getFgAnsi("toolOutput"), bg: theme.getBgAnsi("toolSuccessBg") });
+		assert.equal(visibleWidth(stripTerminalSequences(added).replace(/ +$/, "")), 15);
+		// Diff background ends at width - 4 (column 66 on width 70)
+		assert.equal(visibleWidth(added), 66);
 		assert.deepEqual(visible([before, removed, added]), [
-			"  ┃    1  before",
-			"  ┃    2  removed",
-			"  ┃    2  added",
+			"       1  before",
+			"       2  removed",
+			"       2  added",
 		]);
 
 		const rowsReg = renderer("edit", () => false).result(
@@ -368,7 +378,7 @@ test("diff additions and removals retain signs and foreground with empty backgro
 		assertStyle(removed, "-2 removed", { fg: theme.getFgAnsi("toolDiffRemoved") });
 		assertStyle(added, "+2 added", { fg: theme.getFgAnsi("toolDiffAdded") });
 		assertDefaultBackground(rendered);
-		const prefix = fullscreen ? gutter : "  │ ";
+		const prefix = fullscreen ? indent : "  │ ";
 		assert.deepEqual(visible([removed, added]), [`${prefix}-2 removed`, `${prefix}+2 added`]);
 	}
 });
@@ -758,7 +768,7 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 			]);
 			assert.doesNotMatch(result.join("\n"), /\x1b\[31m/);
 			const [first, , last] = fullscreen ? result.slice(1) : result;
-			const color = testTheme.getFgAnsi("toolOutput");
+			const color = testTheme.getFgAnsi("text");
 			for (const [line, marker] of [[first, "rg --context 2"], [last, "'needle|other'"]]) {
 				assertStyle(line, marker, { fg: color });
 			}
@@ -769,6 +779,12 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 	const builtinCall = renderer("bash").call({ command: "printf 'ready\\n'" }, testTheme, context()).render(80);
 	assertStyle(builtinCall[1], "printf", { fg: testTheme.getFgAnsi("syntaxType") });
 	assertStyle(builtinCall[1], "ready\\n", { fg: testTheme.getFgAnsi("syntaxString") });
+
+	const redirectCall = renderer("bash").call({ command: "echo bash-oops >&2; 2>out.log" }, testTheme, context()).render(100);
+	assertStyle(redirectCall[1], ">&", { fg: testTheme.getFgAnsi("syntaxOperator") });
+	assertStyle(redirectCall[1], "2", { fg: testTheme.getFgAnsi("syntaxNumber") });
+	assertStyle(redirectCall[1], ";", { fg: testTheme.getFgAnsi("syntaxKeyword") });
+	assertStyle(redirectCall[1], ">", { fg: testTheme.getFgAnsi("syntaxOperator") });
 });
 
 test("shell previews keep head-2/tail-3 lines and render failures with output panel plus red exit code", () => {
@@ -1164,7 +1180,7 @@ test("collapsed fullscreen Bash output keeps full ZWJ emoji rows without mid-clu
 	const expanded = visible(bash.result({ content: [text(output)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true })).render(80));
 	assert.equal(collapsed[1], expanded[1]);
 	assert.equal(collapsed[2], expanded[2]);
-	assert.equal(visibleWidth(collapsed[2].slice(5)), 72);
+	assert.equal(visibleWidth(collapsed[2].slice(5)), 70);
 });
 
 test("regular-mode wrapping matches pi-tui for CJK punctuation, halfwidth katakana, and standalone NFKD marks", () => {
