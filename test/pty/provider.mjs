@@ -1,10 +1,25 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
+import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 const prompt = "PTY exercise 界中語";
-const skillInvocation = /^<skill name="pty-skill" location="[^"\n]+\/pty-skill\/SKILL\.md">\n.*\bskill-source-marker\b.*\bskill-code-tail\b.*\n<\/skill>\n\nPTY skill request$/s;
+const skillInvocation = /^<skill name="pty-skill" location="[^"\n]+\/pty-skill\/SKILL\.md">\n.*\bskill-source-marker\b.*\bskill-code-tail\b.*\n<\/skill>(?:\n\n(PTY skill request(?: native)?))?$/s;
+const inlineSkillPrompt = "please use /pty-skill with (/pty-skill) and /pty-skill, here";
+const slashProsePrompt = "Use (/pty-skill) and /pty-skill, and /unknown-skill here";
+const skillRead = {
+  type: "toolCall",
+  id: "pty-skill-read",
+  name: "read",
+  arguments: { path: resolve("../agent/skills/pty-skill/SKILL.md") },
+};
+
+function textContent(message) {
+  return typeof message?.content === "string"
+    ? message.content
+    : message?.content.filter((block) => block.type === "text").map((block) => block.text).join("");
+}
 const script = [
   "// Summary: Read the nested fixture",
   "// pty-script-detail",
@@ -269,10 +284,17 @@ export default function (pi) {
     })),
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream();
-      const last = context.messages.findLast((message) => message.role !== "system");
-      const userText = typeof last?.content === "string"
-        ? last.content
-        : last?.content.filter((block) => block.type === "text").map((block) => block.text).join("");
+      const messages = context.messages.filter((message) => message.role !== "system");
+      const last = messages.at(-1);
+      const userText = textContent(last);
+      const skill = last?.role === "user" ? skillInvocation.exec(userText) : null;
+      const turn = last?.role === "user" ? messages.slice(messages.findLastIndex((message) => message.role === "assistant") + 1) : [];
+      const inlineUsers = turn.filter((message) => message.role === "user").map(textContent);
+      const inlineSkill = userText === inlineSkillPrompt && inlineUsers.length === 1;
+      const skillResult = last?.role === "toolResult" && last.toolCallId === skillRead.id
+        && !last.isError && userText.includes("skill-code-tail");
+      if (skill) appendFileSync("skill-input.jsonl", JSON.stringify([userText]) + "\n");
+      if (inlineUsers.includes(inlineSkillPrompt)) appendFileSync("skill-input.jsonl", JSON.stringify(inlineUsers) + "\n");
       const fixtureCalls = [
         [transcriptPrompt, transcriptCalls],
         [parity106Prompt, parity106Calls],
@@ -287,14 +309,18 @@ export default function (pi) {
       const index = activeCalls.findIndex((call) => call.id === last?.toolCallId);
       const expectedError = ["pty-dial-failure", "pty-106-bash-err", "pty-wave-model-error"].includes(activeCalls[index]?.id);
       const validResult = last?.role === "toolResult" && index !== -1 && Boolean(last.isError) === expectedError;
-      const call = last?.role === "user" && userText === fixturePrompt
+      const call = inlineSkill ? skillRead : last?.role === "user" && userText === fixturePrompt
         ? activeCalls[0]
         : validResult ? activeCalls[index + 1] : undefined;
       const finished = validResult && index === activeCalls.length - 1;
       const stickyMatch = last?.role === "user" && userText.startsWith("PTY sticky ")
         ? userText.split("\n")[0].slice("PTY sticky ".length).trim()
         : undefined;
-      const skill = last?.role === "user" && skillInvocation.test(userText);
+      const slashProse = last?.role === "user" && userText === slashProsePrompt;
+      const skillReply = slashProse ? "PTY slash prose finished" : skillResult ? "PTY inline skill finished" : skill && (
+        skill[1] === "PTY skill request" ? "PTY skill finished"
+          : skill[1] ? "PTY skill finished native" : "PTY skill finished without arguments"
+      );
       const regression = last?.role === "user" && (
         userText.match(/\bpty-prompt-(\S+)/)?.[1] ??
         (Array.isArray(last.content) && last.content.some((block) => block.type === "image") ? "image-only" : undefined)
@@ -304,8 +330,8 @@ export default function (pi) {
         ? `PTY prompt received ${regression}`
         : stickyMatch
           ? Array.from({ length: 55 }, (_, i) => `sticky-${stickyMatch}-line-${String(i + 1).padStart(2, "0")}`).join("\n\n")
-          : skill
-            ? "PTY skill finished"
+          : skillReply
+            ? skillReply
             : finished && activeCalls === parity106Calls
               ? parity106Markdown
               : finished

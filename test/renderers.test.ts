@@ -66,6 +66,9 @@ function assertDefaultBackground(lines: readonly string[], label = "transcript r
 	for (const line of lines) assert.ok(styledRuns(line).every(({ bg }) => !bg), label);
 }
 
+// Check the rest of a live row independently of the animated rail cell.
+const withoutRailBackground = (line: string) => line.replace(/[┃│]/, "\x1b[49m$&");
+
 function assertPanel(
 	lines: readonly string[],
 	width: number,
@@ -178,17 +181,33 @@ test("tool loading follows the rendered rows across call and result, then stops 
 	assertStyle(rows[1], "┃", { fg: testTheme.getFgAnsi("success") });
 });
 
-test("a running tool without a left rail animates just its diamond", (t) => {
+test("pending and executing file calls show a loading rail and panel in both modes", (t) => {
 	let now = 0;
 	t.mock.method(performance, "now", () => now);
-	const call = renderer("read").call({ path: "sample.txt" }, testTheme, context({ isPartial: true }));
-	const first = call.render(60)[0];
-	assert.equal(visible([first])[0], indent + "◆ Read sample.txt");
-	assertStyle(first, "◆", { fg: testTheme.getFgAnsi("syntaxKeyword") });
-	now = 16 * 23;
-	const second = call.render(60)[0];
-	assertStyle(second, "◆", { fg: "\x1b[38;2;20;20;20m" });
-	assert.equal(first.slice(first.indexOf("Read")), second.slice(second.indexOf("Read")));
+	for (const fullscreen of [true, false]) {
+		const args = { path: "sample.txt" };
+		const view = renderer("read", () => fullscreen);
+		const rail = fullscreen ? "┃" : "│";
+		const prefix = fullscreen ? gutter : "    │ ";
+		const ctx = context({ isPartial: true, outputPad: 4 });
+		for (const executionStarted of [false, true]) {
+			const component = view.call(args, testTheme, { ...ctx, executionStarted });
+			const glyph = executionStarted ? "◆" : "◇";
+			now = 0;
+			const first = component.render(60)[0];
+			now = 16 * 23;
+			const second = component.render(60)[0];
+			assert.equal(visible([first])[0], `${prefix}${glyph} Read sample.txt`);
+			assert.deepEqual(visible([first]), visible([second]));
+			assertStyle(first, glyph, { fg: testTheme.getFgAnsi("syntaxKeyword"), bg: testTheme.getBgAnsi("toolPendingBg") });
+			assertStyle(second, "Read", { bg: testTheme.getBgAnsi("toolPendingBg") });
+			assert.notEqual(stylesAt(first, rail)[0].bg, stylesAt(second, rail)[0].bg);
+			assert.notEqual(stylesAt(first, rail)[0].fg, stylesAt(second, rail)[0].fg);
+			const settled = view.call(args, testTheme, { ...ctx, isPartial: false, lastComponent: component });
+			assertDefaultBackground(settled.render(60));
+			assert.ok(!plain(settled.render(60)).includes(rail));
+		}
+	}
 });
 
 test("empty and folded results retain their call without adding a row", () => {
@@ -297,6 +316,20 @@ test("read is compact, muted when collapsed, highlights path when expanded and n
 	assertStyle(outputLine, "file contents", { fg: testTheme.getFgAnsi("toolOutput"), bg: testTheme.getBgAnsi("toolPendingBg") });
 	assertPanel([outputLine], 80, testTheme.getBgAnsi("toolPendingBg"), "read expanded", true, false);
 	assertDefaultBackground([spacing, truncation]);
+});
+
+test("reading a skill definition identifies the skill in tool and Codemode records", () => {
+	const args = { path: "/workspace/.agents/skills/review/SKILL.md" };
+	const read = renderer("read");
+	assert.deepEqual(visible(read.call(args, testTheme, context()).render(80)), [indent + "◆ Skill review"]);
+	const expanded = read.call(args, testTheme, context({ expanded: true })).render(80)[0];
+	assertStyle(expanded, "review", { fg: "\x1b[38;2;255;158;100m" });
+	for (const path of ["SKILL.md", "review/notes.md", "review/skill.md"]) {
+		assert.deepEqual(visible(read.call({ path }, testTheme, context()).render(80)), [indent + `◆ Read ${path}`]);
+	}
+	const result = { content: [], details: { calls: [{ name: "read", args, status: "ok" }] } };
+	const nested = renderer("codemode").result(result, { expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
+	assert.match(plain(nested.render(80)), /✓ Skill review/);
 });
 
 test("expanded reads number file lines from the Pi offset", () => {
@@ -480,7 +513,7 @@ test("Codemode surfaces live child states and keeps error details and script out
 	assertStyle(writeRow, "Write", { fg: testTheme.getFgAnsi("error"), bold: true });
 	assert.doesNotMatch(plain(partialRows), /\{"path"/);
 	assert.doesNotMatch(plain(partialRows), /child failed|script output/);
-	assertDefaultBackground(partialRows);
+	assertDefaultBackground(partialRows.map(withoutRailBackground));
 	const final = code.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true, lastComponent: partial }));
 	const output = final.render(80).filter((line) => /child failed|script output/.test(plain([line])));
 	assert.deepEqual(visible(output), [`${gutter}child failed`, `${gutter}script output`]);
@@ -529,8 +562,8 @@ test("custom tool hooks share the Grok shell and unregistered MCP calls still ha
 		const args = { query: "redacted-query", token: "redacted-token" };
 		const collapsed = call(args, testTheme, context({ isPartial: true }));
 		assert.deepEqual(visible(collapsed.render(60)), [
-			`${fullscreen ? indent : "  "}◆ Call new_plugin_tool`,
-			`${fullscreen ? indent : "  │ "}plugin call detail`,
+			`${fullscreen ? gutter : "  │ "}◆ Call new_plugin_tool`,
+			`${fullscreen ? gutter : "  │ "}plugin call detail`,
 		]);
 		const expanded = call(args, testTheme, context({ expanded: true, lastComponent: collapsed }));
 		assert.match(plain(expanded.render(60)), /plugin call detail/);
@@ -633,8 +666,8 @@ test("agent calls identify the task and target, and expand the original multilin
 		for (const [name, input, title] of cases) {
 			const { call } = renderer(name, () => fullscreen);
 			const row = call(input, testTheme, context({ isPartial: true })).render(100);
-			assert.deepEqual(visible(row), [`${fullscreen ? gutter : "  "}◆ ${title}`]);
-			assertStyle(row[0], "◆", { fg: fullscreen ? stylesAt(row[0], "┃")[0].fg : testTheme.getFgAnsi("syntaxKeyword") });
+			assert.deepEqual(visible(row), [`${fullscreen ? gutter : "  │ "}◆ ${title}`]);
+			assertStyle(row[0], "◆", { fg: stylesAt(row[0], fullscreen ? "┃" : "│")[0].fg });
 		}
 		const expanded = renderer("Agent", () => fullscreen).call(args, testTheme, context({ expanded: true })).render(80);
 		const bodyPrefix = fullscreen ? gutter : "  │ ";
@@ -755,9 +788,9 @@ test("background launches use the shell layout and distinguish starting a job fr
 		const prefix = fullscreen ? gutter : "  │ ";
 		const call = view.call(args, testTheme, ctx).render(100);
 		assert.deepEqual(visible(call), [
-			`${fullscreen ? gutter : "  "}◆ Start in background · 后台测试`, `${fullscreen ? gutter : "    "}$ npm test --silent`,
+			`${prefix}◆ Start in background · 后台测试`, `${prefix}$ npm test --silent`,
 		]);
-		assertStyle(call[0], "◆", { fg: fullscreen ? stylesAt(call[0], "┃")[0].fg : testTheme.getFgAnsi("syntaxKeyword") });
+		assertStyle(call[0], "◆", { fg: stylesAt(call[0], fullscreen ? "┃" : "│")[0].fg });
 		assertStyle(call[1], "npm", { fg: testTheme.getFgAnsi("syntaxFunction") });
 		const expanded = context({ args, expanded: true });
 		const expandedCall = plain(view.call(args, testTheme, expanded).render(100));
@@ -833,14 +866,18 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 				const args = { command: `${command}${unsafe}`, description };
 				const call = shell.call(args, testTheme, context(state)).render(120);
 				const [title, invocation] = call;
+				const animated = action === "Running";
+				const commandPrefix = fullscreen ? gutter : "  │ ";
 				assert.deepEqual(visible(call), [
-					`${fullscreen ? gutter : "  "}${glyph} ${action} ${description}`,
-					`${fullscreen ? gutter : action === "Running" ? "    " : "  │ "}$ ${command}`,
+					`${fullscreen || animated ? commandPrefix : "  "}${glyph} ${action} ${description}`,
+					`${commandPrefix}$ ${command}`,
 				]);
-				assertDefaultBackground(call);
+				if (animated) {
+					assertStyle(title, action, { bg: testTheme.getBgAnsi("toolPendingBg") });
+					assertStyle(invocation, "$", { bg: testTheme.getBgAnsi("toolPendingBg") });
+				} else assertDefaultBackground(call);
 				assert.doesNotMatch(invocation, /hidden-command|\x1b\[31m|\x1b\]/);
-				const animated = fullscreen && action === "Running";
-				assertStyle(title, glyph, { fg: animated ? stylesAt(title, "┃")[0].fg : testTheme.getFgAnsi(color) });
+				assertStyle(title, glyph, { fg: animated ? stylesAt(title, fullscreen ? "┃" : "│")[0].fg : testTheme.getFgAnsi(color) });
 				assertStyle(title, action, { bold: true });
 				assertStyle(title, description, { bold: false });
 				if (fullscreen && !animated) assertStyle(title, "┃", { fg: testTheme.getFgAnsi(color) });
@@ -908,9 +945,9 @@ test("shell previews keep head-2/tail-3 lines and render failures with output pa
 	assert.match(plain(progress.render(70)), /Progress at 98%/);
 	const [runningGap, head1, head2, hint, tail1, tail2, tail3] = progress.render(70);
 	assert.equal(visible([runningGap])[0], gap);
-	assertPanel([head1, head2, tail1, tail2, tail3], 70, neutral);
+	assertPanel([head1, head2, tail1, tail2, tail3].map(withoutRailBackground), 70, neutral);
 	assert.match(plain([hint]), /… more · ctrl\+o/);
-	assertDefaultBackground([runningGap, hint]);
+	assertDefaultBackground([runningGap, hint].map(withoutRailBackground));
 	assert.ok(new Set(progress.render(70).map(line => stylesAt(line, "┃")[0].fg)).size > 1, "adjacent rows sample different phases");
 });
 
@@ -1072,7 +1109,7 @@ test("an expanded live Codemode call is bounded and reveals earlier calls upon c
 	const live = code.result(result, { expanded: true, isPartial: true }, testTheme, context({ expanded: true, isPartial: true }));
 	assert.equal(live.render(80).length, 22);
 	assert.equal(visible(live.render(80))[0], gap);
-	assertDefaultBackground(live.render(80));
+	assertDefaultBackground(live.render(80).map(withoutRailBackground));
 	assert.match(plain(live.render(80)), /280 earlier calls · shown on completion/);
 	assert.match(plain(live.render(80)), /child-299/);
 	const final = code.result(result, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, lastComponent: live }));

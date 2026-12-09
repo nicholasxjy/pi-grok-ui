@@ -6,11 +6,12 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import { activityPalette, activityPhase, THINKING_RAIL, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
 import { PromptSources } from "./prompt-source.ts";
 import { decorateUserPrompt, localTime, type PromptOptions, setPromptExpanded } from "./user-prompt.ts";
+import type { installSkillCommands } from "./skill-commands.ts";
 import { decorateSkill, skillArgumentRows } from "./skill.ts";
 import { alignNotice, alignPluginRecord, isPluginRecord } from "./plugin-output.ts";
 import { fgAnsiFor, fgSlot, grokExtra } from "./palette.ts";
 import { highlightCommand } from "./shell-highlight.ts";
-import { singleLine, terminalText, toolRowLayout } from "./tools.ts";
+import { paintPendingToolLine, singleLine, terminalText, toolRowLayout } from "./tools.ts";
 
 interface MarkdownInternals {
 	theme: MarkdownTheme;
@@ -834,7 +835,7 @@ export class ThinkingTranscript {
 	private latestPrompt?: Component;
 	private selectedPrompt?: (open: boolean) => boolean;
 	private readonly promptSource = new PromptSources();
-	private skills?: Set<string>;
+	private templates?: Set<string>;
 	private manager?: ExtensionContext["sessionManager"];
 	private enabled = true;
 
@@ -844,7 +845,10 @@ export class ThinkingTranscript {
 	private readonly displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined;
 
 	private readonly requestToolFrame?: () => void;
-	constructor(pi: ExtensionAPI, tui: TUI, theme: Theme, displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined, requestToolFrame?: () => void) {
+	private readonly skillCommands?: Pick<ReturnType<typeof installSkillCommands>, "tokens" | "invocation">;
+	constructor(pi: ExtensionAPI, tui: TUI, theme: Theme, displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined,
+		requestToolFrame?: () => void, skillCommands?: ThinkingTranscript["skillCommands"]) {
+		this.skillCommands = skillCommands;
 		this.requestToolFrame = requestToolFrame;
 		this.pi = pi;
 		this.tui = tui;
@@ -865,12 +869,13 @@ export class ThinkingTranscript {
 		const { messageId, timestamp } = component as { messageId?: string; timestamp?: string };
 		const entry = messageId ? this.manager?.getEntry(messageId) : undefined;
 		const message = this.promptSource.get(component, messageId) ?? (entry?.type === "message" && entry.message.role === "user" ? entry.message : undefined);
-		this.skills ??= new Set(this.pi.getCommands().filter(cmd => cmd.source === "skill" || cmd.source === "prompt").map(cmd => `/${cmd.name}`));
+		this.templates ??= new Set(this.pi.getCommands().filter(cmd => cmd.source === "prompt").map(cmd => `/${cmd.name}`));
 		this.latestPrompt = component;
 		return {
 			timestamp: message?.timestamp ?? timestamp,
 			...(message && this.displayUser?.(message, messageId)),
-			skills: this.skills,
+			skills: this.skillCommands?.tokens(),
+			templates: this.templates,
 			requestRender: () => this.tui.requestRender(),
 			onSelect: expand => { this.selectedPrompt = expand; this.selected = undefined; },
 		};
@@ -978,7 +983,7 @@ export class ThinkingTranscript {
 				if (skillArgumentRows(children, this.count - 2)) continue;
 				this.mounted.set(child, decorateUserPrompt(child, this.theme, () => this.tui.mode === "fullscreen", this.promptOptions(child)));
 			} else if (child instanceof SkillInvocationMessageComponent) {
-				this.mounted.set(child, decorateSkill(child, this.theme, () => this.tui.mode === "fullscreen", this.promptOptions(child), this.chat, this.count));
+				this.mounted.set(child, decorateSkill(child, this.theme, this.promptOptions(child), this.chat, this.count, this.skillCommands?.invocation));
 			} else if (child instanceof BashExecutionComponent) {
 				this.mounted.set(child, decorateBashExecution(child, this.theme, () => this.tui.mode === "fullscreen", this.requestToolFrame));
 			} else if (child instanceof Text) {
@@ -1181,11 +1186,12 @@ function decorateBashExecution(
 	} | undefined;
 
 	let animation: ToolRailAnimation | undefined;
+	let railColumn = -1;
 	const layoutBash = (width: number): string[] => {
 		if (width < 1) return [];
 		const host = component as unknown as BashExecutionInternals;
 		const full = fullscreen();
-		const running = full && host.status === "running";
+		const running = host.status === "running";
 		const themeName = theme.name;
 		const colorMode = theme.getColorMode();
 		const themeColors = theme.colors;
@@ -1217,26 +1223,31 @@ function decorateBashExecution(
 				: host.status === "running"
 					? "accent"
 					: "success";
-		const frame = full ? (running ? "┃" : theme.fg(statusColor, "┃")) : "";
+		const frame = running ? (full ? "┃" : "│") : full ? theme.fg(statusColor, "┃") : "";
 		let layout = toolRowLayout(width, full, host.outputPad, frame);
 		if (layout.bodyWidth < 2 && width >= 2) layout = toolRowLayout(width, false, 0, "");
+		railColumn = layout.railColumn;
 		const prefix = layout.prefix;
 		const prefixWidth = visibleWidth(prefix);
 		const room = layout.bodyWidth;
-		const glyph = running ? "◆ " : theme.fg(host.status === "running" ? toolActivityColor(theme) : statusColor, "◆ ");
+		const glyph = running && railColumn >= 0 ? "◆ " : theme.fg(running ? toolActivityColor(theme) : statusColor, "◆ ");
 		const verb = host.status === "running" ? "Running" : "Ran";
 		const cmdText = terminalText(host.command);
 		const noCtx = host.colorKey === "dim" ? " · no context" : "";
 		const title = `${glyph}${theme.style(`${verb} `, { fg: "toolTitle", bold: true })}${theme.fg("muted", "(user) ")}${theme.fg("toolTitle", singleLine(cmdText))}${noCtx ? theme.fg("muted", noCtx) : ""}`;
+		const callLine = (line: string) => {
+			const fitted = truncateToWidth(line, room);
+			return prefix + (running ? paintPendingToolLine(fitted, room, theme) : fitted);
+		};
 		const rows: string[] = [
 			"",
-			layout.prefix + truncateToWidth(title, room),
-			prefix + truncateToWidth(`${theme.fg("dim", "$ ")}${highlightCommand(cmdText, "bash", theme)}`, room),
+			callLine(title),
+			callLine(`${theme.fg("dim", "$ ")}${highlightCommand(cmdText, "bash", theme)}`),
 		];
 		const outputCount = lastLine === "" ? lineCount - 1 : lineCount;
 		if (outputCount > 0) {
-			const panelBg = full ? theme.getBgAnsi("toolPendingBg") : "\x1b[49m";
-			const hasPanelBg = full && panelBg !== "\x1b[49m";
+			const panelBg = full || running ? theme.getBgAnsi("toolPendingBg") : "\x1b[49m";
+			const hasPanelBg = panelBg !== "\x1b[49m";
 			const paintLine = (text: string) => {
 				const cells = visibleWidth(text);
 				// Give a grapheme the whole row if it needs the space reserved for margins.
@@ -1302,10 +1313,10 @@ function decorateBashExecution(
 	};
 	const renderBash: Component["render"] = width => {
 		const rows = layoutBash(width);
-		if (!animation) return rows;
+		if (!animation || railColumn < 0 || !rows.length) return rows;
 		requestFrame?.();
 		// BashExecutionComponent reserves the first row for a spacer.
-		return animation.render(rows, theme, width, activityPhase(), true, 1);
+		return animation.render(rows, theme, activityPhase(), railColumn, 1);
 	};
 	const invalidateBash = () => {
 		cache = undefined;

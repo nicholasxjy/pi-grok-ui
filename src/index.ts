@@ -9,6 +9,8 @@ import { installTopbar, SessionHeader } from "./header.ts";
 import { type CanvasBackgroundController, canvasBgAnsi, installCanvasBackground } from "./palette.ts";
 import { projectPromptAttachments } from "./prompt-attachments.ts";
 import { installPromptDisplay } from "./prompt-display.ts";
+import { installSkillBrowser } from "./skill-browser.ts";
+import { installSkillCommands } from "./skill-commands.ts";
 import { installStickyPrompt, type StickyPromptController } from "./sticky-prompt.ts";
 import { ThinkingTranscript } from "./thinking.ts";
 import { duration, markEmptyShellOutput, resolveToolRenderer, singleLine } from "./tools.ts";
@@ -30,10 +32,12 @@ function hasTranscript(ctx: ExtensionContext): boolean {
 
 export default function grokUI(pi: ExtensionAPI): void {
   const promptDisplay = installPromptDisplay(pi);
+  const skillCommands = installSkillCommands(pi);
+  installSkillBrowser(pi, skillCommands);
   let tui: TUI | undefined;
   let toolFrame: ReturnType<typeof setTimeout> | undefined;
   function requestToolFrame() {
-    if (toolFrame || tui?.mode !== "fullscreen") return;
+    if (toolFrame || !tui) return;
     toolFrame = setTimeout(() => {
       toolFrame = undefined;
       tui?.requestRender();
@@ -105,7 +109,7 @@ export default function grokUI(pi: ExtensionAPI): void {
         const attachments = Array.isArray(message.content) && message.content.some(part => part.type === "image")
           ? projectPromptAttachments(message.content, displayText) : undefined;
         return { displayText, attachments, invocation: displayText?.match(/^\/\S+/u)?.[0] };
-      }, requestToolFrame);
+      }, requestToolFrame, skillCommands);
       transcript.restore(ctx.sessionManager);
       let branch = "";
       let unsubscribe: (() => void) | undefined;
@@ -172,6 +176,7 @@ export default function grokUI(pi: ExtensionAPI): void {
         current => { if (header?.isWelcome && current.getText()) header.setWelcome(false); },
         () => header?.hasSelection ?? false,
         () => header?.clearSelection(),
+        skillCommands.tokens, skillCommands.hint,
       );
       return editor;
     });

@@ -316,6 +316,7 @@ class PiPtySession:
         tools: str = "read,bash,codemode",
         editor_padding_x: int = 0,
         light_terminal: bool = False,
+        mode: str = "fullscreen",
     ):
         self.tmp = tempfile.TemporaryDirectory(prefix="grok-parity-", dir=Path("/tmp").resolve())
         self.root = Path(self.tmp.name)
@@ -362,7 +363,7 @@ class PiPtySession:
                 "--session-dir", str(sessions),
                 "--offline", "--no-approve", "--no-mcp", "--no-skills",
                 *(["--no-prompt-templates"] if prompt_template is None else []),
-                "--no-context-files", "--tui-mode", "fullscreen",
+                "--no-context-files", "--tui-mode", mode,
                 *argv,
             ],
             stdin=slave, stdout=slave, stderr=slave, cwd=str(ws), env=env,
@@ -1047,11 +1048,19 @@ def shell_wave_rows(term: MiniTerm, command: str, marker: str) -> range:
     return range(title_row, output_row + 2)
 
 
-def shell_wave_colors(term: MiniTerm, rows: range, background: str) -> tuple[str | None, ...]:
+def assert_shell_call_background(term: MiniTerm, title: str, command: str, row: int, background: str | None):
+    for text, at in ((title, row), (f"$ {command}", row + 1)):
+        _, _, cells = term.find_span(text, row=at)
+        actual = {cell[2] for cell in cells}
+        assert actual == {background}, f"{text!r} backgrounds {actual} != {{{background!r}}}"
+
+
+def shell_wave_colors(term: MiniTerm, rows: range, *, settled_background: str | None = None) -> tuple[str | None, ...]:
     rail = [term.grid[row][2] for row in rows]
     diamond = term.grid[rows.start][5]
     assert all(cell[0] == "┃" for cell in rail) and diamond[0] == "◆", term.text()
-    assert_cells(rail + [diamond], bg=background, label="shell rail and diamond")
+    if settled_background is not None:
+        assert_cells(rail + [diamond], bg=settled_background, label="settled shell rail and diamond")
     assert rail[0][1] == diamond[1], f"Shell title rail and diamond differ: {rail[0]} vs {diamond}"
     return tuple(cell[1] for cell in rail)
 
@@ -1101,55 +1110,89 @@ def assert_shell_wave(samples, background: str, peak: str):
     )
 
 
-def verify_shell_wave(pi_bin: str, theme_name: str):
+def verify_shell_wave(pi_bin: str, theme_name: str, mode: str = "fullscreen"):
     ref = GROK_REF[theme_name]
     bg = ref["bg_base"]
     day = theme_name == "day"
+    fullscreen = mode == "fullscreen"
     peak = "#7D4BC6" if day else "#BB9AF7"
-    with PiPtySession(pi_bin, light_terminal=day) as s:
+    with PiPtySession(pi_bin, light_terminal=day, mode=mode) as s:
         (s.ws / "pty-shell-wave.sh").write_text(
+            "wait_for_file() {\n"
+            "    attempt=0\n"
+            "    while [ \"$attempt\" -lt 200 ]; do\n"
+            "        if [ -f \"$1\" ]; then return 0; fi\n"
+            "        sleep 0.05\n"
+            "        attempt=$((attempt + 1))\n"
+            "    done\n"
+            "    return 124\n"
+            "}\n"
+            "wait_for_file \"$1.output\" || exit 124\n"
             "printf '%s first line\\n%s second line\\n' \"$1\" \"$1\"\n"
-            "attempt=0\n"
-            "while [ \"$attempt\" -lt 200 ]; do\n"
-            "    if [ -f \"$1.release\" ]; then exit \"$2\"; fi\n"
-            "    sleep 0.05\n"
-            "    attempt=$((attempt + 1))\n"
-            "done\n"
-            "exit 124\n",
+            "wait_for_file \"$1.release\" || exit 124\n"
+            "exit \"$2\"\n",
             encoding="utf-8",
         )
-        s.wait(f"{theme_name} cold startup", lambda t: "Resume session" in t.text() and t.grid[0][0][2] == bg)
+        s.wait(f"{theme_name} {mode} cold startup", lambda t: (
+            ("Resume session" in t.text() and t.grid[0][0][2] == bg)
+            if fullscreen else "PTY Model · pty-fixture" in t.text()
+        ))
+        output_pad = 1  # Pi defaults to one transcript padding cell in regular mode.
         for entry, exit_code in (("model", 7 if day else 0), ("user", 0 if day else 7)):
             outcome = "error" if exit_code else "ok"
             marker = f"{entry}-{outcome}"
             command = f"sh pty-shell-wave.sh {marker} {exit_code}"
-            label = f"{theme_name} {entry} shell"
+            subject = f"{'(user) ' if entry == 'user' else ''}{command}"
+            running_title = f"Running {subject}"
+            settled_title = f"Ran {subject}"
+            label = f"{theme_name} {mode} {entry} shell"
             s.send((f"PTY shell wave {outcome}" if entry == "model" else f"!{command}").encode() + b"\r")
             samples = []
+            rail_backgrounds = set()
             start: float
 
             def sample(term):
-                rows = shell_wave_rows(term, command, marker)
-                title = term.line_text(rows.start)
-                assert " Ran " not in title, f"{label} settled before release: {title}"
+                row, _, _ = term.find_span(f"◆ {running_title}")
+                assert_shell_call_background(term, running_title, command, row, ref["bg_dark"])
+                if fullscreen:
+                    rows = shell_wave_rows(term, command, marker)
+                    assert rows.start == row, term.text()
+                    colors = shell_wave_colors(term, rows)
+                    rail_backgrounds.add(term.grid[row][2][2])
+                else:
+                    _, column, rail = term.find_span("│ ◆", row=row)
+                    assert column == output_pad, f"{label} running rail col={column}, expected {output_pad}"
+                    colors = (rail[0][1],)
+                    rail_backgrounds.add(rail[0][2])
                 now = time.monotonic() - start
-                colors = shell_wave_colors(term, rows, bg)
                 if not samples or samples[-1][1] != colors:
                     samples.append((now, colors))
-                return now >= 2.1
+                return now >= (2.1 if fullscreen else 0.85)
 
-            # The shell emits no new output while the gate is closed. PTY reads drive observation only.
+            output_gate = s.ws / f"{marker}.output"
             try:
+                s.wait(f"{label} running before output", lambda t: f"◆ {running_title}" in t.text(), timeout=5)
+                row = s.term.find_row(f"◆ {running_title}")
+                assert_shell_call_background(s.term, running_title, command, row, ref["bg_dark"])
+                output_gate.touch()
+                # The shell emits no new output while the release gate is closed.
                 s.wait(f"{label} live output", lambda t: f"{marker} second line" in t.text(), timeout=5)
                 start = time.monotonic()
                 s.wait(f"{label} animation samples", sample, timeout=4)
-                assert_shell_wave(samples, bg, peak)
+                if fullscreen:
+                    assert_shell_wave(samples, bg, peak)
+                else:
+                    colors = {frame[0] for _, frame in samples}
+                    assert len(colors) >= 3, f"Regular shell rail foreground does not animate: {colors}"
+                rgb_backgrounds = {color for color in rail_backgrounds if color and re.fullmatch(r"#[0-9A-F]{6}", color)}
+                assert len(rgb_backgrounds) >= 2, f"Shell title rail background does not animate in RGB: {rail_backgrounds}"
             except AssertionError as error:
                 raise AssertionError(f"{label}: {error}") from error
             finally:
+                output_gate.touch()
                 (s.ws / f"{marker}.release").touch()
 
-            title = f"┃  ◆ Ran {'(user) ' if entry == 'user' else ''}{command}"
+            title = f"{'┃  ' if fullscreen else ''}◆ {settled_title}"
             exit_status = "exit code 7" if entry == "user" else "Command exited with code 7"
             s.wait(f"{label} settled", lambda t: (
                 title in t.text()
@@ -1160,13 +1203,23 @@ def verify_shell_wave(pi_bin: str, theme_name: str):
             settled_color = ref["error" if exit_code else "success"]
 
             def settled(term):
+                row, column, title_cells = term.find_span(f"◆ {settled_title}")
+                assert_shell_call_background(term, settled_title, command, row, bg if fullscreen else None)
+                if not fullscreen:
+                    assert column == output_pad, f"{label} settled diamond col={column}, expected {output_pad}"
+                    assert_cells(title_cells[:1], fg=settled_color, label=f"{label} settled diamond")
+                    if entry == "model":
+                        rail = term.grid[row + 1][output_pad]
+                        assert rail[:3] == ("│", settled_color, None), f"{label} settled command rail: {rail}"
+                    return time.monotonic() - settled_since >= 0.8
+
                 rows = shell_wave_rows(term, command, marker)
                 if exit_code:
                     status_row, _, status_cells = term.find_span(exit_status)
                     assert status_row >= rows.stop, term.text()
                     rows = range(rows.start, status_row + 1)
                     assert_cells(status_cells, fg=settled_color, bg=bg, label=f"{label} exit status")
-                colors = shell_wave_colors(term, rows, bg)
+                colors = shell_wave_colors(term, rows, settled_background=bg)
                 assert all(color == settled_color for color in colors), (
                     f"{label} settled rail colors: {colors} != {settled_color}"
                 )
@@ -1178,17 +1231,23 @@ def verify_shell_wave(pi_bin: str, theme_name: str):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shell-wave", choices=("night", "day", "both"), help="Run only the Shell animation cases")
+    parser.add_argument("--shell-mode", choices=("fullscreen", "regular", "both"), default="both",
+                        help="Select terminal modes for --shell-wave (default: both)")
     args = parser.parse_args()
     pi_bin = os.path.abspath(shutil.which(os.environ.get("PI_BIN", "pi")) or str(PROJECT / "node_modules/.bin/pi"))
     if args.shell_wave:
-        for theme_name in ("night", "day") if args.shell_wave == "both" else (args.shell_wave,):
-            verify_shell_wave(pi_bin, theme_name)
-            print(f"PASS {theme_name} model Bash and direct Shell animation")
+        themes = ("night", "day") if args.shell_wave == "both" else (args.shell_wave,)
+        modes = ("fullscreen", "regular") if args.shell_mode == "both" else (args.shell_mode,)
+        for theme_name in themes:
+            for mode in modes:
+                verify_shell_wave(pi_bin, theme_name, mode)
+                print(f"PASS {theme_name} {mode} model Bash and direct Shell animation and pending fill")
         return
     verify_tools_and_slash(pi_bin)
     verify_grok_106_transcript(pi_bin)
-    verify_shell_wave(pi_bin, "night")
-    verify_shell_wave(pi_bin, "day")
+    for theme_name in ("night", "day"):
+        for mode in ("fullscreen", "regular"):
+            verify_shell_wave(pi_bin, theme_name, mode)
     verify_reasoning(pi_bin)
     verify_sticky_prompt(pi_bin)
     verify_prompt_templates(pi_bin)

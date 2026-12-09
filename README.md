@@ -1,6 +1,6 @@
 # pi-grok-ui
 
-A Grok Build-style terminal UI for Pi. Fullscreen mode adds a welcome menu, a Git status bar, and a sticky prompt you can click to jump back to your question. Regular mode keeps the conversation in terminal scrollback. Both modes show expandable tool calls, skills, and thinking blocks.
+A Grok Build-style terminal UI for Pi. Fullscreen mode adds a welcome menu, a Git status bar, and a sticky prompt you can click to jump back to your question. Regular mode keeps the conversation in terminal scrollback. Both modes show skill invocations as user prompts and let you expand tool calls and thinking blocks.
 
 ## Install from Git
 
@@ -52,10 +52,16 @@ Use `/reload` after editing settings or keybindings. Pi also controls scrolling,
 | Navigate the welcome or `/` menu | ↑ / ↓ to select, Enter to confirm, Esc to clear the selection. Tab completes a command. `/new` reopens the welcome screen. |
 | Send or insert a newline | Enter to send, Shift+Enter or Ctrl+J for a newline. |
 | Inspect a long user prompt | In fullscreen, click the prompt to expand or collapse it. With an empty editor, → expands and ← collapses the selected or most recent long prompt. |
-| Expand tools or `/skill:name` | Ctrl+O (`app.tools.expand`), or click a row in fullscreen. A skill opens below its original invocation, showing its path and instructions. |
+| Run a skill | Type `/name` and any arguments. Enter or Tab completes a partial name. Enter sends the completed command. The transcript shows the invocation and time in both modes. |
+| Browse skills | `/skills` lists loaded skills. Space opens a group and Enter shows a skill’s description and file path. `/skills review` opens matching details directly. Space on a skill toggles it for this session. |
+| Expand tool output | Ctrl+O (`app.tools.expand`), or click a tool row in fullscreen. Reading a skill definition appears as `Skill name`. |
 | Inspect thinking | Ctrl+T (`app.thinking.toggle`) toggles visibility. With an empty editor, Ctrl+E opens the full text of the selected or latest block unless you rebound that key. Press it again to return to the live preview or fold a completed block. In fullscreen, click a block to toggle it or use ← / → on the selected block. |
 
-Sent prompts preserve literal Markdown and inline `@file` references. Fullscreen shows the submission time on the first line and aligns wrapped text beneath it. Recognized skill and prompt-template names use the command color. Regular mode uses Grok’s minimal presentation with a bold prompt and the full text in terminal scrollback.
+A standalone skill name inside a sentence, such as `please use /review here`, supports completion and uses the command color. The model receives the sentence as typed. A leading `/review` loads the instructions and passes the arguments to the skill. `Ctrl+O` expands model tool output and keeps the skill invocation on its user row.
+
+The slash menu lists skills loaded by Pi. When a skill shares a name with a command, the menu shows a qualified invocation such as `/local:review`. Pi’s `/skill:name` form remains available. Set `enableSkillCommands` to `false` to turn off skill command completion and short aliases.
+
+Sent prompts preserve literal Markdown and inline `@file` references. Fullscreen shows the submission time on the first line and aligns wrapped text beneath it. Recognized skill and prompt-template names use the command color. In regular mode, ordinary messages use Grok’s minimal presentation with a bold prompt and the full text in terminal scrollback.
 
 `/hotkeys` lists active bindings. To add a second expansion key, merge `{"app.tools.expand": ["ctrl+o", "ctrl+shift+o"]}` into `~/.pi/agent/keybindings.json`. [Pi keybindings reference](https://docs.pi.dev/latest/keybindings)
 

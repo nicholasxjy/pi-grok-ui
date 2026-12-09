@@ -1,5 +1,5 @@
 import { parseStreamingJson } from "@earendil-works/pi-ai";
-import { isAbsolute, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, relative, sep } from "node:path";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import type {
 	AgentToolResult,
@@ -919,6 +919,10 @@ function paintPanelLine(
 	return `${bgAnsi}${reapplied}${fill}\x1b[49m`;
 }
 
+export function paintPendingToolLine(line: string, width: number, theme: Theme): string {
+	return paintPanelLine("", line, visibleWidth(line), width, theme, "toolPendingBg");
+}
+
 function drawDiffRow(
 	line: string,
 	theme: Theme,
@@ -1162,11 +1166,11 @@ export function toolRowLayout(width: number, fullscreen: boolean, pad: number, f
 	const padding = " ".repeat(Math.min(desiredPad, Math.max(0, width - 4)));
 	const innerWidth = width - padding.length;
 	const bar = innerWidth >= 4 ? frame : "";
-	const gutter = bar ? `${bar}  ` : "";
+	const gutter = bar ? bar + (fullscreen ? "  " : " ") : "";
 	const afterGutter = innerWidth - visibleWidth(gutter);
 	const desiredRight = fullscreen ? 4 : 0;
 	const bodyWidth = afterGutter - Math.min(desiredRight, Math.max(0, afterGutter - 1));
-	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth };
+	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth, railColumn: bar ? padding.length : -1 };
 }
 
 // Pi renders the call and result separately, with a shared state object per execution.
@@ -1180,6 +1184,7 @@ const toolActivities = new WeakMap<object, ToolActivity>();
 class ToolRows implements Component {
 	private activity?: ToolActivity;
 	private animation?: ToolRailAnimation;
+	private railColumn = -1;
 	private width?: number;
 	private rendered: string[] = [];
 	private theme?: Theme;
@@ -1244,7 +1249,7 @@ class ToolRows implements Component {
 		}
 		this.frame = frame;
 		this.activity = activity;
-		this.animation = fullscreen && activity ? (this.animation ?? new ToolRailAnimation()) : undefined;
+		this.animation = activity ? (this.animation ?? new ToolRailAnimation()) : undefined;
 		this.fullscreen = fullscreen;
 		this.separateResult = separateResult;
 		this.theme = theme;
@@ -1278,15 +1283,15 @@ class ToolRows implements Component {
 
 	render(width: number): string[] {
 		const lines = this.renderLayout(width);
-		if (!this.activity || !this.animation || !this.theme) return lines;
+		if (!this.activity || !this.animation || !this.theme || !lines.length || this.railColumn < 0) return lines;
 		this.activity.requestFrame?.();
 		if (!this.separateResult) {
 			this.activity.callHeight = lines.length;
 			this.activity.callPhase = activityPhase();
-			return this.animation.render(lines, this.theme, width, this.activity.callPhase, !!this.frame, 0);
+			return this.animation.render(lines, this.theme, this.activity.callPhase, this.railColumn, 0);
 		}
 		const phase = ((this.activity.callPhase ?? activityPhase()) + 2 * this.activity.callHeight) % 32;
-		return this.animation.render(lines, this.theme, width, phase, true);
+		return this.animation.render(lines, this.theme, phase, this.railColumn);
 	}
 
 	private renderLayout(width: number): string[] {
@@ -1315,8 +1320,9 @@ class ToolRows implements Component {
 			if (updatedBody === this.nativeLines) return this.rendered;
 		}
 		const rendered: string[] = [];
-		const frame = this.frame ? (this.animation ? "┃" : theme.fg(this.frame, "┃")) : "";
-		const { prefix, separator, bodyWidth } = toolRowLayout(width, this.fullscreen, this.pad, frame);
+		const frame = this.animation ? (this.fullscreen ? "┃" : "│") : this.frame ? theme.fg(this.frame, "┃") : "";
+		const { prefix, separator, bodyWidth, railColumn } = toolRowLayout(width, this.fullscreen, this.pad, frame);
+		this.railColumn = railColumn;
 		if (this.fullscreen && this.separateResult && this.blocks.length) {
 			rendered.push(separator);
 		}
@@ -1327,8 +1333,7 @@ class ToolRows implements Component {
 		this.cacheThemeColors = themeColors;
 		this.nativeBounds = undefined;
 		for (const row of this.blocks) {
-			const rail = !this.fullscreen && row.rail && bodyWidth > 2
-				? (this.activity && !row.native && row.rail === "accent" ? "  " : `${theme.fg(row.rail, "│")} `) : "";
+			const rail = !this.fullscreen && !this.activity && row.rail && bodyWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
 			if (row.native) {
 				const railWidth = visibleWidth(rail);
 				const room = bodyWidth - railWidth;
@@ -1337,7 +1342,7 @@ class ToolRows implements Component {
 				this.nativeBounds = { x: visibleWidth(prefix) + railWidth, y: rendered.length, width: room, height: lines.length };
 				for (const line of lines) {
 					if (isInlineImageRow(line)) rendered.push(prefix + rail + line);
-					else rendered.push(prefix + paintPanelLine(rail, theme.fg(row.color, line), visibleWidth(line) + railWidth, bodyWidth, theme, row.background));
+					else rendered.push(prefix + paintPanelLine(rail, theme.fg(row.color, line), visibleWidth(line) + railWidth, bodyWidth, theme, this.activity && !this.separateResult ? "toolPendingBg" : row.background));
 				}
 			} else {
 				let blockLines = reuseCache?.get(row);
@@ -1345,10 +1350,11 @@ class ToolRows implements Component {
 					if (!row.header && row.text === "" && !row.background && !row.rail) {
 						blockLines = [separator];
 					} else {
-						const animateDiamond = !!this.animation && !this.separateResult && row === this.blocks[0];
+						const animateDiamond = railColumn >= 0 && !!this.animation && !this.separateResult && row === this.blocks[0];
 						const rawLines = drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen, animateDiamond);
-						blockLines = new Array<string>(rawLines.length);
-						for (let i = 0; i < rawLines.length; i++) blockLines[i] = prefix + rawLines[i];
+						blockLines = this.activity && !this.separateResult
+							? rawLines.map(line => prefix + paintPendingToolLine(line, bodyWidth, theme))
+							: rawLines.map(line => prefix + line);
 					}
 				}
 				nextCache.set(row, blockLines);
@@ -1390,7 +1396,7 @@ function rows(
 	const key = context.keyText("app.tools.expand");
 	const frame = fullscreen && hasRail ? frameColor : undefined;
 	let activity: ToolActivity | undefined;
-	if ((hasRail || (fullscreen && !separateResult)) && toolRunning(context)) {
+	if (context.isPartial && !context.isError) {
 		activity = toolActivities.get(context.state);
 		if (!activity) {
 			activity = { callHeight: 0, requestFrame };
@@ -1460,7 +1466,8 @@ function scriptHeader(source: string, javascript: boolean): { summary: string; r
 
 function headline(name: string, args: Fields, cwd: string, runVerb = "Ran"): { text: string; verb: string; path?: string } {
 	const description = singleLine(string(args.description)) || singleLine(string(args.summary));
-	const path = pathLabel(string(args.path) || string(args.file_path), cwd);
+	const file = string(args.path) || string(args.file_path);
+	const path = pathLabel(file, cwd);
 	const note = description ? ` · ${description}` : "";
 	const agentAction = agentActions.get(name);
 	if (agentAction) {
@@ -1477,6 +1484,10 @@ function headline(name: string, args: Fields, cwd: string, runVerb = "Ran"): { t
 			subjects = [string(args.agent_id), name === "steer_subagent" ? singleLine(string(args.message)) : ""];
 		}
 		return { verb, text: [verb, ...subjects].filter(Boolean).join(" · ") };
+	}
+	if (name === "read" && basename(file) === "SKILL.md") {
+		const skill = basename(dirname(file));
+		if (skill && skill !== "." && skill !== "..") return { text: `Skill ${skill}`, verb: "Skill", path: skill };
 	}
 	const action = fileActions.get(name);
 	if (action) {
@@ -2016,7 +2027,7 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 			const status = name === "Agent" ? string(details.status) : "";
 			const failed = context.isError || status === "error";
 			const color: ThemeColor = failed ? "error" : shell ? "text" : "toolOutput";
-			const background = framed && !(executionStyle && failed) ? "toolPendingBg" : undefined;
+			const background = (framed || isPartial) && !(executionStyle && failed) ? "toolPendingBg" : undefined;
 			// Only the provider can draw its live workflow tree and foreground handoff hint.
 			const liveAgent = !failed && (status === "running" || (name === "SubagentWorkflow" && string(details.taskId)));
 			const body = nativeResult && (!agent || liveAgent) &&

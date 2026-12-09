@@ -1,8 +1,9 @@
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { backgroundAnsi, Container, CURSOR_MARKER, renderFakeCursor, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { AutocompleteItem, AutocompleteProvider, Component, EditorTheme, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { AutocompleteItem, AutocompleteProvider, Component, EditorTheme, SelectList, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { fgAnsiFor, fgSlot, grokExtra } from "./palette.ts";
+import { inlineSkillPrefix } from "./skill-commands.ts";
 import { singleLine } from "./tools.ts";
 
 const FRAME_MARGIN = "  ";
@@ -14,11 +15,21 @@ const COMMAND_MENU_LIMIT = 8;
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const cursorAtEnd = renderFakeCursor(" ");
 const [fakeCursorStart, fakeCursorEnd] = cursorAtEnd.split(" ");
+const focusedFakeCursorStart = CURSOR_MARKER + fakeCursorStart;
 // Locate Pi's bottom border in the temporary render before moving its menu.
 const BOTTOM_BORDER = "\x1b_pi-grok:bottom\x07";
 
 type Row = { text: string; nativeRow?: number };
 type ChildLines = { width: number; children: readonly Component[]; lines: readonly string[] };
+type DraftHighlight = { start: number; end: number; fg: string };
+type VisualLine = { logicalLine: number; startCol: number; length: number };
+type NativeEditorState = {
+	readonly lastWidth: number;
+	readonly scrollOffset: number;
+	readonly autocompleteList?: Pick<SelectList, "getSelectedItem">;
+	buildVisualLineMap?(width: number): readonly VisualLine[];
+	tryTriggerAutocomplete?(): void;
+};
 
 type PopupKind = "command" | "file" | "arg";
 type PopupState = { items: readonly AutocompleteItem[]; kind: PopupKind; query: string };
@@ -134,6 +145,31 @@ function paintDefaultFg(line: string, fgAnsi: string): string {
 	return `${out}\x1b[39m`;
 }
 
+// Pi renders the original UTF-16 slice with left padding and cursor markers.
+// Keep the hardware marker and fake cursor start adjacent for TUI cursor resolution.
+function paintDraftHighlights(line: string, row: VisualLine, padding: number, highlights: readonly DraftHighlight[]): string {
+	const cursorStart = line.indexOf(focusedFakeCursorStart);
+	const cursorEnd = cursorStart < 0 ? -1 : line.indexOf(fakeCursorEnd, cursorStart + focusedFakeCursorStart.length);
+	const renderIndex = (col: number) => {
+		const offset = padding + col - row.startCol;
+		if (cursorEnd < 0 || offset <= cursorStart) return offset;
+		const shifted = offset + focusedFakeCursorStart.length;
+		return shifted + (shifted >= cursorEnd ? fakeCursorEnd.length : 0);
+	};
+	let text = "";
+	let previous = 0;
+	for (const highlight of highlights) {
+		const start = Math.max(row.startCol, highlight.start);
+		const end = Math.min(row.startCol + row.length, highlight.end);
+		if (start >= end) continue;
+		const from = renderIndex(start);
+		const to = renderIndex(end);
+		text += line.slice(previous, from) + highlight.fg + line.slice(from, to) + "\x1b[39m";
+		previous = to;
+	}
+	return text + line.slice(previous);
+}
+
 function wrapPlainLines(text: string, maxWidth: number, maxLines: number): string[] {
 	const clean = singleLine(text).trim();
 	if (!clean || maxWidth < 1 || maxLines < 1) return [];
@@ -178,6 +214,10 @@ function wrapPlainLines(text: string, maxWidth: number, maxLines: number): strin
 
 function commandLabel(label: string): string {
 	return label.startsWith("/") ? label : `/${label}`;
+}
+
+function slashTokenAtEnd(text: string): string | undefined {
+	return /(?:^|\s)(\/[^/\s]*)$/u.exec(text)?.[1];
 }
 
 function findMatchedRanges(label: string, query: string, minStart: number): Array<[number, number]> | undefined {
@@ -263,6 +303,8 @@ export class GrokEditor extends CustomEditor {
 	private readonly onDraftInput?: (editor: GrokEditor) => void;
 	private readonly isWelcomeSelected?: () => boolean;
 	private readonly clearWelcomeSelection?: () => void;
+	private readonly getSkillTokens?: () => ReadonlySet<string>;
+	private readonly getSkillHint?: (token: string) => string | undefined;
 	private readonly hostKeys: KeybindingsManager;
 	private thinkingSince?: number;
 	private indicator?: Parameters<CustomEditor["setWorkingStatusIndicator"]>[0];
@@ -287,6 +329,8 @@ export class GrokEditor extends CustomEditor {
 		activeTheme: () => Theme, modelStatus: () => string,
 		handleWelcomeInput?: (data: string) => boolean, onDraftInput?: (editor: GrokEditor) => void,
 		isWelcomeSelected?: () => boolean, clearWelcomeSelection?: () => void,
+		getSkillTokens?: () => ReadonlySet<string>,
+		getSkillHint?: (token: string) => string | undefined,
 	) {
 		const nativeScroll: { text?: string } = {};
 		super(tui, {
@@ -305,6 +349,8 @@ export class GrokEditor extends CustomEditor {
 		this.onDraftInput = onDraftInput;
 		this.isWelcomeSelected = isWelcomeSelected;
 		this.clearWelcomeSelection = clearWelcomeSelection;
+		this.getSkillTokens = getSkillTokens;
+		this.getSkillHint = getSkillHint;
 		this.hostKeys = keybindings;
 		this.nativeScroll = nativeScroll;
 	}
@@ -322,8 +368,40 @@ export class GrokEditor extends CustomEditor {
 	override handleInput(data: string): void {
 		if (!this.isShowingAutocomplete() && this.handleWelcomeInput?.(data)) return;
 		if (this.isWelcomeSelected?.()) this.clearWelcomeSelection?.();
+		const previous = !this.isShowingAutocomplete() && this.getSkillTokens?.().size ? this.getCursor() : undefined;
 		super.handleInput(data);
+		if (previous && !this.isShowingAutocomplete()) {
+			const { line, col } = this.getCursor();
+			// Pi triggers slash completion on the first command. Ask its provider about inline tokens too.
+			if ((line !== previous.line || col !== previous.col) && inlineSkillPrefix(this.getLines(), line, col) &&
+				!this.getText().trimStart().startsWith("!")) {
+				(this as unknown as NativeEditorState).tryTriggerAutocomplete?.();
+			}
+		}
 		this.onDraftInput?.(this);
+	}
+
+	protected override confirmAutocomplete(): "none" | "applied" | "submit" {
+		const native = this as unknown as NativeEditorState;
+		const selected = this.popupState?.kind === "command" && native.autocompleteList?.getSelectedItem();
+		const token = selected ? commandLabel(selected.value) : undefined;
+		let partialSkill = false;
+		if (token && this.getSkillTokens?.().has(token)) {
+			const { line, col } = this.getCursor();
+			const lines = this.getLines();
+			const before = (lines[line] ?? "").slice(0, col);
+			partialSkill = slashTokenAtEnd(before) !== token;
+			if (!partialSkill && inlineSkillPrefix(lines, line, col)) {
+				return "submit"; // Leave exact inline mentions as typed.
+			}
+		}
+		// Let Pi apply the selected completion and record undo before deciding whether to submit.
+		const result = super.confirmAutocomplete();
+		if (result === "submit" && partialSkill) {
+			this.onChange?.(this.getText());
+			return "applied";
+		}
+		return result;
 	}
 
 	override setText(text: string): void {
@@ -361,16 +439,20 @@ export class GrokEditor extends CustomEditor {
 			applyCompletion: (...args) => provider.applyCompletion(...args),
 			getSuggestions: async (lines, line, col, options) => {
 				const draft = lines.join("\n");
-				const beforeCursor = (lines[line] ?? "").slice(0, col).trimStart();
+				const draftLine = lines[line] ?? "";
+				const beforeCursor = draftLine.slice(0, col).trimStart();
 				const suggestions = await provider.getSuggestions(lines, line, col, options);
 				const cursor = this.getCursor();
 				if (options.signal.aborted || cursor.line !== line || cursor.col !== col || draft !== this.getText()) {
 					return suggestions;
 				}
 				if (suggestions?.items?.length) {
-					const isCommand = !options.force && line === 0 &&
-						beforeCursor.startsWith("/") && !beforeCursor.includes(" ") && suggestions.prefix === beforeCursor;
-					const kind: PopupKind = isCommand ? "command" : suggestions.prefix.startsWith("@") ? "file" : "arg";
+					const isLeadingCommand = !options.force && line === 0 &&
+						slashTokenAtEnd(beforeCursor) === beforeCursor && suggestions.prefix === beforeCursor;
+					const skillTokens = this.getSkillTokens?.();
+					const isInlineSkill = inlineSkillPrefix(lines, line, col) === suggestions.prefix &&
+						suggestions.items.every(item => !item.value.startsWith("/") && skillTokens?.has(`/${item.value}`));
+					const kind: PopupKind = isLeadingCommand || isInlineSkill ? "command" : suggestions.prefix.startsWith("@") ? "file" : "arg";
 					const query = kind === "command" || kind === "file" ? suggestions.prefix.slice(1) : suggestions.prefix;
 					if (kind === "file") {
 						if (query === "") this.fileTotal = suggestions.items.length;
@@ -462,7 +544,8 @@ export class GrokEditor extends CustomEditor {
 		const theme = this.activeTheme();
 		const extra = grokExtra(theme);
 		const trimmedDraft = this.getText().trimStart();
-		const isBash = this.bashPrompt && trimmedDraft.startsWith("!");
+		const shellDraft = trimmedDraft.startsWith("!");
+		const isBash = this.bashPrompt && shellDraft;
 		const isNoContextBash = isBash && trimmedDraft.startsWith("!!");
 		const savedBorder = this.borderColor;
 		const frameBorder = this.framed && !composerFocused
@@ -502,27 +585,29 @@ export class GrokEditor extends CustomEditor {
 		const commands = width >= MIN_FRAME_WIDTH && popup?.items.length && menu.length
 			? this.renderCommandMenu(menu, popup.items, width, popup.kind, popup.query, menuHeight)
 			: undefined;
-		const ghost = popup?.kind === "command" ? this.commandSuffix(commands?.selectedItem, composerFocused) : "";
-		const slashColor = this.framed ? fgAnsiFor(theme, extra?.command, "customMessageLabel") : "";
-		const bashColor = isBash ? theme.getFgAnsi(isNoContextBash ? "dim" : "bashMode") : "";
+		const ghost = shellDraft ? "" : this.commandGhost(popup?.kind === "command" ? commands?.selectedItem : undefined, composerFocused);
+		const highlights = this.draftHighlights(theme, shellDraft, isNoContextBash);
+		// Use the same wrapped source ranges and scroll offset as Pi's mouse mapping.
+		const layout = this as unknown as NativeEditorState;
+		const visualLines = highlights.size ? layout.buildVisualLineMap?.(layout.lastWidth) : undefined;
+		const padding = super.getPaddingX();
 		const textFg = theme.getFgAnsi("text");
 		const showPlaceholder = this.framed && !composerFocused && !this.getText();
 		const lines = visibleBody.map((line, row) => {
 			const index = firstBodyRow + row;
 			if (index === 0 && showPlaceholder) {
-				const pad = super.getPaddingX();
-				const room = Math.max(0, this.nativeWidth - pad);
+				const room = Math.max(0, this.nativeWidth - padding);
 				const ph = truncateToWidth("Type a message…", room, "…");
 				const styledPh = fgSlot(theme, extra?.unfocusedPlaceholder, "dim", ph);
-				const body = " ".repeat(pad) + styledPh + " ".repeat(Math.max(0, room - visibleWidth(ph)));
+				const body = " ".repeat(padding) + styledPh + " ".repeat(Math.max(0, room - visibleWidth(ph)));
 				return { text: left + prompt + body + right, nativeRow: index + 1 };
 			}
 			const display = composerFocused ? line
 				: line.replaceAll(CURSOR_MARKER, "").replaceAll(fakeCursorStart, "").replaceAll(fakeCursorEnd, "");
-			let body = this.withCommandSuffix(display, ghost);
-			if (index === 0 && isBash && bashColor) body = this.highlightLeadingToken(body, bashColor, /^(\s*)(!+)/);
-			else if (index === 0 && slashColor) body = this.highlightSlashCommand(body, slashColor);
-			body = paintDefaultFg(body, textFg);
+			const visualLine = visualLines?.[layout.scrollOffset + index];
+			const rowHighlights = visualLine && highlights.get(visualLine.logicalLine);
+			const styled = rowHighlights && visualLine ? paintDraftHighlights(display, visualLine, padding, rowHighlights) : display;
+			const body = paintDefaultFg(this.withCommandSuffix(styled, ghost), textFg);
 			return {
 				text: left + (row === 0 ? prompt : " ".repeat(prompt ? 2 : 0)) + body + right,
 				nativeRow: index + 1,
@@ -566,100 +651,50 @@ export class GrokEditor extends CustomEditor {
 		return `${frameBorder(`${fill} `)}${colorize(label)}${frameBorder(" ─")}`;
 	}
 
-	private highlightSlashCommand(line: string, fgAnsi: string): string {
-		return this.highlightLeadingToken(line, fgAnsi, /^(\s*)(\/\S*)/);
-	}
+	private draftHighlights(theme: Theme, shellDraft: boolean, noContext: boolean): Map<number, DraftHighlight[]> {
+		const skills = shellDraft ? undefined : this.getSkillTokens?.();
+		const highlights = new Map<number, DraftHighlight[]>();
+		if (!this.framed && !skills?.size) return highlights;
 
-	private highlightLeadingToken(line: string, fgAnsi: string, pattern: RegExp): string {
-		const draft = this.getLines()[0] ?? "";
-		const match = pattern.exec(draft);
-		if (!match) return line;
-		const leadSpaces = visibleWidth(match[1]);
-		const tokenWidth = visibleWidth(match[2]);
-		if (tokenWidth <= 0) return line;
-		const padding = super.getPaddingX();
-		const startCol = padding + leadSpaces;
-		const endCol = startCol + tokenWidth;
-		// Walk string skipping CURSOR_MARKER and ANSI/OSC/APC/DCS escapes; stop before cursorAtEnd.
-		let col = 0;
-		let startIdx = -1;
-		let endIdx = -1;
-		let i = 0;
-		let segments: Intl.Segments | undefined;
-		const len = line.length;
-		while (i < len) {
-			if (line.charCodeAt(i) === 0x1b) {
-				if (line.startsWith(CURSOR_MARKER, i)) {
-					i += CURSOR_MARKER.length;
-					continue;
-				}
-				if (line.startsWith(cursorAtEnd, i)) {
-					if (col >= startCol && endIdx < 0) endIdx = i;
-					break;
-				}
-				const next = line.charCodeAt(i + 1);
-				if (next === 91 /* [ */) {
-					let j = i + 2;
-					while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
-					if (j < len) {
-						i = j + 1;
-						continue;
-					}
-				} else if (next === 93 /* ] */ || next === 95 /* _ */) {
-					const bel = line.indexOf("\x07", i + 2);
-					const st = line.indexOf("\x1b\\", i + 2);
-					if (bel !== -1 && (st === -1 || bel < st)) {
-						i = bel + 1;
-						continue;
-					}
-					if (st !== -1) {
-						i = st + 2;
-						continue;
-					}
-				}
+		const draft = this.getLines();
+		const commandFg = fgAnsiFor(theme, grokExtra(theme)?.command, "customMessageLabel");
+		if (this.framed) {
+			const leading = (shellDraft ? /^(\s*)(!+)/ : /^(\s*)(\/\S*)/).exec(draft[0] ?? "");
+			if (leading) {
+				const start = leading[1].length;
+				const fg = shellDraft ? theme.getFgAnsi(noContext ? "dim" : "bashMode") : commandFg;
+				highlights.set(0, [{ start, end: start + leading[2].length, fg }]);
 			}
-			const code = line.charCodeAt(i);
-			if (code >= 0x20 && code <= 0x7e) {
-				const next = i + 1 < len ? line.charCodeAt(i + 1) : 0x20;
-				if ((next >= 0x20 && next <= 0x7e) || next === 0x1b) {
-					if (col === startCol && startIdx < 0) startIdx = i;
-					col += 1;
-					if (col >= endCol) {
-						endIdx = i + 1;
-						break;
-					}
-					i += 1;
-					continue;
-				}
-			}
-			segments ??= graphemes.segment(line);
-			const seg = segments.containing(i);
-			const g = seg?.segment ?? line[i];
-			const gEnd = seg ? seg.index + g.length : i + g.length;
-			const w = visibleWidth(g);
-			if (w > 0) {
-				if (col === startCol && startIdx < 0) startIdx = i;
-				col += w;
-				if (col >= endCol) {
-					endIdx = gEnd;
-					break;
-				}
-			}
-			i = gEnd;
 		}
-		if (startIdx < 0 || endIdx <= startIdx) return line;
-		return line.slice(0, startIdx) + fgAnsi + line.slice(startIdx, endIdx) + "\x1b[39m" + line.slice(endIdx);
+		if (!skills?.size) return highlights;
+
+		for (const [lineNumber, line] of draft.entries()) {
+			const ranges = highlights.get(lineNumber) ?? [];
+			for (const { 0: token, index: start } of line.matchAll(/(?:^|(?<=\s))\/\S*/g)) {
+				if (skills.has(token) && start !== ranges[0]?.start) {
+					ranges.push({ start, end: start + token.length, fg: commandFg });
+				}
+			}
+			if (ranges.length) highlights.set(lineNumber, ranges);
+		}
+		return highlights;
 	}
 
-	private commandSuffix(item: AutocompleteItem | undefined, composerFocused: boolean): string {
-		if (!item || !composerFocused) return "";
-		const [draft, nextLine] = this.getLines();
+	private commandGhost(item: AutocompleteItem | undefined, composerFocused: boolean): string {
+		if (!composerFocused || (!item && (this.isShowingAutocomplete() || !this.getSkillHint))) return "";
 		const cursor = this.getCursor();
-		if (!draft || nextLine !== undefined || cursor.col !== draft.length) return "";
-		const prefix = draft.trimStart();
-		const value = singleLine(item.value);
-		const name = commandLabel(value);
-		return value === item.value && prefix.length > 1 && name.startsWith(prefix) ? name.slice(prefix.length) : "";
+		const draft = this.getLines()[cursor.line];
+		if (!draft || cursor.col !== draft.length) return "";
+		const prefix = slashTokenAtEnd(item ? draft : draft.trimEnd());
+		if (!prefix) return "";
+		if (item) {
+			const value = singleLine(item.value);
+			const name = commandLabel(value);
+			return value === item.value && prefix.length > 1 && name.startsWith(prefix) ? name.slice(prefix.length) : "";
+		}
+		if (!this.getSkillTokens?.().has(prefix)) return "";
+		const hint = singleLine(this.getSkillHint?.(prefix) ?? "");
+		return hint ? (/\s$/u.test(draft) ? hint : ` ${hint}`) : "";
 	}
 
 	private withCommandSuffix(line: string, suffix: string): string {
@@ -674,7 +709,7 @@ export class GrokEditor extends CustomEditor {
 		if (!first || !visibleWidth(first)) return line;
 		// Keep the native cursor cell and only change the text painted inside it.
 		const hint = cursorAtEnd.replace(" ", () => first) + ghost.slice(first.length);
-		return line.slice(0, offset) + CURSOR_MARKER + this.activeTheme().fg("muted", hint) + " ".repeat(Math.max(0, remaining - visibleWidth(ghost)));
+		return line.slice(0, offset) + this.activeTheme().fg("muted", CURSOR_MARKER + hint) + " ".repeat(Math.max(0, remaining - visibleWidth(ghost)));
 	}
 
 	private renderCommandMenu(

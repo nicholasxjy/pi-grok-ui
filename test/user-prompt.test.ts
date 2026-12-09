@@ -48,12 +48,33 @@ test("narrow wraps alone do not collapse a short prompt and literal whitespace a
 });
 
 test("only whole recognized slash tokens use the skill color, with plain files and literal markers", () => {
-	const text = "@README.md /skill:one /unknown /skill:one/path [Image #1]";
+	const text = "@README.md /one /unknown /one/path [Image #1]";
 	const user = new UserMessageComponent(text);
-	decorateUserPrompt(user, testTheme, () => true, { skills: new Set(["/skill:one"]) });
+	decorateUserPrompt(user, testTheme, () => true, { skills: new Set(["/one"]) });
 	const line = user.render(100)[1];
 	const skill = testTheme.getFgAnsi("customMessageLabel");
 	assert.equal(line.split(skill).length - 1, 1);
-	assert.ok(line.includes(`${skill}/skill:one${testTheme.getFgAnsi("userMessageText")} /unknown`));
+	assert.ok(line.includes(`${skill}/one${testTheme.getFgAnsi("userMessageText")} /unknown`));
 	assert.ok(stripTerminalSequences(line).includes(`❯ ${text}`));
+});
+
+test("regular mode echoes standalone skill mentions with the timestamp and preserves their submitted color", () => {
+	const skills = new Set(["/review", "/user:release"]);
+	const user = new UserMessageComponent("Use /review and /user:release here");
+	decorateUserPrompt(user, testTheme, () => false, { skills, timestamp });
+	const color = testTheme.getFgAnsi("customMessageLabel");
+	const check = (width: number) => {
+		const line = user.render(width)[1];
+		assert.ok(line.includes(`${color}/review`));
+		assert.ok(line.includes(`${color}/user:release`));
+		assert.match(stripTerminalSequences(line).trimEnd(), /❯ Use \/review and \/user:release here\s+6:30 AM$/);
+	};
+	check(90);
+	skills.clear();
+	check(80);
+	const other = new UserMessageComponent("Use /review, or /review/path");
+	decorateUserPrompt(other, testTheme, () => false, { skills: new Set(["/review"]), timestamp });
+	const lines = other.render(90);
+	assert.equal(lines.length, 1);
+	assert.ok(!lines[0].includes(color));
 });

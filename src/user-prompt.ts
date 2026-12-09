@@ -17,15 +17,17 @@ export interface PromptOptions {
 	displayText?: string;
 	attachments?: readonly PromptAttachmentPart[];
 	skills?: ReadonlySet<string>;
+	templates?: ReadonlySet<string>;
 	invocation?: string;
 	requestRender?(): void;
 	onSelect?(setExpanded: (open: boolean) => boolean): void;
 }
 
+const slashToken = /(?<!\S)\/[^\s/]+(?=\s|$)/gu;
 const promptLines = new WeakMap<Component, readonly string[]>();
 const expanders = new WeakMap<Component, (open: boolean) => boolean>();
 export const getPromptLines = (component: Component) => promptLines.get(component);
-export function setPromptLines(component: Component, lines: readonly string[] | undefined) {
+function setPromptLines(component: Component, lines: readonly string[] | undefined) {
 	if (lines) promptLines.set(component, lines);
 	else promptLines.delete(component);
 }
@@ -46,8 +48,8 @@ function promptContent(source: PromptSource, options: PromptOptions, theme: Them
 	const skillColor = fgAnsiFor(theme, grokExtra(theme)?.command, "customMessageLabel");
 	const textPart = (value: string) => {
 		const plain = terminalText(source.options?.transform?.(value, room) ?? value);
-		const styled = plain.replace(/(?<!\S)\/[^\s/]+(?=\s|$)/gu, (token, offset: number) =>
-			(options.invocation === token && offset === 0) || options.skills?.has(token) ? skillColor + token + normal : token);
+		const styled = plain.replace(slashToken, (token, offset: number) =>
+			(options.invocation === token && offset === 0) || options.skills?.has(token) || options.templates?.has(token) ? skillColor + token + normal : token);
 		return { plain, styled: normal + styled };
 	};
 	if (!options.attachments) return textPart(options.displayText ?? source.text);
@@ -109,6 +111,11 @@ function renderPrompt(source: PromptSource, options: PromptOptions, theme: Theme
 
 function promptView(component: Component, source: PromptSource, theme: Theme, fullscreen: () => boolean, options: PromptOptions): Component {
 	const clock = localTime(options.timestamp);
+	// Keep the token colors of this submitted message when the active skills change.
+	const aliases = options.skills;
+	const skills = new Set(aliases?.size
+		? (options.displayText ?? source.text).match(slashToken)?.filter(token => aliases.has(token)) : undefined);
+	const display = { ...options, skills };
 	let expanded = false;
 	let cache: { width: number; full: boolean; themeName?: string; colors: unknown; mode: TerminalColorMode; all: string[]; preview: string[] } | undefined;
 	function setExpanded(open: boolean) {
@@ -127,10 +134,10 @@ function promptView(component: Component, source: PromptSource, theme: Theme, fu
 		},
 		render(width) {
 			if (width < 1) return [];
-			const full = fullscreen();
+			const full = skills.size > 0 || fullscreen();
 			const mode = theme.getColorMode();
 			if (!cache || cache.width !== width || cache.full !== full || cache.colors !== theme.colors || cache.themeName !== theme.name || cache.mode !== mode) {
-				const lines = renderPrompt(source, options, theme, width, full, clock);
+				const lines = renderPrompt(source, display, theme, width, full, clock);
 				setPromptLines(component, lines.all);
 				cache = { width, full, themeName: theme.name, colors: theme.colors, mode, ...lines };
 			}
@@ -139,7 +146,7 @@ function promptView(component: Component, source: PromptSource, theme: Theme, fu
 	};
 }
 
-export function decorateUserPrompt(component: UserMessageComponent, theme: Theme, fullscreen: () => boolean, options: PromptOptions = {}): () => void {
+export function decorateUserPrompt(component: UserMessageComponent, theme: Theme, fullscreen: () => boolean, options: PromptOptions = {}, owner: Component = component): () => void {
 	const original = component.render;
 	let native: Markdown | undefined;
 	let view: Component | undefined;
@@ -149,7 +156,7 @@ export function decorateUserPrompt(component: UserMessageComponent, theme: Theme
 		if (child instanceof Markdown) {
 			native = child;
 			// SAFETY: Pi 1.8 initializes these private Markdown fields in its constructor.
-			view = promptView(component, child as unknown as PromptSource, theme, fullscreen, options);
+			view = promptView(owner, child as unknown as PromptSource, theme, fullscreen, options);
 			component.children[0] = view;
 		}
 		return original.call(component, width);
@@ -158,7 +165,7 @@ export function decorateUserPrompt(component: UserMessageComponent, theme: Theme
 	return () => {
 		if (component.render === render) component.render = original;
 		if (native && component.children[0] === view) component.children[0] = native;
-		setPromptLines(component, undefined);
-		expanders.delete(component);
+		setPromptLines(owner, undefined);
+		expanders.delete(owner);
 	};
 }
