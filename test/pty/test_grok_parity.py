@@ -790,8 +790,8 @@ def verify_sticky_prompt(pi_bin: str):
 
         assert_sticky_band("night", "PTY sticky one")
 
-        # SGR row 5 (1-based) clicks the pinned prompt (0-based row 4) and jumps to the start of the turn.
-        s.send(b"\x1b[<0;11;5M\x1b[<0;11;5m")
+        arrow_row, arrow_col, _ = s.term.find_span("▲")
+        s.send(f"\x1b[<0;{arrow_col + 1};{arrow_row + 1}M\x1b[<0;{arrow_col + 1};{arrow_row + 1}m".encode("ascii"))
         s.wait("jumped to prompt one", lambda t: "sticky-one-line-01" in t.text() and "sticky-one-line-55" not in t.text())
         assert_topbar(s.term, "night")
 

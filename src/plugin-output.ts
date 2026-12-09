@@ -2,7 +2,7 @@ import { CustomMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Container, MouseRegion, Spacer, Text, sliceByColumn, truncateToWidth } from "@earendil-works/pi-tui";
 import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { componentPaddingX, isInlineImageRow } from "./tool-body.ts";
-import { commonInset, toolRowLayout } from "./tools.ts";
+import { toolRowLayout } from "./tools.ts";
 
 // Pi 1.8 mounts custom entries as Containers but does not export their class.
 export function isPluginRecord(component: Component): component is Container {
@@ -43,19 +43,19 @@ class PluginOutput extends Container {
 		const regularRail = !full && layout.bodyWidth > 2 ? 2 : 0;
 		const left = layout.prefix.length + regularRail;
 		const bodyWidth = layout.bodyWidth - regularRail;
-		const inset = componentPaddingX(this.content);
-		this.innerWidth = bodyWidth + 2 * (inset ?? 0);
+		const inset = componentPaddingX(this.content) ?? 0;
+		const shift = left - inset;
+		this.innerWidth = bodyWidth + 2 * inset;
 		const source = super.render(this.innerWidth);
-		if (source === this.source && left === this.left && bodyWidth === this.bodyWidth) return this.lines;
+		if (source === this.source && left === this.left && bodyWidth === this.bodyWidth && shift === this.shift) return this.lines;
 		this.source = source;
 		this.left = left;
 		this.bodyWidth = bodyWidth;
-		const cut = inset ?? commonInset(source);
-		this.shift = left - cut;
+		this.shift = shift;
 		const prefix = " ".repeat(left);
 		this.lines = source.map(line => {
 			if (isInlineImageRow(line)) return prefix + line;
-			const body = cut ? sliceByColumn(line, cut, Infinity) : line;
+			const body = inset ? sliceByColumn(line, inset, Infinity) : line;
 			return prefix + truncateToWidth(body, bodyWidth, "");
 		});
 		return this.lines;

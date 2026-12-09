@@ -366,7 +366,7 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 	const formatCache: FormatCache = new WeakMap();
 	let promptCache: { width: number; refs: ChildLinesLayout[]; prompts: PromptSpan[] } | undefined;
 	let stickyHitRect:
-		| { x: number; y: number; width: number; height: number; targetRow: number; scrollView: ScrollView }
+		| { x: number; y: number; width: number; height: number; arrowX?: number; targetRow: number; scrollView: ScrollView }
 		| undefined;
 
 	const getPrompts = (documentRoot: Component, contentWidth: number): PromptSpan[] => {
@@ -445,10 +445,12 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 				}
 			}
 
+			let arrowX: number | undefined;
 			if (sticky.showArrow && grokExtra(theme)) {
 				const arrowRow = topRow + sticky.lines.length;
 				if (arrowRow < maxRow - 1 && !isImageLine(out[arrowRow] ?? "")) {
 					const arrowCol = Math.min(compositeWidth - 1, Math.max(0, Math.floor(width / 2) - startCol));
+					arrowX = startCol + arrowCol;
 					const arrowLine = " ".repeat(arrowCol) + theme.fg("muted", "▲") + " ".repeat(Math.max(0, compositeWidth - arrowCol - 1));
 					if (startCol === 0 && compositeWidth >= width) {
 						out[arrowRow] = arrowLine;
@@ -464,6 +466,7 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 					y: topRow,
 					width: compositeWidth,
 					height: paintedRows,
+					arrowX,
 					targetRow: sticky.targetRow,
 					scrollView,
 				};
@@ -479,14 +482,10 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 			if (originalMouse.call(this, raw)) return true;
 			if (!active || !stickyHitRect || this.hasOverlay?.()) return false;
 			if (raw.release || (raw.button & 32) !== 0 || (raw.button & 3) !== 0) return false;
-			if (
-				raw.x < stickyHitRect.x ||
-				raw.x >= stickyHitRect.x + stickyHitRect.width ||
-				raw.y < stickyHitRect.y ||
-				raw.y >= stickyHitRect.y + stickyHitRect.height
-			) {
-				return false;
-			}
+			const { x, y, width, height, arrowX } = stickyHitRect;
+			const onPrompt = raw.x >= x && raw.x < x + width && raw.y >= y && raw.y < y + height;
+			const onArrow = raw.x === arrowX && raw.y === y + height;
+			if (!onPrompt && !onArrow) return false;
 			stickyHitRect.scrollView.scrollTo(stickyHitRect.targetRow);
 			this.requestViewRender?.();
 			return true;

@@ -8,6 +8,7 @@ const DIFF_ARGS = [
 ];
 
 export interface GitDiffDeps {
+	isVisible?: () => boolean;
 	runGit?: (
 		cwd: string,
 		args: readonly string[],
@@ -65,6 +66,11 @@ export function watchGitDiff(cwd: string, branch: () => string, update: (diff: s
 		const startBranch = syncBranch();
 		const startEpoch = branchEpoch;
 		if (!startBranch) return;
+		if (deps?.isVisible && !deps.isVisible()) {
+			// The regular-mode Git row can scroll back into view without a branch change.
+			timer = schedule(() => run(true), MIN_REFRESH_MS);
+			return;
+		}
 		running = true;
 		const started = now();
 		runGit(cwd, DIFF_ARGS, controller.signal, (error, stdout) => {

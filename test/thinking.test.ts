@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { AssistantMessageComponent, BashExecutionComponent, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, BashExecutionComponent, CustomMessageComponent, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, getCapabilities, type MarkdownTheme, resetCapabilitiesCache, setCapabilities, stripTerminalSequences, type TUI, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, getCapabilities, getKeybindings, KeybindingsManager, type MarkdownTheme, resetCapabilitiesCache, setCapabilities, setKeybindings, stripTerminalSequences, Text, TUI_KEYBINDINGS, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { grokTheme } from "../src/appearance.ts";
 import { fgAnsiFor, grokExtra } from "../src/palette.ts";
 import { ThinkingTranscript } from "../src/thinking.ts";
@@ -435,6 +435,111 @@ test("ThinkingTranscript skips fullscreen markdown themes in regular mode and ap
 	const dayLines = component.render(80);
 	const dayHeading = dayLines.find((l) => l.includes("RegularThenFullscreen"))!;
 	assert.ok(dayHeading.includes(dayH3), "theme swap after fullscreen switch must update H3 color");
+});
+
+test("custom messages retain authored indentation after transcript alignment", () => {
+	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	for (const mode of ["fullscreen", "regular"] as const) {
+		const { transcript, chat, dummyHeader, proxyTheme } = setupTranscript(() => theme, mode);
+		for (const padding of [0, 2]) {
+			const body = new Container();
+			body.addChild(new Text("  first\n\n      nested\n  last", 0, 0));
+			const message = new CustomMessageComponent({ role: "custom", customType: "fixture", content: "", display: true, timestamp: 1 },
+				() => padding ? new Text("  first\n\n      nested\n  last", padding, 0) : body, makeMarkdownTheme(proxyTheme), 1);
+			chat.addChild(message);
+			transcript.prepare(dummyHeader);
+			const prefix = " ".repeat(mode === "fullscreen" ? 5 : 3);
+			assert.deepEqual(message.render(80).map(line => stripTerminalSequences(line).trimEnd()), [
+				"", prefix + "  first", "", prefix + "      nested", prefix + "  last",
+			]);
+		}
+		transcript.dispose();
+	}
+});
+
+test("a fenced Markdown example preserves inner triple backticks and leaves following prose unpainted", () => {
+	let theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const { transcript, chat, dummyHeader, proxyTheme } = setupTranscript(() => theme);
+	const example = ["```ts", "const demo = true;", "```", "## Literal heading"];
+	const msg: AssistantMessage = {
+		role: "assistant", api: "anthropic-messages", provider: "fixture", model: "fixture", stopReason: "stop", timestamp: 1,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		content: [{ type: "text", text: ["Prose before.", "", "````markdown", ...example, "````", "", "Prose after."].join("\n") }],
+	};
+	const component = new AssistantMessageComponent(msg, false, makeMarkdownTheme(proxyTheme), "Thought", 1, []);
+	chat.addChild(component);
+	transcript.prepare(dummyHeader);
+	for (const appearance of ["dark", "light"] as const) {
+		theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
+		const rows = component.render(80);
+		const body = rows.map(row => stripTerminalSequences(row).trim());
+		const start = body.indexOf(example[0]);
+		assert.ok(start > 0, body.join("\n"));
+		assert.deepEqual(body.slice(start, start + example.length + 1), [...example, "◇ markdown"]);
+		assert.deepEqual(body.filter(row => row.startsWith("◇ ")), ["◇ markdown"]);
+		const bg = theme.getBgAnsi("toolPendingBg");
+		assert.ok(rows.slice(start, start + example.length).every(row => row.includes(bg)), appearance);
+		for (const prose of ["Prose before.", "Prose after."]) {
+			const row = rows.find(row => row.includes(prose));
+			assert.ok(row, prose);
+			assert.ok(!row.includes(bg), `${appearance} ${JSON.stringify(row)}`);
+		}
+	}
+	transcript.dispose();
+});
+
+test("expanded direct Bash renders the tail of a long line", (t) => {
+	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const globals = globalThis as Record<symbol, unknown>;
+	const previous = globals[THEME_KEY];
+	globals[THEME_KEY] = theme;
+	t.after(() => { globals[THEME_KEY] = previous; });
+	const { transcript, chat, dummyHeader } = setupTranscript(() => theme);
+	t.after(() => transcript.dispose());
+	const ui = { requestRender() {}, startAnimation() {}, stopAnimation() {} } as unknown as TUI;
+	const bash = new BashExecutionComponent("echo fixture", ui, false, 1);
+	const width = 40;
+	const output = "BEGIN" + "天地e\u0301".repeat(80) + "TAIL";
+	bash.appendOutput(output.slice(0, -4));
+	bash.appendOutput("TAIL\n");
+	bash.setComplete(0, false);
+	chat.addChild(bash);
+	transcript.prepare(dummyHeader);
+	bash.setExpanded(true);
+	const rows = bash.render(width);
+	const body = rows.filter(row => row.includes(theme.getBgAnsi("toolPendingBg")))
+		.map(row => stripTerminalSequences(row).slice(5).trimEnd());
+	assert.ok(rows.every(row => visibleWidth(row) <= width));
+	assert.ok(body.length > 1, JSON.stringify(body));
+	assert.equal(body.join(""), output);
+});
+
+test("collapsed direct Bash reflects remapping the tools expand shortcut", (t) => {
+	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const globals = globalThis as Record<symbol, unknown>;
+	const previousTheme = globals[THEME_KEY];
+	const previousKeys = getKeybindings();
+	globals[THEME_KEY] = theme;
+	const keys = new KeybindingsManager({ ...TUI_KEYBINDINGS, "app.tools.expand": { defaultKeys: "ctrl+o", description: "Expand tools" } },
+		{ "app.tools.expand": ["ctrl+e"] });
+	setKeybindings(keys);
+	t.after(() => {
+		globals[THEME_KEY] = previousTheme;
+		setKeybindings(previousKeys);
+	});
+	const { transcript, chat, dummyHeader } = setupTranscript(() => theme);
+	t.after(() => transcript.dispose());
+	const ui = { requestRender() {}, startAnimation() {}, stopAnimation() {} } as unknown as TUI;
+	const bash = new BashExecutionComponent("echo fixture", ui, false, 1);
+	bash.appendOutput("one\ntwo\nthree\nfour\nfive\nsix\n");
+	bash.setComplete(0, false);
+	chat.addChild(bash);
+	transcript.prepare(dummyHeader);
+	const hints = () => bash.render(80).map(row => stripTerminalSequences(row).trimEnd()).filter(row => row.includes("… more"));
+	assert.deepEqual(hints(), ["  ┃  … more · ctrl+e"]);
+	keys.setUserBindings({ "app.tools.expand": ["ctrl+y"] });
+	bash.invalidate();
+	assert.deepEqual(hints(), ["  ┃  … more · ctrl+y"]);
 });
 
 test("Grok Markdown renders • bullets, ─── hr, non-italic quote, first-line timestamp, and decorates BashExecutionComponent", () => {

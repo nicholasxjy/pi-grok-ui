@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Theme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import type { ToolDefinition, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, type TUI, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Box, Container, getCapabilities, Image, setCapabilities, stripTerminalSequences, type TUI, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { grokTheme } from "../src/appearance.ts";
 import { resolveToolRenderer, terminalText } from "../src/tools.ts";
@@ -502,7 +502,10 @@ test("tool errors remain visible and terminal controls do not enter the transcri
 	assert.equal(visible([spacing])[0], "");
 	assert.ok(shown.includes("failed") && shown.includes("中文"));
 	assert.doesNotMatch(shown, /52;c|example/);
-	assert.equal(terminalText("a\u009bb\u0000c"), "abc");
+	// CSI b (repeat preceding character) is a complete control in either encoding.
+	assert.equal(terminalText("a\u009bb\u0000c"), "ac");
+	assert.equal(terminalText("a\x1b[b\u0000c"), "ac");
+	assert.equal(terminalText("a\u009b\u0000bc"), "abc");
 	const expanded = read.result({ content: [text("failed\npermission denied")], details: {} },
 		{ expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true }));
 	assert.deepEqual(visible(expanded.render(50)), ["", `${indent}failed`, `${indent}permission denied`]);
@@ -559,6 +562,47 @@ test("a plugin control's own horizontal layout is preserved", () => {
 	const resolved = resolveToolRenderer("bordered_tool", () => ({ renderResult: () => bordered }));
 	const result = resolved.renderResult!({ content: [], details: {} }, { expanded: false, isPartial: false }, testTheme, context());
 	assert.match(plain(result.render(24)), /\[x+\]/);
+});
+
+test("native iTerm2 image rows keep their cursor-up prefix while ordinary cursor controls are stripped", (t) => {
+	const capabilities = getCapabilities();
+	setCapabilities({ ...capabilities, images: "iterm2" });
+	t.after(() => setCapabilities(capabilities));
+	const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+	const image = new Image(pixel, "image/png", { fallbackColor: (s) => s },
+		{ maxWidthCells: 8, maxHeightCells: 4 }, { widthPx: 1, heightPx: 1 });
+	const imageRow = image.render(40).at(-1)!;
+	assert.match(imageRow, /^\x1b\[3A\x1b\]1337;File=/);
+	const styledBox = new Box(1, 0, line => `\x1b[48;5;238m${line}\x1b[49m`);
+	for (const component of [new Container(), new Box(1, 0), styledBox]) {
+		component.addChild(image);
+		const nativeRows = component.render(40);
+		const nativeImage = nativeRows.at(-1)!;
+		const padding = component instanceof Box ? " ".repeat(40) : "";
+		assert.deepEqual(nativeRows.slice(0, -1).map(stripTerminalSequences), [padding, padding, padding]);
+		assert.ok(nativeImage.includes(imageRow), JSON.stringify(nativeImage));
+		component.addChild({ render: () => [
+			"plain\x1b[3A text\x1b[?25l",
+			"", "", "break in reserved rows", "", imageRow,
+			"", "", "", imageRow.slice(0, -1),
+		], invalidate() {} });
+		for (const fullscreen of [true, false]) {
+			const view = resolveToolRenderer("image_tool", () => ({ renderResult: () => component }), () => fullscreen);
+			const rows = view.renderResult!({ content: [], details: {} }, { expanded: true, isPartial: false },
+				testTheme, context({ expanded: true })).render(80);
+			const ordinary = rows.find(row => row.includes("plain text"));
+			assert.ok(ordinary, JSON.stringify(rows));
+			assert.doesNotMatch(ordinary, /\x1b\[(?:3A|\?25l)/);
+			const placements = rows.filter(row => row.includes("\x1b[3A"));
+			assert.equal(placements.length, 1, JSON.stringify(rows));
+			assert.ok(placements[0].endsWith(nativeImage), JSON.stringify(placements[0]));
+			const prefix = fullscreen ? indent : "  │ ";
+			assert.equal(stripTerminalSequences(placements[0].slice(0, -nativeImage.length)), prefix);
+			const placementIndex = rows.indexOf(placements[0]);
+			assert.deepEqual(rows.slice(placementIndex - 3, placementIndex)
+				.map(row => stripTerminalSequences(row).slice(prefix.length).trim()), ["", "", ""]);
+		}
+	}
 });
 
 test("a failing plugin renderer falls back to Grok arguments and raw results", () => {
@@ -1185,6 +1229,36 @@ test("PowerShell highlights >, >>, and 2>&1 redirections while keeping mid-word 
 	assertStyle(midWord, "foo>bar", { fg: testTheme.getFgAnsi("syntaxFunction") });
 });
 
+test("Bash strips CSI cursor visibility in full and clipped output without dropping neighboring text", () => {
+	const bash = renderer("bash");
+	const filler = Array.from({ length: 1450 }, (_, i) => `filler-${i}${i % 2 ? "\u009b" : "\x1b["}?25l`);
+	for (const middle of [[], filler]) {
+		const output = ["RE\x1b[?25lADY", "KEEP", ...middle, "EN\u009b?25lD"];
+		for (const expanded of [false, true]) {
+			const rows = bash.result({ content: [text(output.join("\n"))], details: {} },
+				{ expanded, isPartial: false }, testTheme, context({ expanded })).render(80);
+			assert.doesNotMatch(rows.join("\n"), /\x1b\[\?25l|\?25l/);
+			const body = visible(rows);
+			if (middle.length && !expanded) {
+				assert.deepEqual(body, [gap, gutter + "READY", gutter + "KEEP", gutter + "… more · ctrl+o",
+					gutter + "filler-1448", gutter + "filler-1449", gutter + "END"]);
+			} else {
+				assert.deepEqual(body, [gap, gutter + "READY", gutter + "KEEP",
+					...middle.map((_, i) => gutter + `filler-${i}`), gutter + "END"]);
+			}
+		}
+	}
+});
+
+test("collapsed Bash hints use the remapped tools expand action", () => {
+	const bash = renderer("bash");
+	const result = { content: [text("one\ntwo\nthree\nfour\nfive\nsix")], details: {} };
+	const rows = bash.result(result, { expanded: false, isPartial: false }, testTheme, context({
+		keyText: action => action === "app.tools.expand" ? "ctrl+e" : "",
+	})).render(80);
+	assert.deepEqual(visible(rows).filter(row => row.includes("… more")), [gutter + "… more · ctrl+e"]);
+});
+
 test("collapsed long Bash output strips OSC 8 hyperlinks across head and tail truncation boundaries", () => {
 	const bash = renderer("bash", () => true);
 
@@ -1273,6 +1347,56 @@ test("collapsed regular-mode Bash tail wrapping matches expanded tail rows", () 
 		const expanded = visible(bashRegular.result({ content: [text(output)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, outputPad: 0 })).render(width));
 		assert.deepEqual(collapsed.slice(-3), expanded.slice(-3), `len=${output.length} width=${width}`);
 		if (expected) assert.deepEqual(collapsed.slice(-3), expected, `len=${output.length} width=${width}`);
+	}
+});
+
+test("narrow streaming Bash previews match settled expansion across long Unicode lines", async (t) => {
+	const bash = renderer("bash", () => false);
+	const cases = [
+		{ label: "decomposed kana, ZWJ emoji, and supplementary CJK", room: 7, token: "か\u3099👩🏾‍💻𠀀x" },
+		{ label: "halfwidth kana, ideographic punctuation, and combining accents", room: 9, token: "ｶﾞ CPU。e\u0301 " },
+		{ label: "combining mark on space and a flag", room: 6, token: "   \u3099a 🇳🇿 " },
+	];
+	for (const { room, token, label } of cases) {
+		await t.test(label, () => {
+			const ctx = context({ outputPad: 0, isPartial: true });
+			const width = room + 2;
+			const finalText = `${token.repeat(1200)}END\nOK`;
+			for (const output of [token.repeat(600), finalText]) {
+				const content = [text(output)];
+				const partial = bash.result({ content, details: {} }, { expanded: false, isPartial: true }, testTheme, ctx);
+				ctx.lastComponent = partial;
+				const streaming = partial.render(width);
+				const settled = bash.result({ content, details: {} }, { expanded: true, isPartial: false }, testTheme,
+					{ ...ctx, expanded: true, isPartial: false, lastComponent: undefined }).render(width);
+				assert.ok([...streaming, ...settled].every(row => visibleWidth(row) <= width), `width=${width}`);
+				const preview = visible(streaming).map(row => row.slice(2));
+				const expanded = visible(settled).map(row => row.slice(2));
+				const reference = wrapTextWithAnsi(output, room).map(row => row.trimEnd());
+				const size = `length=${output.length} width=${width}`;
+				assert.deepEqual(expanded.slice(0, 2), reference.slice(0, 2), size);
+				assert.deepEqual(expanded.slice(-3), reference.slice(-3), size);
+				assert.deepEqual(preview.slice(0, 2), reference.slice(0, 2), size);
+				assert.deepEqual(preview.slice(-3), reference.slice(-3), size);
+			}
+		});
+	}
+});
+
+test("clipped Bash reproduces expanded wrapping for sanitized Unicode tail lines", () => {
+	const bash = renderer("bash", () => false);
+	const wide = "界".repeat(8303);
+	const cases = [
+		{ output: `\x1b[32m${wide}END`, expected: ["│ 界界界", "│ 界界", "│ END"] },
+		{ output: `\x1b[32m${wide}END\x1b[39m`, expected: ["│ 界界界", "│ 界界", "│ END"] },
+		{ output: `BEFORE\r\x1b[32m\t${wide}END\rAFTER`, expected: ["│ 界界界", "│ 界END", "│ AFTER"] },
+	];
+	for (const { output, expected } of cases) {
+		const value = { content: [text(output)], details: {} };
+		for (const expanded of [true, false]) {
+			const result = bash.result(value, { expanded, isPartial: false }, testTheme, context({ expanded, outputPad: 0 }));
+			assert.deepEqual(visible(result.render(8)).slice(-3), expected, `expanded=${expanded} length=${output.length}`);
+		}
 	}
 });
 

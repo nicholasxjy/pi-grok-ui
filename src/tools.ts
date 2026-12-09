@@ -1,5 +1,6 @@
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import { isAbsolute, relative, sep } from "node:path";
+import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import type {
 	AgentToolResult,
 	Theme,
@@ -22,8 +23,10 @@ const CODEMODE_HEADER = /^Script (?:completed|failed)\r?\nWall time [\d.]+ secon
 const READ_CONTINUATION = /\n\n\[(?:\d+ more lines in file|Showing lines \d+-\d+ of \d+(?: \([^\n]+\))?)\. Use offset=(\d+) to continue\.\]$/;
 const NEEDS_SANITIZE = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/;
 const NEEDS_CONTROL_STRIP = /[\x00-\x09\x0b-\x0c\x0e-\x1f\x7f-\x9f]/;
-const HAS_ESC = /[\x1b\x9d]/;
-const HAS_ESC_OR_TERM = /[\x07\x1b\x9c\x9d]/;
+const HAS_ESC = /[\x1b\x9b\x9d]/;
+const ESCAPE_START = /[\x1b\x9b\x9d]/g;
+const STRING_SEQ_END = /\x07|\x1b\\|\x9c/g;
+const HAS_ESC_OR_TERM = /[\x07\x1b\x9b-\x9d]/;
 
 function sliceHeadWellFormed(text: string, maxLen: number): string {
 	if (maxLen <= 0) return "";
@@ -199,7 +202,20 @@ function wrapPlainTextLimited(
 		}
 		return { lines: wrapped, truncated: false };
 	}
-	if ((limit === Infinity || line.length <= width * limit * 4) && fastPlainWidth(line) <= width) {
+	let asciiCells = 0;
+	if (limit === Infinity && line.length > width * 4) {
+		// Count only ASCII cells with ASCII neighbors, which can't join a Unicode grapheme.
+		let asciiRun = 0;
+		for (let i = 0; i < width * 4; i++) {
+			const code = line.charCodeAt(i);
+			if (code < 0x20 || code > 0x7e) {
+				asciiRun = 0;
+			} else if (++asciiRun >= 3 && ++asciiCells > width) {
+				break;
+			}
+		}
+	}
+	if (asciiCells <= width && (limit === Infinity || line.length <= width * limit * 4) && fastPlainWidth(line) <= width) {
 		return { lines: [line], truncated: false };
 	}
 	const wrapped: string[] = [];
@@ -356,6 +372,12 @@ function wrapPlainTextLimited(
 				curW = 0;
 				if (wrapped.length >= limit) return true;
 			}
+			if (isPlainAscii(word)) {
+				for (const char of word) {
+					if (appendBreaking(char, 1)) return true;
+				}
+				return false;
+			}
 			for (const { segment } of graphemeSegmenter.segment(word)) {
 				const sw = segment.length === 1 && segment.charCodeAt(0) >= 0x20 && segment.charCodeAt(0) <= 0x7e
 					? 1
@@ -435,11 +457,12 @@ function wrapPlainTextLimited(
 					ascEnd++;
 				}
 				const nextAc = ascEnd < n ? line.charCodeAt(ascEnd) : 0;
-				if (
-					ascEnd === n ||
+				const nextSafe = ascEnd === n ||
 					(nextAc === 32 && (ascEnd + 1 >= n || isSimpleNonCombining(line.charCodeAt(ascEnd + 1)))) ||
-					(isStandaloneWidth2Cjk(nextAc) && (ascEnd + 1 >= n || isSimpleNonCombining(line.charCodeAt(ascEnd + 1))))
-				) {
+					(isStandaloneWidth2Cjk(nextAc) && (ascEnd + 1 >= n || isSimpleNonCombining(line.charCodeAt(ascEnd + 1))));
+				// Leave the last ASCII unit for segmentation when Unicode can join it.
+				if (!nextSafe) ascEnd--;
+				if (ascEnd > k) {
 					const asc = line.slice(k, ascEnd);
 					if (streamedLong) {
 						for (let idx = 0; idx < asc.length; idx++) {
@@ -669,23 +692,13 @@ function number(value: unknown): number | undefined {
 
 export function terminalText(text: string): string {
 	if (!NEEDS_SANITIZE.test(text)) return text;
-	let clean = text.includes("\x1b") || text.includes("\x9d") ? stripTerminalSequences(text) : text;
+	let clean = stripEscapeSeqs(text);
 	if (clean.includes("\r")) clean = clean.replace(/\r\n?/g, "\n");
 	if (clean.includes("\t")) clean = clean.replace(/\t/g, "    ");
 	if (NEEDS_CONTROL_STRIP.test(clean)) {
 		clean = clean.replace(/\p{Cc}/gu, (character) => (character === "\n" ? character : ""));
 	}
 	return clean;
-}
-
-export function commonInset(lines: readonly string[]): number {
-	let inset = Infinity;
-	for (const line of lines) {
-		const first = stripTerminalSequences(line).search(/[^ ]/);
-		if (first === 0) return 0;
-		if (first > 0) inset = Math.min(inset, first);
-	}
-	return Number.isFinite(inset) ? inset : 0;
 }
 
 export function singleLine(text: string): string {
@@ -719,122 +732,73 @@ function sanitizeHead(rawHead: string): string {
 }
 
 function findStringSeqEnd(str: string, contentStart: number): number {
-	const bel = str.indexOf("\x07", contentStart);
-	const st = str.indexOf("\x1b\\", contentStart);
-	const c1 = str.indexOf("\x9c", contentStart);
-	let end = -1;
-	let termLen = 0;
-	if (bel !== -1) {
-		end = bel;
-		termLen = 1;
-	}
-	if (st !== -1 && (end === -1 || st < end)) {
-		end = st;
-		termLen = 2;
-	}
-	if (c1 !== -1 && (end === -1 || c1 < end)) {
-		end = c1;
-		termLen = 1;
-	}
-	return end === -1 ? -1 : end + termLen;
+	STRING_SEQ_END.lastIndex = contentStart;
+	return STRING_SEQ_END.test(str) ? STRING_SEQ_END.lastIndex : -1;
+}
+
+function csiEnd(str: string, end: number): number {
+	// CSI is ordered as parameter bytes, intermediate bytes, and one final byte.
+	let byte = str.charCodeAt(end);
+	while (byte >= 0x30 && byte <= 0x3f) byte = str.charCodeAt(++end);
+	while (byte >= 0x20 && byte <= 0x2f) byte = str.charCodeAt(++end);
+	return byte >= 0x40 && byte <= 0x7e ? end + 1 : -1;
 }
 
 function skipEscapeSeq(str: string, pos: number): number {
 	const code = str.charCodeAt(pos);
+	if (code === 0x9b) return csiEnd(str, pos + 1);
 	if (code === 0x9d) return findStringSeqEnd(str, pos + 1);
 	if (code !== 0x1b || pos + 1 >= str.length) return -1;
 	const next = str.charCodeAt(pos + 1);
-	if (next === 91 /* [ */) {
-		for (let j = pos + 2; j < str.length; j++) {
-			const c = str.charCodeAt(j);
-			if (c === 0x6d || c === 0x47 || c === 0x4b || c === 0x48 || c === 0x4a) return j + 1;
-		}
-		return -1;
-	}
+	if (next === 0x5b) return csiEnd(str, pos + 2);
 	if (next === 93 /* ] */ || next === 95 /* _ */ || next === 80 /* P */) {
 		return findStringSeqEnd(str, pos + 2);
 	}
 	return -1;
 }
 
-function stripEscapeSeqsFromSlice(slice: string): string {
-	let idx = slice.indexOf("\x1b");
-	const c1Idx = slice.indexOf("\x9d");
-	if (idx === -1 || (c1Idx !== -1 && c1Idx < idx)) idx = c1Idx;
-	if (idx === -1) return slice;
-	let out = slice.slice(0, idx);
-	let i = idx;
-	while (i < slice.length) {
-		const ch = slice.charCodeAt(i);
-		if (ch === 0x1b || ch === 0x9d) {
-			const end = skipEscapeSeq(slice, i);
-			if (end > i) {
-				i = end;
-				continue;
-			}
-		}
-		let nextEsc = slice.indexOf("\x1b", i + 1);
-		const nextC1 = slice.indexOf("\x9d", i + 1);
-		if (nextEsc === -1 || (nextC1 !== -1 && nextC1 < nextEsc)) nextEsc = nextC1;
-		const segEnd = nextEsc === -1 ? slice.length : nextEsc;
-		out += slice.slice(i, segEnd);
-		i = segEnd;
-	}
-	return out;
-}
-
-function extractCleanHead(raw: string, maxChars: number): string {
+function stripEscapeSeqs(raw: string, maxChars = Infinity): string {
 	if (maxChars <= 0) return "";
 	const candidate = sliceHeadWellFormed(raw, maxChars);
 	if (!HAS_ESC.test(candidate)) return candidate;
 	let out = "";
 	let i = 0;
-	const len = raw.length;
-	while (i < len && out.length < maxChars) {
-		const ch = raw.charCodeAt(i);
-		if (ch === 0x1b || ch === 0x9d) {
-			const end = skipEscapeSeq(raw, i);
-			if (end > i) {
-				i = end;
-				continue;
-			}
-			out += raw[i++];
-			continue;
-		}
-		let nextEsc = raw.indexOf("\x1b", i + 1);
-		const nextC1 = raw.indexOf("\x9d", i + 1);
-		if (nextEsc === -1 || (nextC1 !== -1 && nextC1 < nextEsc)) nextEsc = nextC1;
-		const runEnd = nextEsc === -1 ? len : nextEsc;
+	while (i < raw.length && out.length < maxChars) {
+		ESCAPE_START.lastIndex = i;
+		const next = ESCAPE_START.test(raw) ? ESCAPE_START.lastIndex - 1 : raw.length;
 		const need = maxChars - out.length;
-		if (runEnd - i <= need) {
-			out += raw.slice(i, runEnd);
-			i = runEnd;
-		} else {
-			out += sliceHeadWellFormed(raw.slice(i, i + need), need);
-			break;
-		}
+		if (next - i > need) return out + sliceHeadWellFormed(raw.slice(i, i + need + 1), need);
+		out += raw.slice(i, next);
+		if (next === raw.length) break;
+		const end = skipEscapeSeq(raw, next);
+		// Keep printable fragments of malformed sequences and discard their control introducers.
+		i = end > next ? end : next + 1;
 	}
 	return out;
 }
 
+function findSpanningCsiStart(raw: string, boundary: number): number {
+	// Only adjacent parameter/intermediate bytes can connect the cut to a CSI.
+	let pos = boundary - 1;
+	let byte = raw.charCodeAt(pos);
+	while (byte >= 0x20 && byte <= 0x3f) byte = raw.charCodeAt(--pos);
+	if (byte === 0x5b && raw.charCodeAt(pos - 1) === 0x1b) pos--;
+	else if (byte !== 0x9b && !(byte === 0x1b && raw[pos + 1] === "[")) return -1;
+	return skipEscapeSeq(raw, pos) > boundary ? pos : -1;
+}
+
 function findEnclosingEscapeStart(raw: string, boundary: number): number {
-	if (boundary <= 1) return -1;
+	if (boundary <= 0) return -1;
 	let opener = Math.max(
 		raw.lastIndexOf("\x1b]", boundary - 1),
 		raw.lastIndexOf("\x1b_", boundary - 1),
 		raw.lastIndexOf("\x1bP", boundary - 1),
 		raw.lastIndexOf("\x9d", boundary - 1),
 	);
-	const csiStart = raw.lastIndexOf("\x1b[", boundary - 1);
-	if (csiStart > opener && boundary - csiStart <= 64) {
-		const csiEnd = skipEscapeSeq(raw, csiStart);
-		if (csiEnd > boundary) return csiStart;
-	}
 	while (opener >= 0) {
 		const end = skipEscapeSeq(raw, opener);
 		if (end > boundary) return opener;
-		if (end === -1) return -1;
-		if (opener === 0) break;
+		if (end === -1 || opener === 0) break;
 		opener = Math.max(
 			raw.lastIndexOf("\x1b]", opener - 1),
 			raw.lastIndexOf("\x1b_", opener - 1),
@@ -842,24 +806,12 @@ function findEnclosingEscapeStart(raw: string, boundary: number): number {
 			raw.lastIndexOf("\x9d", opener - 1),
 		);
 	}
-	return -1;
-}
-
-function hasCsiSpanningBoundary(raw: string, boundary: number): boolean {
-	if (boundary <= 1) return false;
-	const scanFrom = Math.max(0, boundary - 64);
-	let pos = raw.indexOf("\x1b[", scanFrom);
-	while (pos !== -1 && pos < boundary) {
-		const end = skipEscapeSeq(raw, pos);
-		if (end > boundary) return true;
-		pos = raw.indexOf("\x1b[", pos + 2);
-	}
-	return false;
+	return findSpanningCsiStart(raw, boundary);
 }
 
 function extractCleanTail(raw: string, maxChars: number): string {
 	if (maxChars <= 0) return "";
-	if (raw.length <= maxChars) return stripEscapeSeqsFromSlice(raw);
+	if (raw.length <= maxChars) return stripEscapeSeqs(raw);
 	let fastStart = raw.length - maxChars;
 	const firstCode = raw.charCodeAt(fastStart);
 	if (firstCode >= 0xdc00 && firstCode <= 0xdfff) fastStart++;
@@ -867,7 +819,7 @@ function extractCleanTail(raw: string, maxChars: number): string {
 	if (
 		!HAS_ESC_OR_TERM.test(candidate) &&
 		!(raw.charCodeAt(fastStart - 1) === 0x1b && candidate.charCodeAt(0) === 0x5c) &&
-		!hasCsiSpanningBoundary(raw, fastStart)
+		findSpanningCsiStart(raw, fastStart) === -1
 	) {
 		return candidate;
 	}
@@ -880,9 +832,11 @@ function extractCleanTail(raw: string, maxChars: number): string {
 			const c = raw.charCodeAt(winStart);
 			if (c >= 0xdc00 && c <= 0xdfff) winStart++;
 		}
+		// A single remaining code unit cannot accommodate the preceding surrogate pair.
+		if (winStart === cursor) break;
 		const enclosing = findEnclosingEscapeStart(raw, winStart);
 		if (enclosing >= 0) winStart = enclosing;
-		const clean = stripEscapeSeqsFromSlice(raw.slice(winStart, cursor));
+		const clean = stripEscapeSeqs(raw.slice(winStart, cursor));
 		if (clean.length >= remaining) {
 			parts.push(clean.length > remaining ? sliceTailWellFormed(clean, remaining) : clean);
 			remaining = 0;
@@ -912,7 +866,7 @@ function preview(
 	if ((clipped && isHeadTail) || (isHeadTail && raw.length === PREVIEW_CHARS * 2 + 1 && raw.charCodeAt(PREVIEW_CHARS) === 10)) {
 		const rawHead = raw.length === PREVIEW_CHARS * 2 + 1 && raw.charCodeAt(PREVIEW_CHARS) === 10
 			? raw.slice(0, PREVIEW_CHARS)
-			: extractCleanHead(raw, PREVIEW_CHARS);
+			: stripEscapeSeqs(raw, PREVIEW_CHARS);
 		const rawTail = raw.length === PREVIEW_CHARS * 2 + 1 && raw.charCodeAt(PREVIEW_CHARS) === 10
 			? raw.slice(PREVIEW_CHARS + 1)
 			: extractCleanTail(raw, PREVIEW_CHARS);
@@ -1064,20 +1018,21 @@ function drawHeadTail(
 		return out;
 	}
 	const tailVisual: string[] = [];
-	const cutIndex = row.tailCutLine !== undefined && row.tailCutOffsetFromEnd !== undefined
+	const cutIndex = row.tailCutOffsetFromEnd !== undefined
 		? sourceLines.length - 1 - row.tailCutOffsetFromEnd
 		: -1;
 	for (let i = sourceLines.length - 1; i >= 0 && tailVisual.length < tailLimit; i--) {
 		const line = sourceLines[i];
 		const need = tailLimit - tailVisual.length;
 		let parts: readonly string[];
+		const cutLine = i === cutIndex ? row.tailCutLine : undefined;
 		if (!hasRail) {
 			parts = [line];
-		} else if (i === cutIndex) {
-			parts = wrapAsciiTail(row.tailCutLine!, room, need).lines;
+		} else if (cutLine !== undefined) {
+			parts = isPlainAscii(cutLine) ? wrapAsciiTail(cutLine, room, need).lines : wrapPlainText(cutLine, room);
 		} else if (isPlainAscii(line)) {
 			parts = wrapAsciiTail(line, room, need).lines;
-		} else if (!row.clipped) {
+		} else if (!row.clipped || (cutIndex >= 0 && i > cutIndex)) {
 			parts = wrapPlainText(line, room);
 		} else {
 			const bounded = line.length > tailBudget;
@@ -1643,37 +1598,39 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 	return spans;
 }
 
-function findAsciiTailCutLine(
+function findTailCutLine(
 	raw: string,
 	tail: string,
 	maxTailLines = 3,
-): { line: string; offsetFromEnd: number } | undefined {
-	const tailStart = raw.length - tail.length;
-	if (tailStart <= 0 || !raw.endsWith(tail)) return undefined;
-	const effectiveEnd = tail.endsWith("\r\n") ? raw.length - 2 : tail.endsWith("\n") ? raw.length - 1 : raw.length;
+): { line?: string; offsetFromEnd: number } | undefined {
+	// Locate the cut in the same sanitized text that expanded output wraps. Keep
+	// the original bounded suffix path for mixed output above Pi's default limit.
+	const recoverUnicode = raw.length <= DEFAULT_MAX_BYTES;
+	const fullText = recoverUnicode ? terminalText(raw) : raw;
+	const suffix = recoverUnicode ? terminalText(tail) : tail;
+	const tailStart = fullText.length - suffix.length;
+	if (tailStart <= 0 || !fullText.endsWith(suffix)) return undefined;
+	const trailingBreak = tail.endsWith("\n") ? (suffix.endsWith("\r\n") ? 2 : 1) : 0;
+	const effectiveEnd = fullText.length - trailingBreak;
 	if (effectiveEnd <= tailStart) return undefined;
 	let nlCount = 0;
 	let firstNl = effectiveEnd;
 	let searchFrom = tailStart;
 	while (searchFrom < effectiveEnd) {
-		const nl = raw.indexOf("\n", searchFrom);
+		const nl = fullText.indexOf("\n", searchFrom);
 		if (nl === -1 || nl >= effectiveEnd) break;
 		if (nlCount === 0) firstNl = nl;
 		nlCount++;
-		if (nlCount >= maxTailLines) return undefined;
+		if (nlCount >= maxTailLines) return { offsetFromEnd: nlCount };
 		searchFrom = nl + 1;
 	}
 	let cutLineEnd = firstNl;
-	if (cutLineEnd > tailStart && raw.charCodeAt(cutLineEnd - 1) === 13) cutLineEnd--;
-	if (!isPlainAsciiRange(raw, tailStart, cutLineEnd)) return undefined;
-	const cutLineStart = raw.lastIndexOf("\n", tailStart - 1) + 1;
-	if (cutLineStart >= tailStart) return undefined;
-	if (cutLineEnd === tailStart + 1 && raw.charCodeAt(cutLineEnd - 1) === 13) cutLineEnd--;
-	if (!isPlainAsciiRange(raw, cutLineStart, tailStart)) {
-		return undefined;
-	}
-	const line = cutLineStart === 0 && cutLineEnd === raw.length ? raw : raw.slice(cutLineStart, cutLineEnd);
-	return { line, offsetFromEnd: nlCount };
+	if (cutLineEnd > tailStart && fullText.charCodeAt(cutLineEnd - 1) === 13) cutLineEnd--;
+	if (!recoverUnicode && !isPlainAsciiRange(fullText, tailStart, cutLineEnd)) return { offsetFromEnd: nlCount };
+	const cutLineStart = fullText.lastIndexOf("\n", tailStart - 1) + 1;
+	if (cutLineStart >= tailStart) return { offsetFromEnd: nlCount + 1 };
+	if (!recoverUnicode && !isPlainAsciiRange(fullText, cutLineStart, tailStart)) return { offsetFromEnd: nlCount };
+	return { line: fullText.slice(cutLineStart, cutLineEnd), offsetFromEnd: nlCount };
 }
 
 function getText(content: AgentToolResult<unknown>["content"], name: string, maxChars: number, keepEnd: boolean, headTail = false) {
@@ -1683,9 +1640,9 @@ function getText(content: AgentToolResult<unknown>["content"], name: string, max
 			if (only.type === "text") {
 				const raw = only.text;
 				if (raw.length > maxChars * 2) {
-					const head = extractCleanHead(raw, maxChars);
+					const head = stripEscapeSeqs(raw, maxChars);
 					const tail = extractCleanTail(raw, maxChars);
-					const cut = findAsciiTailCutLine(raw, tail);
+					const cut = findTailCutLine(raw, tail);
 					return {
 						text: `${head}\n${tail}`,
 						images: 0,
@@ -1709,13 +1666,13 @@ function getText(content: AgentToolResult<unknown>["content"], name: string, max
 				if (textCount > 0) totalLen++;
 				totalLen += item.text.length;
 				textCount++;
-				if (!hasEscape && (item.text.includes("\x1b") || item.text.includes("\x9d") || item.text.includes("\x07") || item.text.includes("\x9c"))) {
+				if (!hasEscape && HAS_ESC_OR_TERM.test(item.text)) {
 					hasEscape = true;
 				}
 			}
 		}
 		if (textCount === 0) return { text: "", images: totalImages, clipped: false };
-		if (totalLen <= maxChars * 2 || hasEscape) {
+		if (totalLen <= DEFAULT_MAX_BYTES || hasEscape) {
 			const parts: string[] = [];
 			for (let i = 0; i < content.length; i++) {
 				const item = content[i];
@@ -1725,9 +1682,9 @@ function getText(content: AgentToolResult<unknown>["content"], name: string, max
 			if (totalLen <= maxChars * 2) {
 				return { text: joined, images: totalImages, clipped: false };
 			}
-			const head = extractCleanHead(joined, maxChars);
+			const head = stripEscapeSeqs(joined, maxChars);
 			const tail = extractCleanTail(joined, maxChars);
-			const cut = findAsciiTailCutLine(joined, tail);
+			const cut = findTailCutLine(joined, tail);
 			return {
 				text: `${head}\n${tail}`,
 				images: totalImages,
@@ -1778,7 +1735,7 @@ function getText(content: AgentToolResult<unknown>["content"], name: string, max
 		}
 		tailParts.reverse();
 		const tailJoined = tailParts.join("");
-		const cut = cutItemText !== undefined ? findAsciiTailCutLine(cutItemText, tailJoined) : undefined;
+		const cut = cutItemText !== undefined ? findTailCutLine(cutItemText, tailJoined) : undefined;
 		return {
 			text: `${headParts.join("")}\n${tailJoined}`,
 			images: totalImages,

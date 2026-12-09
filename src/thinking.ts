@@ -1,5 +1,5 @@
 import type { AssistantMessage, AssistantMessageEvent, UserMessage } from "@earendil-works/pi-ai";
-import { AssistantMessageComponent, BashExecutionComponent, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, BashExecutionComponent, keyText, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, type Color, type DefaultTextStyle, foregroundAnsi, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
@@ -208,11 +208,22 @@ class ThinkingBlock implements Component {
 	}
 }
 
+// ANSI application commands survive Pi's Markdown wrapping without occupying cells.
+// Only codeBlockBorder emits these markers. Strip them before returning any rows to the TUI.
+const codeBorderStart = /\x1b_pi-grok-ui:code-border;([A-Za-z0-9+/=]*)\x1b\\/;
+const codeBorderEnd = "\x1b_pi-grok-ui:code-border-end\x1b\\";
+
 function createAssistantMarkdownTheme(base: MarkdownTheme, theme: Theme, minimalThinking?: () => boolean): MarkdownTheme {
 	return {
 		...base,
 		get codeBlockIndent() {
 			return grokExtra(theme) ? "" : (base.codeBlockIndent ?? "  ");
+		},
+		codeBlockBorder(text) {
+			const styled = base.codeBlockBorder(text);
+			if (!grokExtra(theme)) return styled;
+			const label = Buffer.from(text.slice(3).trim()).toString("base64");
+			return `\x1b_pi-grok-ui:code-border;${label}\x1b\\${styled}${codeBorderEnd}`;
 		},
 		heading(text) {
 			const extra = grokExtra(theme);
@@ -496,12 +507,12 @@ function appendFirstLineClock(line: string, clock: string, width: number, rightP
 	return `${trimmedLine}\x1b[22;23;24;39m${gap}${theme.fg("muted", clock)}`;
 }
 
-const tableGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 function collectBorderColumns(stripped: string): Set<number> {
 	const cols = new Set<number>();
 	let col = 0;
-	for (const { segment } of tableGraphemes.segment(stripped)) {
+	for (const { segment } of graphemes.segment(stripped)) {
 		if (segment === "┌" || segment === "┬" || segment === "┐") cols.add(col);
 		col += visibleWidth(segment);
 	}
@@ -549,7 +560,7 @@ function styleTableCellBorders(line: string, borderCols: ReadonlySet<number>, st
 				continue;
 			}
 		}
-		segments ??= tableGraphemes.segment(line);
+		segments ??= graphemes.segment(line);
 		const seg = segments.containing(i);
 		const g = seg?.segment ?? line[i];
 		const gEnd = seg ? seg.index + g.length : i + g.length;
@@ -664,6 +675,8 @@ function styleAssistantMarkdown(
 		const quoteBorderPrefix = styledQuoteGlyph.slice(0, styledQuoteGlyph.indexOf("│") + 1);
 		const tableBorderStyle = (s: string, horizontal = false) => theme.style(s, { fg: minimalThinking && horizontal ? "text" : "muted", dim: true });
 		const styledTableBar = tableBorderStyle("│");
+		let inNativeCode = false;
+		let skippingBorder = false;
 		let inCode = false;
 		let codeLang = "";
 		let firstLineIsCode = false;
@@ -673,32 +686,42 @@ function styleAssistantMarkdown(
 		let changed = false;
 		const out: string[] = [];
 		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i];
-			const raw = line.includes("\x1b") ? stripTerminalSequences(line) : line;
-			const trimmed = raw.trim();
-			if (!inCode && trimmed.startsWith("```")) {
+			let line = lines[i];
+			const border = codeBorderStart.exec(line);
+			const borderEnds = line.includes(codeBorderEnd);
+			const closing = inNativeCode;
+			if (borderEnds) inNativeCode = !inNativeCode;
+			if (border && !closing && !stripTerminalSequences(line.slice(0, border.index)).trim()) {
 				if (inQuote) {
 					inQuote = false;
-					changed = true;
 					out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇ quote"));
 				}
 				tableCols = undefined;
 				inCode = true;
-				codeLang = trimmed.slice(3).trim();
+				codeLang = singleLine(terminalText(Buffer.from(border[1], "base64").toString()));
 				if (i === 0) firstLineIsCode = true;
 				inH3 = false;
+			}
+			if (border && inCode) skippingBorder = true;
+			if (skippingBorder) {
 				changed = true;
+				if (borderEnds) {
+					skippingBorder = false;
+					if (closing) {
+						inCode = false;
+						const label = truncateToWidth(`◇ ${codeLang || "code"}`, width - md.paddingX);
+						out.push(" ".repeat(md.paddingX) + theme.fg("dim", label));
+					}
+				}
 				continue;
 			}
-			if (inCode && trimmed === "```") {
-				inCode = false;
-				inH3 = false;
+			// Quoted and list-prefixed fences keep Pi's layout, including their visible borders.
+			if (border || borderEnds) {
 				changed = true;
-				const label = codeLang || "code";
-				out.push(" ".repeat(md.paddingX) + theme.fg("dim", `◇ ${label}`));
-				codeLang = "";
-				continue;
+				line = line.replace(codeBorderStart, "").replaceAll(codeBorderEnd, "");
 			}
+			const raw = line.includes("\x1b") ? stripTerminalSequences(line) : line;
+			const trimmed = raw.trim();
 			if (inCode) {
 				if (hasCodeBg) {
 					changed = true;
@@ -1109,6 +1132,30 @@ interface BashExecutionInternals {
 	fullOutputPath?: string;
 }
 
+// Hard-wrap shell output while preserving whitespace and grapheme boundaries.
+function* wrapShellOutput(text: string, width: number): Iterable<string> {
+	if (visibleWidth(text) <= width) {
+		yield text;
+		return;
+	}
+	if (/^[\x20-\x7e]+$/.test(text)) {
+		for (let offset = 0; offset < text.length; offset += width) yield text.slice(offset, offset + width);
+		return;
+	}
+	let start = 0;
+	let columns = 0;
+	for (const { segment, index } of graphemes.segment(text)) {
+		const cells = visibleWidth(segment);
+		if (columns + cells > width && index > start) {
+			yield text.slice(start, index);
+			start = index;
+			columns = 0;
+		}
+		columns += cells;
+	}
+	if (start < text.length) yield text.slice(start);
+}
+
 function decorateBashExecution(
 	component: BashExecutionComponent,
 	theme: Theme,
@@ -1126,6 +1173,7 @@ function decorateBashExecution(
 		status: string;
 		exitCode: number | undefined;
 		expanded: boolean;
+		expandKey: string;
 		pad: number;
 		lineCount: number;
 		lastLine: string | undefined;
@@ -1143,6 +1191,7 @@ function decorateBashExecution(
 		const themeColors = theme.colors;
 		const lineCount = host.outputLines.length;
 		const lastLine = lineCount > 0 ? host.outputLines[lineCount - 1] : undefined;
+		const expandKey = host.expanded ? "" : keyText("app.tools.expand");
 		if (
 			cache &&
 			cache.width === width &&
@@ -1153,6 +1202,7 @@ function decorateBashExecution(
 			cache.status === host.status &&
 			cache.exitCode === host.exitCode &&
 			cache.expanded === host.expanded &&
+			cache.expandKey === expandKey &&
 			cache.pad === host.outputPad &&
 			cache.lineCount === lineCount &&
 			cache.lastLine === lastLine
@@ -1168,8 +1218,10 @@ function decorateBashExecution(
 					? "accent"
 					: "success";
 		const frame = full ? (running ? "┃" : theme.fg(statusColor, "┃")) : "";
-		const layout = toolRowLayout(width, full, host.outputPad, frame);
+		let layout = toolRowLayout(width, full, host.outputPad, frame);
+		if (layout.bodyWidth < 2 && width >= 2) layout = toolRowLayout(width, false, 0, "");
 		const prefix = layout.prefix;
+		const prefixWidth = visibleWidth(prefix);
 		const room = layout.bodyWidth;
 		const glyph = running ? "◆ " : theme.fg(host.status === "running" ? toolActivityColor(theme) : statusColor, "◆ ");
 		const verb = host.status === "running" ? "Running" : "Ran";
@@ -1181,26 +1233,54 @@ function decorateBashExecution(
 			layout.prefix + truncateToWidth(title, room),
 			prefix + truncateToWidth(`${theme.fg("dim", "$ ")}${highlightCommand(cmdText, "bash", theme)}`, room),
 		];
-		const nonEmpty = host.outputLines.filter((l, idx) => idx < host.outputLines.length - 1 || l !== "");
-		if (nonEmpty.length > 0) {
+		const outputCount = lastLine === "" ? lineCount - 1 : lineCount;
+		if (outputCount > 0) {
 			const panelBg = full ? theme.getBgAnsi("toolPendingBg") : "\x1b[49m";
 			const hasPanelBg = full && panelBg !== "\x1b[49m";
-			const paintLine = (rawLine: string, fgColor: "text" | "toolOutput" | "dim") => {
-				const clean = truncateToWidth(terminalText(rawLine), room);
-				if (!hasPanelBg) return prefix + theme.fg(fgColor, clean);
-				const fill = " ".repeat(Math.max(0, room - visibleWidth(clean)));
-				return `${prefix}${panelBg}${theme.fg(fgColor, clean)}${fill}\x1b[49m`;
+			const paintLine = (text: string) => {
+				const cells = visibleWidth(text);
+				// Give a grapheme the whole row if it needs the space reserved for margins.
+				const gutter = cells + prefixWidth <= width ? prefix : "";
+				const ink = theme.fg("text", cells <= width ? text : truncateToWidth(text, width));
+				if (!hasPanelBg) return gutter + ink;
+				const fill = " ".repeat(Math.max(0, room - cells));
+				return `${gutter}${panelBg}${ink}${fill}\x1b[49m`;
 			};
 			if (full) rows.push(layout.separator);
-			if (host.expanded || nonEmpty.length <= 5) {
-				for (const line of nonEmpty) rows.push(paintLine(line, "text"));
+			if (host.expanded) {
+				for (let i = 0; i < outputCount; i++) {
+					for (const line of wrapShellOutput(terminalText(host.outputLines[i]), room)) rows.push(paintLine(line));
+				}
 			} else {
-				rows.push(paintLine(nonEmpty[0], "text"));
-				rows.push(paintLine(nonEmpty[1], "text"));
-				rows.push(prefix + theme.fg("dim", "… more · ctrl+o"));
-				rows.push(paintLine(nonEmpty[nonEmpty.length - 3], "text"));
-				rows.push(paintLine(nonEmpty[nonEmpty.length - 2], "text"));
-				rows.push(paintLine(nonEmpty[nonEmpty.length - 1], "text"));
+				let clipped = false;
+				const pushPreview = (index: number) => {
+					const line = terminalText(host.outputLines[index]);
+					const preview = truncateToWidth(line, room);
+					clipped ||= line !== preview;
+					rows.push(paintLine(preview));
+				};
+				const pushHint = () => {
+					const fullHint = expandKey ? `… more · ${expandKey}` : "… more";
+					if (!expandKey || visibleWidth(fullHint) <= room) {
+						rows.push(prefix + theme.fg("dim", truncateToWidth(fullHint, room)));
+						return;
+					}
+					const shortHint = `… ${expandKey}`;
+					const available = width - prefixWidth;
+					if (visibleWidth(shortHint) <= available) rows.push(prefix + theme.fg("dim", shortHint));
+					else if (visibleWidth(expandKey) <= available) rows.push(prefix + theme.fg("dim", expandKey));
+					else if (visibleWidth(expandKey) <= width) rows.push(theme.fg("dim", expandKey));
+					else rows.push(prefix + theme.fg("dim", truncateToWidth("… more", room)));
+				};
+				if (outputCount <= 5) {
+					for (let i = 0; i < outputCount; i++) pushPreview(i);
+					if (clipped) pushHint();
+				} else {
+					pushPreview(0);
+					pushPreview(1);
+					pushHint();
+					for (let i = outputCount - 3; i < outputCount; i++) pushPreview(i);
+				}
 			}
 		}
 		if (host.status === "error" && host.exitCode !== undefined) {
@@ -1215,7 +1295,7 @@ function decorateBashExecution(
 		}
 		cache = {
 			width, full, themeName, colorMode, themeColors,
-			status: host.status, exitCode: host.exitCode, expanded: host.expanded, pad: host.outputPad,
+			status: host.status, exitCode: host.exitCode, expanded: host.expanded, expandKey, pad: host.outputPad,
 			lineCount, lastLine, rows,
 		};
 		return rows;

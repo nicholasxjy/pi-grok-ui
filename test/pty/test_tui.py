@@ -336,6 +336,63 @@ def verify_welcome(term):
     print("PASS welcome layout, keyboard and mouse actions, and first-character dismissal")
 
 
+def configure_welcome_remaps(term):
+    agent = term.root / "agent"
+    path = agent / "settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["showHardwareCursor"] = True
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    (agent / "keybindings.json").write_text(json.dumps({
+        "tui.select.down": ["j", "down"],
+        "tui.select.up": ["k", "up"],
+        "tui.select.confirm": ["l", "enter"],
+    }), encoding="utf-8")
+
+
+def verify_welcome_remaps(term):
+    def cursor_visible():
+        return term.run("display-message", "-p", "-t", term.target, "#{cursor_flag}").strip() == "1"
+
+    wait_for_welcome(term)
+    term.wait("visible hardware cursor when the composer has focus", lambda s: (
+        empty_composer(s, WIDE) and cursor_visible()
+    ))
+    term.key("Down")
+    term.wait("welcome selection hides the hardware cursor", lambda s: (
+        has_prompt(s, WIDE, "Type a message…") and not cursor_visible()
+    ))
+    term.resize(18)
+    term.wait("unframed welcome selection also hides the hardware cursor", lambda s: (
+        "Resume session" in s and re.search(r"(?m)^\s*❯\s*$", s) and not cursor_visible()
+    ))
+    term.key("Escape")
+    term.resize(WIDE)
+    term.wait("Escape restores the composer cursor", lambda s: (
+        empty_composer(s, WIDE) and cursor_visible()
+    ))
+
+    for key in "jkl":
+        term.type(key)
+        term.wait(f"{key} starts a draft on the welcome screen", lambda s: (
+            has_prompt(s, WIDE, key) and not welcome_rows(s) and cursor_visible()
+        ))
+        term.key("C-u")
+        term.type("/new")
+        term.key("Enter")
+        wait_for_welcome(term)
+
+    term.type("/")
+    term.wait("explicit slash list selects /settings", lambda s: selected_command(s, "/settings"))
+    for key, command in (("j", "/model"), ("k", "/settings"), ("j", "/model")):
+        term.type(key)
+        term.wait(f"{key} moves slash selection to {command}", lambda s: selected_command(s, command))
+    term.type("l")
+    term.wait("l confirms /model from the explicit slash list", lambda s: (
+        MODEL_OPTION in s or (has_prompt(s, WIDE, "/model ") and not selected_command(s, "/model"))
+    ))
+    print("PASS welcome draft typing, hardware cursor visibility, and printable slash navigation", flush=True)
+
+
 def is_sent_prompt(row, text):
     return re.fullmatch(rf"\s*❯ {re.escape(text)}\s+\d{{1,2}}:\d{{2}} [AP]M[│┃ ]*", row) is not None
 
@@ -581,7 +638,8 @@ def verify_clipped_editor(term):
     ))
     term.resize(WIDE, 8)
     screen = term.wait("visible command after vertical clipping", lambda screen: (
-        len(screen.splitlines()) == 8 and any(COMMAND_ROW.match(row) for row in screen.splitlines())
+        len(screen.splitlines()) == 8 and composer(screen, WIDE)
+        and any(COMMAND_ROW.match(row) for row in screen.splitlines())
     ))
     visible = [
         (index, line, match[2]) for index, line in enumerate(screen.splitlines(), 1)
@@ -603,6 +661,50 @@ def verify_clipped_editor(term):
     term.wait("wide frame restores the same grapheme", lambda screen: has_prompt(screen, WIDE, "स्त्र"))
     term.key("C-u")
     print("PASS mouse after vertical clipping and draft after a 14-column resize")
+
+
+def verify_short_command_menu(term):
+    wait_for_welcome(term)
+    width = 70
+    for height in (8, 10):
+        term.resize(width, height)
+        term.wait(f"empty composer at {width}x{height}", lambda s: (
+            len(s.splitlines()) == height and empty_composer(s, width)
+        ))
+        for steps, command in enumerate(("/settings", "/model", "/tree")):
+            term.type("/")
+            term.wait(f"/settings selected at {width}x{height}", lambda s: (
+                selected_command(s, "/settings")
+            ))
+            if steps:
+                term.key(*(["Down"] * steps))
+                term.wait(f"{command} selected at {width}x{height} before Tab", lambda s: (
+                    selected_command(s, command)
+                ))
+            term.key("Tab")
+            term.wait(f"Tab inserts visible {command} at {width}x{height}", lambda s: (
+                has_prompt(s, width, command) and not selected_command(s, command)
+            ))
+            term.key("Escape", "C-u")
+            term.wait("clear command draft", lambda s: empty_composer(s, width))
+    print("PASS selected slash commands stay visible before Tab at 70x8 and 70x10", flush=True)
+
+
+def verify_nine_column_draft(term):
+    term.resize(WIDE)
+    term.wait("wide composer before nine-column resize", lambda s: empty_composer(s, WIDE))
+    draft = "中🙂"
+    term.type(draft)
+    term.wait("wide CJK and emoji draft with editorPaddingX=3", lambda s: has_prompt(s, WIDE, draft))
+    term.resize(9, 18)
+    term.wait("CJK and emoji stay visible at 9x18", lambda s: (
+        len(s.splitlines()) == 18 and re.search(r"中\s*🙂", s)
+    ))
+    term.resize(WIDE)
+    term.wait("wide composer restores the unchanged draft", lambda s: has_prompt(s, WIDE, draft))
+    term.key("C-u")
+    term.wait("clear CJK and emoji draft", lambda s: empty_composer(s, WIDE))
+    print("PASS CJK and emoji draft stays visible through a nine-column resize", flush=True)
 
 
 def verify_palette(term):
@@ -1250,6 +1352,25 @@ def verify_regular(term):
     print("PASS installed package discovery, minimal prompt and regular-mode tool output with context usage")
 
 
+def verify_regular_hints(term):
+    term.wait("regular composer before narrow completion", lambda s: re.search(r"(?m)^❯\s*$", s))
+    term.resize(30)
+    term.type("/mod")
+    term.wait("whole confirm and cancel hints in the 30-column regular menu", lambda s: (
+        selected_command(s, "/model") and "enter confirm" in s and "esc cancel" in s
+    ))
+    term.key("Escape")
+    term.wait("Escape restores the typed prefix at 30 columns", lambda s: (
+        re.search(r"(?m)^❯ /mod\s*$", s) and not selected_command(s, "/model")
+    ))
+    term.key("C-u")
+    term.resize(WIDE)
+    term.wait("wide regular composer after narrow completion", lambda s: (
+        re.search(r"(?m)^❯\s*$", s) and MODEL in s
+    ))
+    print("PASS regular completion shows whole confirm and cancel hints at 30 columns", flush=True)
+
+
 def plugin_transcript_columns(term):
     term.resize(WIDE, 66)
     if term.mode == "fullscreen":
@@ -1501,6 +1622,9 @@ def verify_git_header(pi, tmux):
         git(term, "-c", "user.name=PTY Fixture", "-c", "user.email=pty@example.test",
             "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "initial")
 
+        if term.mode == "regular":
+            term.env["GIT_TRACE2_EVENT"] = str(term.root / "git-events.jsonl")
+
     workspace_name = "项目工作区"
     with terminal(pi, tmux, EXTENSION, prepare=prepare, workspace_name=workspace_name) as term:
         def location(screen):
@@ -1543,11 +1667,21 @@ def verify_git_header(pi, tmux):
         term.wait("regular shell output", lambda s: "scroll row 80" in s)
         term.key("C-o")
         term.wait("regular header scrolls out of view", lambda s: "scroll row 80" in s and visible_status not in s)
+        def diff_starts():
+            events = (term.root / "git-events.jsonl").read_text(encoding="utf-8").splitlines()
+            return sum(1 for line in events if (event := json.loads(line)).get("event") == "start"
+                       and "--shortstat" in event.get("argv", []))
+
+        scans = diff_starts()
+        assert scans > 0, "expected to observe a Git scan while the header was visible"
         sample.write_text("regular mode edit\nsecond line\n", encoding="utf-8")
-        # Allow a background refresh while the card is part of terminal history.
-        time.sleep(1.3)
+        time.sleep(2.2)
+        assert diff_starts() == scans, "an offscreen regular header launched git diff"
         history = term.run("capture-pane", "-p", "-S", "-", "-t", term.target)
         assert visible_status in history and "/workspace · main +2 −1" not in history, history
+        term.key("C-o")
+        term.resize(WIDE, 120)
+        term.wait("visible header catches up after hidden edits", lambda s: "/workspace · main +2 −1" in s)
     print("PASS Git header order, net diff, external edit, branch switch, CJK path, detached HEAD and regular scrollback", flush=True)
 
 
@@ -1566,6 +1700,7 @@ def main():
     options.add_argument("--probe-hooks", action="store_true", help="Print render-hook checks and raw ANSI rows without failing on visual mismatches")
     options.add_argument("--git-header", action="store_true", help="Run only the Git header scenario")
     options.add_argument("--fixed-topbar", action="store_true", help="Run only the fixed topbar scenario")
+    options.add_argument("--ui-audit", action="store_true", help="Run only the welcome and editor audit scenarios")
     args = parser.parse_args()
     pi = executable(os.environ.get("PI_BIN", "pi"))
     tmux = executable("tmux")
@@ -1584,6 +1719,15 @@ def main():
         with terminal(pi, tmux, EXTENSION, workspace_name="workspace-topbar-fixture") as term:
             verify_fixed_topbar(term)
         return
+    if args.ui_audit:
+        with terminal(pi, tmux, EXTENSION, prepare=configure_welcome_remaps) as term:
+            verify_welcome_remaps(term)
+        with terminal(pi, tmux, EXTENSION) as term:
+            verify_short_command_menu(term)
+            verify_nine_column_draft(term)
+        with terminal(pi, tmux, EXTENSION, mode="regular") as term:
+            verify_regular_hints(term)
+        return
     verify_plugin_transcript(pi, tmux)
     if args.plugin_transcript:
         return
@@ -1595,12 +1739,17 @@ def main():
         verify_welcome(term)
         verify(term)
         verify_palette(term)
+    with terminal(pi, tmux, EXTENSION, prepare=configure_welcome_remaps) as term:
+        verify_welcome_remaps(term)
     with terminal(pi, tmux, None, mode="regular", package=PROJECT, skill=True) as term:
         verify_regular(term)
+        verify_regular_hints(term)
         verify_skill(term)
     with terminal(pi, tmux, EXTENSION, skill=True) as term:
         verify_skill(term)
     with terminal(pi, tmux, EXTENSION) as term:
+        verify_short_command_menu(term)
+        verify_nine_column_draft(term)
         verify_clipped_editor(term)
     with terminal(pi, tmux, EXTENSION, reasoning=True) as term:
         verify_reasoning(term)

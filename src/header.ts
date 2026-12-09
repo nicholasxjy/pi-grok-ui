@@ -2,7 +2,7 @@ import { open } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, isViewportTUI, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
+import { Container, decodePrintableKey, isViewportTUI, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
 import type { Component, TerminalColorMode, TUI, TuiMainScreenRenderState, TuiMouseEvent, ViewportTUI } from "@earendil-works/pi-tui";
 import { bgSlot, fgSlot, grokExtra } from "./palette.ts";
 import { singleLine } from "./tools.ts";
@@ -162,6 +162,7 @@ export class SessionHeader implements Component {
 	handleWelcomeInput(data: string): boolean {
 		const keys = this.data.keys();
 		if (!this.welcome || !keys || !this.hits.length || !this.data.canNavigate()) return false;
+		if (this.selected < 0 && (decodePrintableKey(data) !== undefined || /^[^\p{Cc}]+$/u.test(data))) return false;
 		const forward = keys.matches(data, "tui.select.down");
 		const backward = keys.matches(data, "tui.select.up");
 		if (forward || backward || (this.selected >= 0 && keys.matches(data, "tui.select.confirm"))) {
@@ -214,7 +215,11 @@ export class SessionHeader implements Component {
 		const { tui } = this;
 		if (tui.mode !== "regular" || !this.regularLocationRow) return true;
 		if (!("captureRenderState" in tui) || typeof tui.captureRenderState !== "function") return false;
-		const frame = tui.captureRenderState() as TuiMainScreenRenderState;
+		// Pi 1.8 exposes the last frame on the regular renderer. Its snapshot API copies
+		// the entire scrollback, so use it only if the live frame is unavailable.
+		const live = tui as unknown as Partial<TuiMainScreenRenderState>;
+		const frame = Array.isArray(live.previousLines) && typeof live.previousViewportTop === "number" && typeof live.previousHeight === "number"
+			? live as TuiMainScreenRenderState : tui.captureRenderState() as TuiMainScreenRenderState;
 		const top = Math.max(0, frame.previousViewportTop + frame.previousHeight - tui.terminal.rows);
 		// Rewriting a row above the viewport makes Pi clear the terminal's scrollback.
 		return top === 0 || frame.previousLines.slice(top, top + tui.terminal.rows)
@@ -251,14 +256,17 @@ export class SessionHeader implements Component {
 	private menuRow(index: number, x: number, width: number, hint: string) {
 		const action = ACTIONS[index];
 		this.hits.push({ x, y: this.rows.length, width, action });
-		const label = this.theme.style(action.label, { fg: "text", bold: true });
-		const keyHint = hint ? this.theme.style(hint, { fg: "accent", bold: true }) : "";
+		const selected = this.selected === index;
+		const useMarker = selected && this.theme.getBgAnsi("selectedBg") === "\x1b[49m";
+		const markerFits = useMarker && visibleWidth(action.label) + 2 <= width;
+		const text = markerFits ? `❯ ${action.label}` : action.label;
+		const label = this.theme.style(text, { fg: "text", bold: true, inverse: useMarker && !markerFits });
+		const keyHint = hint && visibleWidth(text) + 1 + visibleWidth(hint) <= width
+			? this.theme.style(hint, { fg: "accent", bold: true }) : "";
 		const content = aligned(label, keyHint, width);
-		if (this.selected !== index) return content;
-		if (this.theme.getBgAnsi("selectedBg") === "\x1b[49m") {
-			return aligned(this.theme.style(`❯ ${action.label}`, { fg: "text", bold: true }), keyHint, width);
-		}
-		return bgSlot(this.theme, grokExtra(this.theme)?.welcomeSelectedBg, "selectedBg", content);
+		return selected && !useMarker
+			? bgSlot(this.theme, grokExtra(this.theme)?.welcomeSelectedBg, "selectedBg", content)
+			: content;
 	}
 
 	private renderWide(width: number, height: number, hints: string[]) {

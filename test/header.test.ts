@@ -7,12 +7,12 @@ import { footer, grokTheme } from "../src/appearance.ts";
 import { installTopbar, SessionHeader } from "../src/header.ts";
 import { testTheme } from "./fixtures.ts";
 
-function setup(mode: TUI["mode"], theme: Theme = testTheme) {
+function setup(mode: TUI["mode"], theme: Theme = testTheme, getKeys: KeybindingsManager["getKeys"] = () => []) {
 	const terminal = { rows: 40 };
 	const location = { branch: "main", directory: "~/资料/界中語", diff: "" };
 	const view = { screen: [] as string[], focused: true, opened: [] as string[] };
 	const keys: Pick<KeybindingsManager, "getKeys" | "matches"> = {
-		getKeys: () => [], matches: (data, binding) => data === "\x1b[B" && binding === "tui.select.down",
+		getKeys, matches: (data, binding) => data === "\x1b[B" && binding === "tui.select.down",
 	};
 	const tui = { mode, terminal, requestRender() {}, getScreenLines: () => view.screen } as unknown as TUI;
 	const header = new SessionHeader(tui, theme, {
@@ -38,6 +38,27 @@ test("welcome layouts fit the available display cells across width and height ch
 				}
 			}
 		}
+	}
+});
+
+test("long shortcut hints leave welcome action names visible in stacked and wide layouts", () => {
+	const remaps = new Map<string, ReturnType<KeybindingsManager["getKeys"]>[number]>([
+		["app.session.resume", "ctrl+alt+shift+pageUp"],
+		["app.model.select", "ctrl+alt+shift+pageDown"],
+		["app.exit", "ctrl+alt+shift+backspace"],
+	]);
+	const { header, terminal } = setup("fullscreen", testTheme, id => {
+		const key = remaps.get(id);
+		return key ? [key] : [];
+	});
+	for (const [width, height] of [[26, 18], [90, 26]]) {
+		terminal.rows = height;
+		const rows = header.render(width);
+		const plain = rows.map(stripTerminalSequences);
+		for (const label of ["Resume session", "Select model", "Changelog", "Quit"]) {
+			assert.ok(plain.some(row => row.includes(label)), `${label} missing at width ${width}:\n${plain.join("\n")}`);
+		}
+		assert.ok(rows.every(row => visibleWidth(row) <= width));
 	}
 });
 

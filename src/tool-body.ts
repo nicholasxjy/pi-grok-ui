@@ -6,8 +6,15 @@ const terminalControl = new RegExp(
 	String.raw`(?:\x1b[\]PX^_]|\x9d)(?:[^\x1b\x07\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)|\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\p{Cc}`,
 	"gu",
 );
+const sgr = String.raw`\x1b\[[\d:;]*m`;
 const displayControl = new RegExp(
-	String.raw`^(?:\x1b\[[\d:;]*m|\x1b(?:\]8;|\]1337;File=|_G)[^\p{Cc}]*(?:\x07|\x1b\\)|\x1b_pi:(?:c|/?fc)\x07)$`,
+	String.raw`^(?:${sgr}|\x1b(?:\]8;|\]1337;File=|_G)[^\p{Cc}]*(?:\x07|\x1b\\)|\x1b_pi:(?:c|/?fc)\x07)$`,
+	"u",
+);
+const blankCells = `(?: |${sgr})*`;
+const imageReservationRow = new RegExp(`^${blankCells}$`);
+const iterm2PlacementRow = new RegExp(
+	String.raw`^${blankCells}\x1b\[(\d+)A\x1b\]1337;File=inline=1(?:;[^;:\p{Cc}]+)*:[A-Za-z0-9+/_-]+={0,2}(?:\x07|\x1b\\)${blankCells}$`,
 	"u",
 );
 
@@ -23,12 +30,14 @@ function componentLine(line: string): string {
 }
 
 export function componentPaddingX(component: Component): number | undefined {
-	// Extensions can load their own copy of pi-tui. These component classes store
-	// their outer padding in paddingX, independently of the content they render.
-	const kind = component.constructor?.name;
-	if (kind !== "Text" && kind !== "Markdown" && kind !== "Box") return undefined;
-	if ("paddingX" in component && typeof component.paddingX === "number" &&
-		Number.isSafeInteger(component.paddingX) && component.paddingX >= 0) return component.paddingX;
+	if (!("paddingX" in component) || typeof component.paddingX !== "number" ||
+		!Number.isSafeInteger(component.paddingX) || component.paddingX < 0) return undefined;
+	// Extensions can load their own copy of pi-tui. Use the prototype chain to
+	// recognize its padded components as well as subclasses such as Pi's ThemedText.
+	for (let prototype = Object.getPrototypeOf(component); prototype; prototype = Object.getPrototypeOf(prototype)) {
+		const kind = prototype.constructor?.name;
+		if (kind === "Text" || kind === "Markdown" || kind === "Box") return component.paddingX;
+	}
 	return undefined;
 }
 
@@ -57,7 +66,13 @@ export class NativeToolBody extends Container {
 		this.source = source;
 		this.width = width;
 		this.inset = inset;
+		let reservedRows = 0;
 		this.lines = source.map(raw => {
+			// Pi reserves blank rows immediately above the iTerm2 payload. Box can pad and style them.
+			const moveUp = reservedRows > 0 ? Number(iterm2PlacementRow.exec(raw)?.[1]) : 0;
+			const keepPlacement = moveUp > 0 && moveUp <= reservedRows;
+			reservedRows = imageReservationRow.test(raw) ? reservedRows + 1 : 0;
+			if (keepPlacement) return raw;
 			const line = componentLine(raw);
 			if (isInlineImageRow(line)) return line;
 			const content = inset ? sliceByColumn(line, inset, width) : line;

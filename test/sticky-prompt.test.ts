@@ -245,6 +245,15 @@ test("installStickyPrompt composites into TuiAltScreen, preserves scrollbar & ov
 	assert.equal(plainArrowRow[40], "▲", `expected centered ▲ at col 40: ${JSON.stringify(plainArrowRow)}`);
 	assert.ok(styledArrowRow.includes(activeTheme.fg("muted", "▲")), "▲ must use muted fg");
 	assert.ok(plainArrowRow[79] === "│" || plainArrowRow[79] === "█", `scrollbar cell preserved on ▲ row: ${JSON.stringify(plainArrowRow[79])}`);
+	const pinnedTop = tui.viewportTop;
+	sendMouse(39, 3, false);
+	sendMouse(39, 3, true);
+	assert.equal(tui.viewportTop, pinnedTop, "only the visible arrow cell should jump");
+	sendMouse(40, 3, false);
+	sendMouse(40, 3, true);
+	tui.renderNow();
+	assert.equal(tui.viewportTop, 1);
+	tui.scrollToBottom();
 	activeTheme = testTheme;
 	tui.renderNow();
 

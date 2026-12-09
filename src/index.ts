@@ -116,7 +116,7 @@ export default function grokUI(pi: ExtensionAPI): void {
         location.diff = diff;
         instance.requestRender();
       }
-      const watcher = watchGitDiff(ctx.cwd, () => branch, showLocation);
+      const watcher = watchGitDiff(ctx.cwd, () => branch, showLocation, { isVisible: () => sessionHeader.canUpdateLocation() });
       const sessionHeader = new SessionHeader(instance, theme, {
         dispose: () => {
           topbar.dispose();

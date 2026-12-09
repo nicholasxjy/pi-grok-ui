@@ -9,7 +9,7 @@ function transcriptText(kind, { padded }, expanded = false) {
     `\x1b[1m${label}-start\x1b[22m`,
     "",
     `    ${label}-indent`,
-    `${label}-end`,
+    `${kind === "tool" ? "\x1b[2A" : ""}${label}-end`,
   ];
   if (expanded && kind === "tool") lines.push(`${label}-expanded`);
   return new Text(lines.join("\n"), padded ? 2 : 0, 0);
