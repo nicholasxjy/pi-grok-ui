@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageComponent, BashExecutionComponent, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, getCapabilities, type MarkdownTheme, resetCapabilitiesCache, setCapabilities, stripTerminalSequences, type TUI, visibleWidth } from "@earendil-works/pi-tui";
@@ -136,6 +137,36 @@ test("ThinkingBlock refreshes in regular mode when hideThinkingBlock toggles or 
 	component.setHideThinkingBlock(true);
 	const collapsed = component.render(80);
 	assert.ok(!collapsed.some((l) => l.includes("secret reasoning step")));
+});
+
+test("the live preview counts wrapped terminal rows and returns to three rows after unhiding", () => {
+	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	for (const mode of ["regular", "fullscreen"] as const) {
+		const { transcript, chat, dummyHeader, proxyTheme } = setupTranscript(() => theme, mode);
+		const component = new AssistantMessageComponent(undefined, false, makeMarkdownTheme(proxyTheme), "Thought", 1, []);
+		chat.addChild(component);
+		transcript.prepare(dummyHeader);
+		const thought = { type: "thinking" as const, thinking: "天地玄黄宇宙洪荒日月盈昃" };
+		const msg: AssistantMessage = {
+			role: "assistant", api: "anthropic-messages", provider: "fixture", model: "fixture", stopReason: "stop", timestamp: 1,
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			content: [thought],
+		};
+		// Leave 8 terminal cells (4 Chinese characters) after each mode's gutter and margins.
+		const width = mode === "regular" ? 10 : 17;
+		const body = () => component.render(width).map(stripTerminalSequences)
+			.map(line => line.replace(/^\s*┃\s*/, "").trim()).filter(line => line && !line.includes("◆"));
+		transcript.updateMessage(msg, { type: "thinking_start", contentIndex: 0, partial: msg });
+		component.updateContent(msg, true);
+		assert.deepEqual(body(), ["天地玄黄", "宇宙洪荒", "日月盈昃"]);
+		thought.thinking += "辰宿列张";
+		component.updateContent(msg, true);
+		assert.deepEqual(body(), ["…", "宇宙洪荒", "日月盈昃", "辰宿列张"]);
+		component.setHideThinkingBlock(true);
+		assert.deepEqual(body(), []);
+		component.setHideThinkingBlock(false);
+		assert.deepEqual(body(), ["…", "宇宙洪荒", "日月盈昃", "辰宿列张"]);
+	}
 });
 
 test("expanded thinking wraps wide text and retains Grok section footers in 256 colors", () => {

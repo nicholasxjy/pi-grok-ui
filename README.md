@@ -32,7 +32,7 @@ Merge the fields you want into `~/.pi/agent/settings.json` (user) or `.pi/settin
 | `theme` | `grok-ui-day`, `grok-ui-night`, or another Pi theme. Leave unset to match the terminal's light or dark appearance at startup. |
 | `tuiMode` | `fullscreen` (default) or `regular`. For one launch, use `pi --tui-mode regular`. |
 | `quietStartup` | `false` (default) shows loaded resources below the welcome screen. `true` or `"header"` hides the list. |
-| `hideThinkingBlock` | With `false` (default), fullscreen previews the last three wrapped lines and folds the block when thinking finishes. Regular mode keeps the full text in scrollback. With `true`, both modes hide the body. Completed blocks show elapsed time when available. |
+| `hideThinkingBlock` | With `false` (default), both modes preview the last three wrapped lines of thinking in place. An `…` above them marks earlier lines. The block folds to a single `Thought` row as soon as thinking ends, with elapsed time when available. With `true`, the live preview is hidden. |
 | `editorPaddingX` / `outputPad` | Horizontal padding in cells. The editor accepts `0`–`3` (default `0`), the transcript `0` or `1` (default `1`). |
 | `autocompleteMaxVisible` | `3`–`20` (Pi default `5`). The slash menu shows up to eight entries at the default and caps custom limits at eight. |
 | `defaultTools` | `"+codemode"` adds nested tool calls. For one launch, use `pi --tools +codemode`. |
@@ -53,7 +53,7 @@ Use `/reload` after editing settings or keybindings. Pi also controls scrolling,
 | Send or insert a newline | Enter to send, Shift+Enter or Ctrl+J for a newline. |
 | Inspect a long user prompt | In fullscreen, click the prompt to expand or collapse it. With an empty editor, → expands and ← collapses the selected or most recent long prompt. |
 | Expand tools or `/skill:name` | Ctrl+O (`app.tools.expand`), or click a row in fullscreen. A skill opens below its original invocation, showing its path and instructions. |
-| Inspect thinking | Ctrl+T (`app.thinking.toggle`) toggles visibility. With an empty editor, Ctrl+E toggles the selected or latest block unless you rebound that key. In fullscreen, click a block, then use ← / → to collapse or expand it. |
+| Inspect thinking | Ctrl+T (`app.thinking.toggle`) toggles visibility. With an empty editor, Ctrl+E opens the full text of the selected or latest block unless you rebound that key. Press it again to return to the live preview or fold a completed block. In fullscreen, click a block to toggle it or use ← / → on the selected block. |
 
 Sent prompts preserve literal Markdown and inline `@file` references. Fullscreen shows the submission time on the first line and aligns wrapped text beneath it. Recognized skill and prompt-template names use the command color. Regular mode uses Grok’s minimal presentation with a bold prompt and the full text in terminal scrollback.
 

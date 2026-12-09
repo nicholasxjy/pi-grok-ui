@@ -30,6 +30,7 @@ function mouseRegionChild(region: MouseRegion): Component | undefined {
 
 const TIMING_ENTRY = "pi-grok-ui:thinking-duration";
 const ASSISTANT_PAD_X = 5;
+const THINKING_PREVIEW_LINES = 3;
 type Durations = Record<number, number>;
 
 // Pi groups consecutive thinking chunks into a single interactive region.
@@ -62,7 +63,7 @@ function* thinkingRuns(message: AssistantMessage, times?: Durations, starts?: Re
 class ThinkingBlock implements Component {
 	private body?: Component;
 	private pad = 0;
-	private expanded?: boolean;
+	private expanded = false;
 	private cache?: {
 		width: number;
 		phase: number;
@@ -80,10 +81,10 @@ class ThinkingBlock implements Component {
 
 	private readonly theme: Theme;
 	private readonly tui: TUI;
-	private readonly hidden: () => boolean;
+	private hidden: boolean;
 	private readonly isSelected: () => boolean;
 
-	constructor(theme: Theme, tui: TUI, hidden: () => boolean, isSelected: () => boolean) {
+	constructor(theme: Theme, tui: TUI, hidden: boolean, isSelected: () => boolean) {
 		this.theme = theme;
 		this.tui = tui;
 		this.hidden = hidden;
@@ -92,7 +93,7 @@ class ThinkingBlock implements Component {
 
 	update(body: Component | undefined, pad: number, active: boolean, ms: number | undefined) {
 		if (this.body === body && this.pad === pad && this.active === active && this.ms === ms) return;
-		if (this.active && !active && this.tui.mode !== "regular") this.expanded = undefined;
+		if (this.active && !active) this.expanded = false;
 		this.body = body;
 		this.pad = pad;
 		this.active = active;
@@ -101,12 +102,16 @@ class ThinkingBlock implements Component {
 	}
 
 	private get open() {
-		const showBody = this.active || (this.tui.mode === "regular" && !!this.body);
-		return this.expanded ?? (!this.hidden() && showBody);
+		return this.expanded || (this.active && !this.hidden);
 	}
 
-	setExpanded(expanded?: boolean) {
-		this.expanded = expanded ?? !this.open;
+	setHidden(hidden: boolean) {
+		this.hidden = hidden;
+		this.setExpanded(!hidden && !this.active);
+	}
+
+	setExpanded(expanded = !this.expanded) {
+		this.expanded = expanded;
 		this.cache = undefined;
 		this.tui.requestRender();
 	}
@@ -170,12 +175,12 @@ class ThinkingBlock implements Component {
 			: this.accent("◆", phase);
 		const header = diamond + " " + label + (minimal ? theme.style(detail, { dim: true }) : theme.fg("muted", detail));
 		let lines = [header];
-		if (open) {
-			let body = bodyLines ?? [];
+		if (bodyLines?.length) {
+			let body = bodyLines;
 			if (!minimal) lines.push("");
-			if (!minimal && this.active && this.expanded !== true && body.length > 3) {
+			if (this.active && !this.expanded && body.length > THINKING_PREVIEW_LINES) {
 				lines.push(theme.fg("muted", "…"));
-				body = body.slice(-3);
+				body = body.slice(-THINKING_PREVIEW_LINES);
 			}
 			lines = lines.concat(body.map(line => sliceByColumn(line, this.pad, room, true)));
 		}
@@ -1006,7 +1011,7 @@ export class ThinkingTranscript {
 				if (inner instanceof Markdown && !markdownRestores.has(inner)) {
 					markdownRestores.set(inner, styleAssistantMarkdown(inner, this.theme, getThinkingTheme(), 0, undefined, minimalThinking));
 				}
-				const block: ThinkingBlock = blocks.get(run.start) ?? new ThinkingBlock(this.theme, this.tui, () => hidden, () => this.selected === block);
+				const block: ThinkingBlock = blocks.get(run.start) ?? new ThinkingBlock(this.theme, this.tui, hidden, () => this.selected === block);
 				blocks.set(run.start, block);
 				block.update(body, inner instanceof Markdown ? 0 : pad, run.active, run.ms);
 				if (!body) {
@@ -1067,7 +1072,7 @@ export class ThinkingTranscript {
 		const changeVisibility = (hide: boolean) => {
 			hidden = hide;
 			setHidden.call(component, false);
-			if (this.enabled) for (const block of blocks.values()) block.setExpanded(!hide);
+			if (this.enabled) for (const block of blocks.values()) block.setHidden(hide);
 		};
 		const changePad = (value: number) => { pad = value; setPad.call(component, value); };
 		component.updateContent = decorateContent;

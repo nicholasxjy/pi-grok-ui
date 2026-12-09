@@ -649,24 +649,31 @@ def verify_palette(term):
     print("PASS palettes and the reloaded Ctrl+E binding")
 
 
-def live_thought_body(screen, width):
+def live_thought_body(screen, width, mode):
+    fullscreen = mode == "fullscreen"
+    rail = "  ┃  " if fullscreen else "┃ "
     rows = screen.splitlines()
     header = next((index for index, line in enumerate(rows) if LIVE_THOUGHT in line), None)
-    assert header is not None and rows[header].rstrip() == "  ┃  " + LIVE_THOUGHT, screen
+    assert header is not None, screen
+    assert rows[header].rstrip() == (rail if fullscreen else "") + LIVE_THOUGHT, screen
+    start = header + 1
+    if fullscreen and start < len(rows) and rows[start].rstrip() == rail.rstrip():
+        start += 1
     body = []
-    for row in rows[header + 1:]:
-        if row.rstrip() == "  ┃":
+    for row in rows[start:]:
+        if row.rstrip() == rail.rstrip():
+            body.append("")
             continue
-        if not row.startswith("  ┃  "):
+        if not row.startswith(rail):
             break
-        assert len(row.rstrip()) <= width - 4, screen
-        body.append(row[5:].rstrip())
+        assert len(row.rstrip()) <= width - (4 if fullscreen else 0), screen
+        body.append(row[len(rail):].rstrip())
     assert ANSWER_START not in screen, screen
     return body
 
 
-def live_preview(screen, width, tail="reasoning-tail"):
-    body = live_thought_body(screen, width)
+def live_preview(screen, width, mode, tail="reasoning-tail"):
+    body = live_thought_body(screen, width, mode)
     assert len(body) == 4 and body[0] == "…", screen
     assert all(row.startswith("reasoning-") for row in body[1:]), screen
     assert body[-1].endswith(tail) and "reasoning-begin" not in screen, screen
@@ -677,27 +684,71 @@ def stream_thinking_preview(term):
     term.type(REASONING_PROMPT)
     term.key("Enter")
     screen = term.wait("thinking header before the first text delta", lambda s: LIVE_THOUGHT in s)
-    assert not live_thought_body(screen, WIDE), screen
+    assert not live_thought_body(screen, WIDE, term.mode), screen
     assert any(re.search(r"Thinking… \d+(?:\.\d+)?s", row) for row in screen.splitlines()), screen
 
     (term.workspace / "start-preview").touch()
     screen = term.wait("first thinking delta", lambda s: LIVE_THOUGHT in s and "reasoning-begin" in s)
-    assert live_thought_body(screen, WIDE) == ["reasoning-begin"], screen
+    assert live_thought_body(screen, WIDE, term.mode) == ["reasoning-begin"], screen
 
     (term.workspace / "continue-preview").touch()
     screen = term.wait("middle thinking delta", lambda s: LIVE_THOUGHT in s and "reasoning-mid" in s)
-    live_preview(screen, WIDE, "reasoning-mid")
+    live_preview(screen, WIDE, term.mode, "reasoning-mid")
+    header_row = screen[:screen.index(LIVE_THOUGHT)].count("\n")
     assert "reasoning-tail" not in screen, screen
 
     (term.workspace / "finish-preview").touch()
     screen = term.wait("final thinking delta", lambda s: LIVE_THOUGHT in s and "reasoning-tail" in s)
+    assert LIVE_THOUGHT in screen.splitlines()[header_row], screen
     assert "reasoning-mid" not in screen, screen
-    return live_preview(screen, WIDE)
+    return live_preview(screen, WIDE, term.mode)
 
 
-def assert_collapsed_thought(screen, label):
-    assert [line.strip() for line in screen.splitlines() if "◆ Thought" in line] == [label], screen
-    assert LIVE_THOUGHT not in screen and not re.search(r"reasoning-(?:begin|mid|tail|\d+)", screen), screen
+def verify_live_preview_resize(term, wide_preview, height):
+    narrow_preview = [
+        "reasoning-44 reasoning-45", "reasoning-46 reasoning-47", "reasoning-48 reasoning-tail",
+    ]
+    term.resize(NARROW, 70)
+    screen = term.wait("live preview rewraps at narrow width", lambda s: (
+        LIVE_THOUGHT in s and narrow_preview[-1] in s
+    ))
+    assert live_preview(screen, NARROW, term.mode) == narrow_preview, screen
+    term.resize(WIDE, height)
+    screen = term.wait("live preview returns to wide wrapping", lambda s: (
+        LIVE_THOUGHT in s and wide_preview[-2] in s
+    ))
+    assert live_preview(screen, WIDE, term.mode) == wide_preview, screen
+    print(f"PASS {term.mode} live preview rail, ellipsis and three wrapped lines across resizes", flush=True)
+
+
+def verify_live_thought_toggle(term, wide_preview):
+    def expand_live_thought():
+        term.key("C-e")
+        screen = term.wait("Ctrl+E expands live thinking to full Markdown", lambda s: (
+            LIVE_THOUGHT in s and "reasoning-begin" in s and "reasoning-tail" in s
+        ))
+        body = live_thought_body(screen, WIDE, term.mode)
+        assert body[0] == "reasoning-begin" and "…" not in body, screen
+        text = "\n".join(body)
+        assert all(marker in text for marker in (
+            "Thought prose strong-word emphasis-word inline-code link-word", "plain-after.",
+            "Thought heading", "Thought item", "reasoning-mid",
+        )), screen
+        assert body[-3:] == wide_preview, screen
+
+    expand_live_thought()
+    term.key("C-e")
+    screen = term.wait("Ctrl+E returns live thinking to its preview", lambda s: (
+        LIVE_THOUGHT in s and "reasoning-tail" in s and "reasoning-begin" not in s
+    ))
+    assert live_preview(screen, WIDE, term.mode) == wide_preview, screen
+    expand_live_thought()
+
+
+def assert_collapsed_thoughts(screen, *labels):
+    assert [line.strip() for line in screen.splitlines() if "◆ Thought" in line] == list(labels), screen
+    assert LIVE_THOUGHT not in screen and "Thought heading" not in screen, screen
+    assert not re.search(r"reasoning-(?:begin|mid|tail|second|\d+)", screen), screen
 
 
 def start_reasoning_answer(term):
@@ -706,12 +757,12 @@ def start_reasoning_answer(term):
     match = THOUGHT_DURATION.search(screen)
     assert match is not None, screen
     label = match[0]
-    assert_collapsed_thought(screen, label)
+    assert_collapsed_thoughts(screen, label)
     assert ANSWER_START not in screen, screen
 
     (term.workspace / "start-answer").touch()
     screen = term.wait("first answer delta after thinking ends", lambda s: ANSWER_START in s)
-    assert_collapsed_thought(screen, label)
+    assert_collapsed_thoughts(screen, label)
     assert screen.index(label) < screen.index(ANSWER_START), screen
     assert ANSWER_TAIL not in screen and "Worked for" not in screen, screen
     return label
@@ -943,13 +994,6 @@ def verify_reasoning(term):
     assert any("╰" in row and REASONING_MODEL in row for row in screen.splitlines()), screen
     wide_preview = stream_thinking_preview(term)
 
-    def live_at_width(screen, width):
-        # Match the empty draft at the new width even during a status animation.
-        return LIVE_THOUGHT in screen and "reasoning-tail" in screen and any(
-            width - 3 <= len(row) <= width and re.fullmatch(r"\s*│\s*❯\s*│", row)
-            for row in screen.splitlines()
-        )
-
     canvas_night = theme_canvas_bg("night")
     assert_backgrounds(term.screen(styled=True), {LIVE_THOUGHT: canvas_night, "reasoning-tail": canvas_night})
 
@@ -958,14 +1002,8 @@ def verify_reasoning(term):
 
     first_frame = animated_header()
     term.wait("animated rail changes color while the model is paused", lambda _screen: animated_header() != first_frame)
-    term.resize(NARROW, height)
-    screen = term.wait("gated live thinking preview after resize", lambda screen: live_at_width(screen, NARROW))
-    assert live_preview(screen, NARROW) != wide_preview, screen
-    term.resize(WIDE, height)
-    screen = term.wait("gated live thinking preview after restoring width", lambda screen: live_at_width(screen, WIDE))
-    assert live_preview(screen, WIDE) == wide_preview, screen
-    print("PASS live thinking rail, ellipsis and three wrapped lines across resizes", flush=True)
-
+    verify_live_preview_resize(term, wide_preview, height)
+    verify_live_thought_toggle(term, wide_preview)
     first_label = start_reasoning_answer(term)
     (term.workspace / "finish-answer").touch()
     screen = term.wait("both completed thoughts and intervening tool output", lambda screen: (
@@ -974,8 +1012,8 @@ def verify_reasoning(term):
     ))
     labels = THOUGHT_DURATION.findall(screen)
     assert labels[0] == first_label and ANSWER_TAIL in screen, screen
-    assert all(text not in screen for text in ("reasoning-begin", "reasoning-tail", "reasoning-second")), screen
-    print("PASS thought auto-collapse and stable duration while answer is streaming", flush=True)
+    assert_collapsed_thoughts(screen, *labels)
+    print("PASS fullscreen thought auto-collapses after live expansion and keeps its duration", flush=True)
 
     term.key("C-e")
     screen = term.wait("Ctrl+E expands the most recent thought", lambda screen: "reasoning-second" in screen)
@@ -996,10 +1034,12 @@ def verify_reasoning(term):
     screen = term.wait("right expands the selected thought", lambda screen: "reasoning-begin" in screen)
     click_first_thought(screen)
     term.wait("mouse collapses the first thought", lambda screen: "reasoning-begin" not in screen)
+    term.key("Right")
+    term.wait("right reopens the first thought before resume", lambda screen: "reasoning-begin" in screen)
     print("PASS Ctrl+E and fullscreen mouse toggle individual thoughts", flush=True)
 
     screen = new_then_resume(term)
-    assert THOUGHT_DURATION.findall(screen) == labels and "reasoning-begin" not in screen, screen
+    assert_collapsed_thoughts(screen, *labels)
     click_first_thought(screen)
     screen = term.wait("mouse expands the restored first thought", lambda screen: "reasoning-begin" in screen)
     assert "reasoning-tail" in screen and "reasoning-second" not in screen, screen
@@ -1109,61 +1149,40 @@ def verify_regular_reasoning(term):
             _, _, cells = grid.find_span(marker)
             assert_cells(cells, bold=bold, dim=True, italic=italic, label=f"regular {marker}")
 
-    term.type(REASONING_PROMPT)
-    term.key("Enter")
-    term.wait("regular thinking before the first text delta", lambda s: LIVE_THOUGHT in s)
-    (term.workspace / "start-preview").touch()
-    term.wait("first regular thinking delta", lambda s: "reasoning-begin" in s)
-    (term.workspace / "continue-preview").touch()
-    screen = term.wait("full regular thinking updates while streaming", lambda s: all(marker in s for marker in (
-        "reasoning-begin", "Thought heading", "reasoning-01", "reasoning-mid",
-    )))
-    assert ANSWER_START not in screen and "reasoning-tail" not in screen, screen
-    assert not re.search(r"(?m)^\s*(?:┃\s+)?… *$", screen), screen
+    wide_preview = stream_thinking_preview(term)
+    verify_live_preview_resize(term, wide_preview, height)
+    verify_live_thought_toggle(term, wide_preview)
     assert_markdown_attributes()
+    label = start_reasoning_answer(term)
 
-    (term.workspace / "finish-preview").touch()
-    wide_run = "reasoning-01 reasoning-02 reasoning-03"
-    screen = term.wait("regular stream retains all three gated deltas", lambda s: (
-        "reasoning-tail" in s and wide_run in s and "reasoning-begin" in s and "reasoning-mid" in s
-    ))
-    assert ANSWER_START not in screen, screen
-    term.resize(NARROW, 70)
-    term.wait("regular live thought rewraps across a narrow resize", lambda s: (
-        wide_run not in s and all(marker in s for marker in ("reasoning-begin", "reasoning-03", "reasoning-mid", "reasoning-tail"))
-    ))
-    term.resize(WIDE, height)
-    term.wait("regular live thought returns to wide wrapping", lambda s: wide_run in s and "reasoning-tail" in s)
-
-    (term.workspace / "finish-thinking").touch()
-    screen = term.wait("regular thought settles before the answer", lambda s: THOUGHT_DURATION.search(s))
-    assert "reasoning-begin" in screen and "reasoning-tail" in screen and ANSWER_START not in screen, screen
-    label = THOUGHT_DURATION.search(screen)[0]
-    (term.workspace / "start-answer").touch()
-    screen = term.wait("regular answer starts while thought stays open", lambda s: ANSWER_START in s)
-    assert all(marker in screen for marker in (label, "reasoning-begin", "reasoning-mid", "reasoning-tail")), screen
-    assert ANSWER_TAIL not in screen, screen
     term.key("C-e")
-    screen = term.wait("Ctrl+E collapses the thought while the regular answer streams", lambda s: "reasoning-tail" not in s)
-    assert_collapsed_thought(screen, label)
+    term.wait("Ctrl+E expands the completed thought during the regular answer", lambda s: (
+        "reasoning-tail" in s and ANSWER_START in s
+    ))
+    assert_markdown_attributes()
     term.key("C-e")
-    term.wait("Ctrl+E reopens the thought during the regular answer", lambda s: "reasoning-tail" in s and ANSWER_START in s)
+    screen = term.wait("Ctrl+E collapses the completed thought during the regular answer", lambda s: "reasoning-tail" not in s)
+    assert_collapsed_thoughts(screen, label)
+    term.key("C-e")
+    term.wait("Ctrl+E reopens the completed thought during the regular answer", lambda s: "reasoning-tail" in s)
 
     (term.workspace / "finish-answer").touch()
     screen = term.wait("regular reasoning turn settles", lambda s: "Worked for" in s and ANSWER_FINISHED in s)
     labels = THOUGHT_DURATION.findall(screen)
     assert len(labels) == 2 and labels[0] == label and ANSWER_TAIL in screen, screen
-    assert all(marker in screen for marker in ("reasoning-begin", "reasoning-mid", "reasoning-tail", "reasoning-second")), screen
+    assert all(marker in screen for marker in ("reasoning-begin", "reasoning-mid", "reasoning-tail")), screen
+    assert "reasoning-second" not in screen, screen
     assert_markdown_attributes()
-    print("PASS regular thinking streams in full, rewraps, keeps Markdown styling and remains open", flush=True)
+    print("PASS regular thought auto-collapses after live expansion and can be reopened with Markdown styling", flush=True)
 
     screen = new_then_resume(term)
-    assert THOUGHT_DURATION.findall(screen) == labels and "reasoning-second" in screen and "reasoning-begin" in screen, screen
+    assert_collapsed_thoughts(screen, *labels)
     term.key("C-e")
-    screen = term.wait("Ctrl+E collapses only the latest restored regular thought", lambda s: "reasoning-second" not in s)
-    assert "reasoning-begin" in screen and "reasoning-tail" in screen, screen
+    screen = term.wait("Ctrl+E expands only the latest restored regular thought", lambda s: "reasoning-second" in s)
+    assert "reasoning-begin" not in screen and "reasoning-tail" not in screen, screen
     term.key("C-e")
-    term.wait("Ctrl+E reopens the latest restored regular thought", lambda s: "reasoning-second" in s)
+    screen = term.wait("Ctrl+E collapses the latest restored regular thought", lambda s: "reasoning-second" not in s)
+    assert_collapsed_thoughts(screen, *labels)
 
     settings = term.root / "agent" / "settings.json"
     term.key("C-t")
