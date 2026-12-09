@@ -101,6 +101,16 @@ const reasoningCall = {
   arguments: { command: "# Summary: Print reasoning fixture output\nprintf '%s%s\\n' 'reasoning-tool-' 'output'" },
 };
 const reasoningStart = "fixture-source-marker";
+const reasoningMarkdown = [
+  "Thought prose **strong-word** *emphasis-word* `inline-code` [link-word](https://example.org) plain-after.",
+  "",
+  "## Thought heading",
+  "",
+  "- Thought item",
+  "",
+  // At 100 columns, the last character wraps after the five-column prefix and four-column margin.
+  "w".repeat(91) + "x",
+].join("\n");
 const reasoningMiddle = [
   ...Array.from({ length: 24 }, (_, index) => `reasoning-${String(index + 1).padStart(2, "0")}`),
   "reasoning-mid",
@@ -153,7 +163,7 @@ async function streamReasoning(stream, message, last, userText, signal) {
       await waitForGate("start-preview", signal);
       appendThinking(reasoningStart);
       await waitForGate("continue-preview", signal);
-      appendThinking(` ${reasoningMiddle}`);
+      appendThinking(`\n\n${reasoningMarkdown}\n\n${reasoningMiddle}`);
       // A provider may open another output item before closing the reasoning item.
       startAnswer();
       await waitForGate("finish-preview", signal);

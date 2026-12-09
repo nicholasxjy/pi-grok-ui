@@ -43,6 +43,11 @@ GROK_REF = {
         "unfocused_chevron": "#414141",
         "unfocused_placeholder": "#4E4E4E",
         "thinking_text": "#929292",
+        "thinking_rail": "#585858",
+        "thinking_code": "#2F6E7E",
+        "thinking_link": "#5B7A9F",
+        "thinking_h2": "#5B77B3",
+        "thinking_bullet": "#525252",
         "tool_output": "#B2B2B2",
         "accent": "#C8C8C8",
         "text": "#E1E1E1",
@@ -80,6 +85,11 @@ GROK_REF = {
         "unfocused_chevron": "#BEBEBE",
         "unfocused_placeholder": "#9F9F9F",
         "thinking_text": "#777777",
+        "thinking_rail": "#585858",
+        "thinking_code": "#52A6B9",
+        "thinking_link": "#688DDA",
+        "thinking_h2": "#688DDA",
+        "thinking_bullet": "#9A9A9A",
         "tool_output": "#444444",
         "accent": "#444444",
         "text": "#262626",
@@ -394,7 +404,7 @@ class PiPtySession:
         raise AssertionError(f"Timed out waiting for {desc}:\n{self.term.text()}")
 
 
-def assert_cells(cells, *, fg=None, bg=None, bold=None, dim=None, underline=None, label=""):
+def assert_cells(cells, *, fg=None, bg=None, bold=None, dim=None, italic=None, underline=None, label=""):
     for idx, (ch, c_fg, c_bg, attrs) in enumerate(cells):
         if fg is not None:
             assert c_fg == fg, f"{label}[{idx}] {ch!r} fg={c_fg} != {fg}"
@@ -404,6 +414,8 @@ def assert_cells(cells, *, fg=None, bg=None, bold=None, dim=None, underline=None
             assert ("bold" in attrs) == bold, f"{label}[{idx}] {ch!r} attrs={attrs} bold!={bold}"
         if dim is not None:
             assert ("dim" in attrs) == dim, f"{label}[{idx}] {ch!r} attrs={attrs} dim!={dim}"
+        if italic is not None:
+            assert ("italic" in attrs) == italic, f"{label}[{idx}] {ch!r} attrs={attrs} italic!={italic}"
         if underline is not None:
             assert ("underline" in attrs) == underline, f"{label}[{idx}] {ch!r} attrs={attrs} underline!={underline}"
 
@@ -647,6 +659,9 @@ def verify_reasoning(pi_bin: str):
         s.wait("middle thinking delta", lambda t: "reasoning-mid" in t.text())
         (s.ws / "finish-preview").touch()
         s.wait("live thinking preview", lambda t: "reasoning-tail" in t.text())
+        ellipsis_row, ellipsis_rail_col, ellipsis_span = s.term.find_span("┃  …")
+        assert ellipsis_row > s.term.find_row("◆ Thinking…") and ellipsis_rail_col == 2, s.term.text()
+        assert_cells(ellipsis_span[-1:], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="live preview ellipsis")
         (s.ws / "finish-thinking").touch()
         s.wait("collapsed thought before the answer", lambda t: "◆ Thought for" in t.text())
         (s.ws / "start-answer").touch()
@@ -655,7 +670,7 @@ def verify_reasoning(pi_bin: str):
         s.wait("settled reasoning", lambda t: "Worked for" in t.text() and "PTY fixture finished" not in t.text() and "reasoning-answer-finished" in t.text())
 
         # Collapsed Thought at col 5 in muted
-        _, c_th, th_cells = s.term.find_span("◆ Thought for")
+        collapsed_row, c_th, th_cells = s.term.find_span("◆ Thought for")
         assert c_th == 5, f"collapsed thought col={c_th}"
         assert_cells(th_cells[:1], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="collapsed thought diamond")
         assert_cells(th_cells[2:], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="collapsed thought label")
@@ -663,9 +678,9 @@ def verify_reasoning(pi_bin: str):
         # Expand with Ctrl+E -> settled┃ dim, ◆ accent_tool, bold Thought muted, body thinking_text
         s.send(b"\x05")
         s.wait("expanded thought", lambda t: "reasoning-second" in t.text())
-        r_th, c_rail, exp_th = s.term.find_span("┃  ◆ Thought for")
+        _, c_rail, exp_th = s.term.find_span("┃  ◆ Thought for")
         assert c_rail == 2
-        assert_cells(exp_th[:1], fg=GROK_REF["night"]["dim"], bg=GROK_REF["night"]["bg_base"], label="expanded thought rail")
+        assert_cells(exp_th[:1], fg=GROK_REF["night"]["thinking_rail"], bg=GROK_REF["night"]["bg_base"], label="expanded thought rail")
         assert_cells(exp_th[3:4], fg=GROK_REF["night"]["accent_tool"], bg=GROK_REF["night"]["bg_base"], label="expanded thought diamond")
         assert_cells(exp_th[5:12], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], bold=True, label="expanded thought label")
         _, _, body_cells = s.term.find_span("reasoning-second")
@@ -675,6 +690,56 @@ def verify_reasoning(pi_bin: str):
         _, c_wk, wk_cells = s.term.find_span("Worked for")
         assert c_wk == 5
         assert_cells(wk_cells, fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="worked for")
+
+        s.send(b"\x05")
+        s.wait("second thought collapsed", lambda t: "reasoning-second" not in t.text())
+        s.send(f"\x1b[<0;{c_th + 1};{collapsed_row + 1}M\x1b[<0;{c_th + 1};{collapsed_row + 1}m".encode())
+        s.wait("first thought expands with Markdown", lambda t: "plain-after." in t.text() and "Thought heading" in t.text())
+
+        selected_row, _, title = s.term.find_span("Thought for", row=collapsed_row)
+        assert_cells(title[:7], fg=GROK_REF["night"]["text"], bold=True, label="selected thought title")
+        assert_cells(title[8:], fg=GROK_REF["night"]["muted"], bold=False, label="selected thought duration")
+        assert s.term.line_text(selected_row - 1).strip() == "┌" + " " * (COLS - 4) + "┐"
+        assert_cells(s.term.grid[selected_row][1:2], fg="#3C3C41", label="selected thought border")
+
+        def check_thought_markdown(theme_name):
+            ref = GROK_REF[theme_name]
+            spans = (
+                ("Thought prose", "thinking_text", False, False, False),
+                ("strong-word", "thinking_text", True, False, False),
+                ("emphasis-word", "thinking_text", False, True, False),
+                ("inline-code", "thinking_code", True, False, False),
+                ("link-word", "thinking_link", False, False, True),
+                ("plain-after.", "thinking_text", False, False, False),
+                ("Thought heading", "thinking_h2", True, False, False),
+                ("•", "thinking_bullet", False, False, False),
+                ("Thought item", "thinking_text", False, False, False),
+            )
+            list_row = s.term.find_row("• Thought item")
+            for marker, color, bold, italic, underline in spans:
+                _, _, cells = s.term.find_span(marker, row=list_row if marker == "•" else None)
+                assert_cells(cells, fg=ref[color], bg=ref["bg_base"], bold=bold, italic=italic,
+                             underline=underline, label=f"{theme_name} {marker}")
+            prose_row, prose_col, _ = s.term.find_span("Thought prose")
+            _, rail_col, rail = s.term.find_span("┃", row=prose_row)
+            assert (rail_col, prose_col) == (2, 5)
+            assert_cells(rail, fg=ref["thinking_rail"], bg=ref["bg_base"], label=f"{theme_name} thought rail")
+            line = "w" * (COLS - 5 - 4)
+            wrap_row, wrap_col, _ = s.term.find_span(line)
+            if theme_name == "night":
+                assert s.term.line_text(wrap_row)[-4:] == "  │ "
+                assert s.term.line_text(wrap_row + 1)[2:-2].rstrip() == "┃  x"
+            else:
+                assert s.term.line_text(wrap_row)[-4:] == " " * 4
+                assert s.term.line_text(wrap_row + 1).rstrip() == "  ┃  x"
+            assert wrap_col == 5
+
+        check_thought_markdown("night")
+        s.send(b"/grok-theme grokday\r")
+        s.wait("day theme with thought expanded", lambda t: (
+            t.grid[0][0][2] == GROK_REF["day"]["bg_base"] and "Thought prose" in t.text()
+        ))
+        check_thought_markdown("day")
 
 
 def verify_sticky_prompt(pi_bin: str):

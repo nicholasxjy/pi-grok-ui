@@ -32,7 +32,7 @@ Merge the fields you want into `~/.pi/agent/settings.json` (user) or `.pi/settin
 | `theme` | `grok-ui-day`, `grok-ui-night`, or another Pi theme. Leave unset to match the terminal's light or dark appearance at startup. |
 | `tuiMode` | `fullscreen` (default) or `regular`. For one launch, use `pi --tui-mode regular`. |
 | `quietStartup` | `false` (default) shows loaded resources below the welcome screen. `true` or `"header"` hides the list. |
-| `hideThinkingBlock` | `false` (default) previews the last three lines during reasoning. `true` hides the body. Finished blocks collapse to a duration when available. |
+| `hideThinkingBlock` | With `false` (default), fullscreen previews the last three wrapped lines and folds the block when thinking finishes. Regular mode keeps the full text in scrollback. With `true`, both modes hide the body. Completed blocks show elapsed time when available. |
 | `editorPaddingX` / `outputPad` | Horizontal padding in cells. The editor accepts `0`–`3` (default `0`), the transcript `0` or `1` (default `1`). |
 | `autocompleteMaxVisible` | `3`–`20` (Pi default `5`). The slash menu shows up to eight entries at the default and caps custom limits at eight. |
 | `defaultTools` | `"+codemode"` adds nested tool calls. For one launch, use `pi --tools +codemode`. |

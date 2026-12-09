@@ -28,7 +28,6 @@ export interface GrokExtraPalette {
 	readonly mdH1: string;
 	readonly mdH2: string;
 	readonly mdH3: string;
-	readonly thinkingCode: string;
 }
 
 const NIGHT_EXTRA: GrokExtraPalette = {
@@ -49,7 +48,6 @@ const NIGHT_EXTRA: GrokExtraPalette = {
 	mdH1: "#1ABC9C",
 	mdH2: "#7AA2F7",
 	mdH3: "#9D7CD8",
-	thinkingCode: "#2F6E7E",
 };
 
 const DAY_EXTRA: GrokExtraPalette = {
@@ -70,7 +68,6 @@ const DAY_EXTRA: GrokExtraPalette = {
 	mdH1: "#0A8E70",
 	mdH2: "#2F64D2",
 	mdH3: "#6C3EB2",
-	thinkingCode: "#52A6B9",
 };
 
 const parsedColors = new Map<string, Color>();

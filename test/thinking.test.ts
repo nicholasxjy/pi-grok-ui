@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AssistantMessageComponent, BashExecutionComponent, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, getCapabilities, type MarkdownTheme, resetCapabilitiesCache, setCapabilities, stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
+import { Container, getCapabilities, type MarkdownTheme, resetCapabilitiesCache, setCapabilities, stripTerminalSequences, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { grokTheme } from "../src/appearance.ts";
 import { fgAnsiFor, grokExtra } from "../src/palette.ts";
 import { ThinkingTranscript } from "../src/thinking.ts";
@@ -136,6 +136,30 @@ test("ThinkingBlock refreshes in regular mode when hideThinkingBlock toggles or 
 	component.setHideThinkingBlock(true);
 	const collapsed = component.render(80);
 	assert.ok(!collapsed.some((l) => l.includes("secret reasoning step")));
+});
+
+test("expanded thinking wraps wide text and retains Grok section footers in 256 colors", () => {
+	const night = grokTheme({ appearance: "dark", getColorMode: () => "256color" });
+	const { transcript, chat, dummyHeader, proxyTheme } = setupTranscript(() => night);
+	const component = new AssistantMessageComponent(undefined, false, makeMarkdownTheme(proxyTheme), "Thought", 1, []);
+	chat.addChild(component);
+	transcript.prepare(dummyHeader);
+	component.updateContent({
+		role: "assistant", api: "anthropic-messages", provider: "fixture", model: "fixture", stopReason: "stop", timestamp: 1,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		content: [{ type: "thinking", thinking: "中文".repeat(8) + "\n\n> quote\n\n```ts\n123\n```" }],
+	});
+	component.setHideThinkingBlock(false);
+	const rows = component.render(21);
+	const body = rows.map(stripTerminalSequences).filter(row => row.includes("中文"));
+	assert.equal(body.map(row => row.slice(5).trim()).join(""), "中文".repeat(8));
+	assert.ok(body.every(row => visibleWidth(row.trimEnd()) <= 17));
+	for (const footer of ["◇ quote", "◇ ts"]) {
+		const row = rows.find(line => line.includes(footer));
+		assert.ok(row?.includes(night.fg("dim", footer)));
+	}
+	assert.ok(rows.some(row => row.includes("中文") && row.includes(night.getFgAnsi("thinkingText"))));
+	assert.strictEqual(component.render(21), rows);
 });
 
 function assertH3LinkColors(h3Line: string, dayTheme: Theme, hyperlinksEnabled: boolean): void {
