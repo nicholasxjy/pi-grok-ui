@@ -11,6 +11,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Component, TerminalColorMode, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { activityPhase, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
 import { fgSlot, grokExtra } from "./palette.ts";
 import { highlightCommand } from "./shell-highlight.ts";
 import { isInlineImageRow, NativeToolBody } from "./tool-body.ts";
@@ -1100,14 +1101,15 @@ function drawHeadTail(
 	return out;
 }
 
-function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: string, fullscreen: boolean): string[] {
+function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: string, fullscreen: boolean, animateDiamond = false): string[] {
 	if (row.header) {
 		const room = width - visibleWidth(rail);
 		if (room < 1) return [];
 		let rendered = "";
 		for (let i = 0; i < row.header.length; i++) {
 			const span = row.header[i];
-			if (span.shell) rendered += highlightCommand(span.text, span.shell, theme);
+			if (i === 0 && animateDiamond) rendered += span.text;
+			else if (span.shell) rendered += highlightCommand(span.text, span.shell, theme);
 			else if (span.hex) rendered += fgSlot(theme, span.hex, span.color ?? "toolTitle", span.text, { bold: span.bold });
 			else rendered += theme.style(span.text, { fg: span.color ?? "toolTitle", bold: span.bold });
 		}
@@ -1212,7 +1214,17 @@ export function toolRowLayout(width: number, fullscreen: boolean, pad: number, f
 	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth };
 }
 
+// Pi renders the call and result separately, with a shared state object per execution.
+interface ToolActivity {
+	callHeight: number;
+	callPhase?: number;
+	requestFrame?: () => void;
+}
+const toolActivities = new WeakMap<object, ToolActivity>();
+
 class ToolRows implements Component {
+	private activity?: ToolActivity;
+	private animation?: ToolRailAnimation;
 	private width?: number;
 	private rendered: string[] = [];
 	private theme?: Theme;
@@ -1242,6 +1254,7 @@ class ToolRows implements Component {
 		fullscreen: boolean,
 		separateResult: boolean,
 		nativeBody?: NativeToolBody,
+		activity?: ToolActivity,
 	): this {
 		const themeColors = theme.colors;
 		const themeName = theme.name;
@@ -1260,7 +1273,7 @@ class ToolRows implements Component {
 		});
 		const layoutChanged = this.theme !== theme || this.themeColors !== themeColors || this.themeName !== themeName ||
 			this.colorMode !== colorMode || this.pad !== pad || this.hint !== hint || this.frame !== frame ||
-			this.fullscreen !== fullscreen;
+			this.fullscreen !== fullscreen || this.activity !== activity;
 		if (layoutChanged) {
 			this.invalidate();
 		} else if (this.separateResult !== separateResult || !sameBlocks) {
@@ -1275,6 +1288,8 @@ class ToolRows implements Component {
 			}
 		}
 		this.frame = frame;
+		this.activity = activity;
+		this.animation = fullscreen && activity ? (this.animation ?? new ToolRailAnimation()) : undefined;
 		this.fullscreen = fullscreen;
 		this.separateResult = separateResult;
 		this.theme = theme;
@@ -1307,6 +1322,19 @@ class ToolRows implements Component {
 	}
 
 	render(width: number): string[] {
+		const lines = this.renderLayout(width);
+		if (!this.activity || !this.animation || !this.theme) return lines;
+		this.activity.requestFrame?.();
+		if (!this.separateResult) {
+			this.activity.callHeight = lines.length;
+			this.activity.callPhase = activityPhase();
+			return this.animation.render(lines, this.theme, width, this.activity.callPhase, !!this.frame, 0);
+		}
+		const phase = ((this.activity.callPhase ?? activityPhase()) + 2 * this.activity.callHeight) % 32;
+		return this.animation.render(lines, this.theme, width, phase, true);
+	}
+
+	private renderLayout(width: number): string[] {
 		const theme = this.theme;
 		if (!theme || width < 1) return [];
 		const themeColors = theme.colors;
@@ -1332,7 +1360,7 @@ class ToolRows implements Component {
 			if (updatedBody === this.nativeLines) return this.rendered;
 		}
 		const rendered: string[] = [];
-		const frame = this.frame ? theme.fg(this.frame, "┃") : "";
+		const frame = this.frame ? (this.animation ? "┃" : theme.fg(this.frame, "┃")) : "";
 		const { prefix, separator, bodyWidth } = toolRowLayout(width, this.fullscreen, this.pad, frame);
 		if (this.fullscreen && this.separateResult && this.blocks.length) {
 			rendered.push(separator);
@@ -1344,7 +1372,8 @@ class ToolRows implements Component {
 		this.cacheThemeColors = themeColors;
 		this.nativeBounds = undefined;
 		for (const row of this.blocks) {
-			const rail = !this.fullscreen && row.rail && bodyWidth > 2 ? `${theme.fg(row.rail, "│")} ` : "";
+			const rail = !this.fullscreen && row.rail && bodyWidth > 2
+				? (this.activity && !row.native && row.rail === "accent" ? "  " : `${theme.fg(row.rail, "│")} `) : "";
 			if (row.native) {
 				const railWidth = visibleWidth(rail);
 				const room = bodyWidth - railWidth;
@@ -1361,7 +1390,8 @@ class ToolRows implements Component {
 					if (!row.header && row.text === "" && !row.background && !row.rail) {
 						blockLines = [separator];
 					} else {
-						const rawLines = drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen);
+						const animateDiamond = !!this.animation && !this.separateResult && row === this.blocks[0];
+						const rawLines = drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen, animateDiamond);
 						blockLines = new Array<string>(rawLines.length);
 						for (let i = 0; i < rawLines.length; i++) blockLines[i] = prefix + rawLines[i];
 					}
@@ -1392,16 +1422,27 @@ function rows(
 	blocks: Block[],
 	fullscreen: boolean,
 	hasRail: boolean,
-	separateResult = false,
-	frameColor = statusColor(context),
-	nativeBody?: NativeToolBody,
-	codemodeCache?: CodemodeWindowCache,
+	{ separateResult = false, frameColor = statusColor(context), nativeBody, codemodeCache, requestFrame }: {
+		separateResult?: boolean;
+		frameColor?: ThemeColor;
+		nativeBody?: NativeToolBody;
+		codemodeCache?: CodemodeWindowCache;
+		requestFrame?: () => void;
+	},
 ): Component {
 	const component = context.lastComponent instanceof ToolRows ? context.lastComponent : new ToolRows();
 	component.codemodeCache = codemodeCache;
 	const key = context.keyText("app.tools.expand");
 	const frame = fullscreen && hasRail ? frameColor : undefined;
-	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", frame, fullscreen, separateResult, nativeBody);
+	let activity: ToolActivity | undefined;
+	if ((hasRail || (fullscreen && !separateResult)) && toolRunning(context)) {
+		activity = toolActivities.get(context.state);
+		if (!activity) {
+			activity = { callHeight: 0, requestFrame };
+			toolActivities.set(context.state, activity);
+		}
+	}
+	return component.update(theme, blocks, context.outputPad, key ? `… more · ${key}` : "… more", frame, fullscreen, separateResult, nativeBody, activity);
 }
 
 function renderNativeBody(context: Context, render: (context: Context) => Component): NativeToolBody | undefined {
@@ -1443,6 +1484,10 @@ export function markEmptyShellOutput(event: ToolResultEvent) {
 	}
 }
 
+function toolRunning(context: Context): boolean {
+	return context.executionStarted && context.isPartial && !context.isError;
+}
+
 function statusColor({ isError, isPartial }: Context): ThemeColor {
 	return isError ? "error" : isPartial ? "accent" : "success";
 }
@@ -1458,7 +1503,7 @@ function scriptHeader(source: string, javascript: boolean): { summary: string; r
 	return { summary: singleLine(match[1]), rest: source.slice(match[0].length) };
 }
 
-function headline(name: string, args: Fields, cwd: string, isPartial = false): { text: string; verb: string; path?: string } {
+function headline(name: string, args: Fields, cwd: string, runVerb = "Ran"): { text: string; verb: string; path?: string } {
 	const description = singleLine(string(args.description)) || singleLine(string(args.summary));
 	const path = pathLabel(string(args.path) || string(args.file_path), cwd);
 	const note = description ? ` · ${description}` : "";
@@ -1508,8 +1553,7 @@ function headline(name: string, args: Fields, cwd: string, isPartial = false): {
 		const firstLine = command.slice(0, TITLE_CHARS).trimStart().split(/\r?\n/, 1)[0];
 		const summary = description || scriptHeader(command, false).summary || singleLine(firstLine) || "shell command";
 		if (name === "bg_run") return { text: `Start in background · ${summary}`, verb: "Start in background" };
-		const verb = isPartial ? "Run" : "Ran";
-		return { text: `${verb} ${summary}`, verb };
+		return { text: `${runVerb} ${summary}`, verb: runVerb };
 	}
 	if (name === "bg_status" || name === "bg_kill") {
 		const id = string(args.id);
@@ -1530,23 +1574,24 @@ function headline(name: string, args: Fields, cwd: string, isPartial = false): {
 
 function buildCallHeader(name: string, args: Fields, theme: Theme, context: Context): HeaderSpan[] {
 	const extra = grokExtra(theme);
-	const info = headline(name, args, context.cwd, context.isPartial);
+	const running = toolRunning(context);
+	const info = headline(name, args, context.cwd, running ? "Running" : context.isPartial ? "Run" : "Ran");
+	const glyph = context.isPartial && !running ? "◇ " : "◆ ";
 	const time = context.durationMs;
 	const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? `  ·  ${duration(time)}` : "";
 
 	const text = singleLine(info.text);
 	const verb = info.verb;
 	if (executionTools.has(name)) {
-		const diamondColor = statusColor(context);
+		const diamondColor = running ? toolActivityColor(theme) : statusColor(context);
 		return [
-			{ text: context.isPartial ? "◇ " : "◆ ", color: diamondColor },
+			{ text: glyph, color: diamondColor },
 			{ text: verb, color: "toolTitle", bold: true },
 			{ text: text.slice(verb.length) + suffix, color: "toolTitle" },
 		];
 	}
 
 	const isCollapsedMuted = !context.expanded && !context.isPartial && !context.isError && (name === "read" || name === "write");
-	const glyph = context.isPartial ? "◇ " : "◆ ";
 
 	if (isCollapsedMuted) {
 		const spans: HeaderSpan[] = [
@@ -1567,7 +1612,7 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 	const diamondSpan: HeaderSpan = context.isError
 		? { text: glyph, color: "error" }
 		: context.isPartial
-			? { text: glyph, color: "accent" }
+			? { text: glyph, color: running ? toolActivityColor(theme) : "accent" }
 			: { text: glyph, color: "muted", hex: extra?.accentTool };
 
 	const verbColor: ThemeColor = context.isError ? "error" : "toolTitle";
@@ -1967,7 +2012,7 @@ function splitShellErrorStatus(text: string): { body: string; status?: string } 
 	return { body: before, status: lastLine };
 }
 
-function renderers(name: string, fullscreen: () => boolean, native?: ToolRenderers): ToolRenderers {
+function renderers(name: string, fullscreen: () => boolean, requestFrame?: () => void, native?: ToolRenderers): ToolRenderers {
 	const shell = commandShells.get(name);
 	const executionStyle = executionTools.has(name);
 	const hasRail = executionStyle || name === "codemode";
@@ -1979,6 +2024,7 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 			const args = fields(value);
 			const body = nativeCall && renderNativeBody(context, ctx => nativeCall(value, theme, ctx));
 			// Custom call renderers control which arguments are safe to display.
+			const full = fullscreen();
 			const header = buildCallHeader(name, body ? {} : args, theme, context);
 			const blocks = [block(header.map((s) => s.text).join(""), "toolTitle", { header })];
 			if (body) {
@@ -2005,7 +2051,7 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 					blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
 				}
 			}
-			return rows(theme, context, blocks, fullscreen(), hasRail, false, statusColor(context), body);
+			return rows(theme, context, blocks, full, hasRail, { nativeBody: body, requestFrame });
 		},
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
@@ -2021,7 +2067,7 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 			if (body) {
 				const railColor = statusColor(context);
 				const blocks = [block("", color, { native: body, rail: agent ? railColor : "borderMuted", background })];
-				return rows(theme, context, blocks, framed, hasRail, true, railColor, body);
+				return rows(theme, context, blocks, framed, hasRail, { separateResult: true, nativeBody: body, requestFrame });
 			}
 			const prevCodemode = context.lastComponent instanceof ToolRows ? context.lastComponent.codemodeCache : undefined;
 			const codemode = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background, prevCodemode) : undefined;
@@ -2111,15 +2157,16 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 			if (fields(details.truncation).truncated) {
 				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
-			return rows(theme, context, blocks, framed, hasRail, true, summary?.color ?? statusColor(context), undefined, codemode?.cache);
+			return rows(theme, context, blocks, framed, hasRail, {
+				separateResult: true, frameColor: summary?.color, codemodeCache: codemode?.cache, requestFrame,
+			});
 		},
 	};
 }
 
 const styledPiTools = new Set(["read", "edit", "write", "ls", "find", "grep", "codemode", ...executionTools]);
 
-export function resolveToolRenderer(name: string, next: Parameters<ToolRendererResolver>[1], fullscreen = () => true): ToolRenderers {
-	if (name === "Agent" || name === "SubagentWorkflow") return renderers(name, fullscreen, { renderResult: next()?.renderResult });
-	if (styledPiTools.has(name)) return renderers(name, fullscreen);
-	return renderers(name, fullscreen, next());
+export function resolveToolRenderer(name: string, next: Parameters<ToolRendererResolver>[1], fullscreen = () => true, requestFrame?: () => void): ToolRenderers {
+	if (name === "Agent" || name === "SubagentWorkflow") return renderers(name, fullscreen, requestFrame, { renderResult: next()?.renderResult });
+	return renderers(name, fullscreen, requestFrame, styledPiTools.has(name) ? undefined : next());
 }

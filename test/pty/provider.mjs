@@ -36,6 +36,16 @@ const calls = [
 
 const transcriptPrompt = "PTY exercise plugin transcript";
 const parity106Prompt = "PTY grok 106 parity";
+const shellWaveFixtures = [0, 7].map((exitCode) => {
+  const outcome = exitCode === 0 ? "ok" : "error";
+  const id = `model-${outcome}`;
+  return [`PTY shell wave ${outcome}`, [{
+    type: "toolCall",
+    id: `pty-wave-${id}`,
+    name: "bash",
+    arguments: { command: `sh pty-shell-wave.sh ${id} ${exitCode}`, timeout: 15 },
+  }]];
+});
 const parity106Calls = [
   {
     type: "toolCall",
@@ -266,6 +276,7 @@ export default function (pi) {
       const fixtureCalls = [
         [transcriptPrompt, transcriptCalls],
         [parity106Prompt, parity106Calls],
+        ...shellWaveFixtures,
         [dialPrompt, dialSuccessCalls],
         [dialFailurePrompt, dialFailureCalls],
         [prompt, calls],
@@ -274,7 +285,7 @@ export default function (pi) {
         input === userText || toolCalls.some(({ id }) => id === last?.toolCallId)
       )) ?? [prompt, calls];
       const index = activeCalls.findIndex((call) => call.id === last?.toolCallId);
-      const expectedError = activeCalls[index]?.id === "pty-dial-failure" || activeCalls[index]?.id === "pty-106-bash-err";
+      const expectedError = ["pty-dial-failure", "pty-106-bash-err", "pty-wave-model-error"].includes(activeCalls[index]?.id);
       const validResult = last?.role === "toolResult" && index !== -1 && Boolean(last.isError) === expectedError;
       const call = last?.role === "user" && userText === fixturePrompt
         ? activeCalls[0]

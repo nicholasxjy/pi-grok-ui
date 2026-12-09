@@ -147,6 +147,50 @@ test("only tool output rows fill a panel in both Grok themes", () => {
 	}
 });
 
+test("tool loading follows the rendered rows across call and result, then stops on completion", (t) => {
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const bash = renderer("bash");
+	const args = { command: "echo ready" };
+	const ctx = context({ args, isPartial: true });
+	const waiting = bash.call(args, testTheme, { ...ctx, executionStarted: false });
+	assert.match(plain(waiting.render(80)), /◇ Run echo ready/);
+	const call = bash.call(args, testTheme, { ...ctx, lastComponent: waiting });
+	const output = { content: [text("one\ntwo")], details: {} };
+	const result = bash.result(output, ctx, testTheme, ctx);
+	const live = [...call.render(80), ...result.render(80)];
+	assert.deepEqual(visible(live), [gutter + "◆ Running echo ready", gutter + "$ echo ready", gap, gutter + "one", gutter + "two"]);
+	assertStyle(live[0], "◆", { fg: "\x1b[38;2;187;154;247m" });
+	assertStyle(live[0], "┃", { fg: "\x1b[38;2;187;154;247m" });
+	// At the next row's peak the entire pattern has moved up one row.
+	now = 2 * 23;
+	const next = [...call.render(80), ...result.render(80)];
+	for (let i = 0; i < live.length - 1; i++) assertStyle(next[i], "┃", { fg: stylesAt(live[i + 1], "┃")[0].fg });
+	assert.deepEqual(visible(next), visible(live));
+	for (const width of [1, 3, 4, 11, 40]) {
+		assert.ok([...call.render(width), ...result.render(width)].every(row => visibleWidth(row) <= width));
+	}
+	const settled = bash.result(output, { expanded: false, isPartial: false }, testTheme,
+		{ ...ctx, lastComponent: result, isPartial: false });
+	const rows = settled.render(80);
+	now += 16 * 23;
+	assert.strictEqual(settled.render(80), rows);
+	assertStyle(rows[1], "┃", { fg: testTheme.getFgAnsi("success") });
+});
+
+test("a running tool without a left rail animates just its diamond", (t) => {
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const call = renderer("read").call({ path: "sample.txt" }, testTheme, context({ isPartial: true }));
+	const first = call.render(60)[0];
+	assert.equal(visible([first])[0], indent + "◆ Read sample.txt");
+	assertStyle(first, "◆", { fg: testTheme.getFgAnsi("syntaxKeyword") });
+	now = 16 * 23;
+	const second = call.render(60)[0];
+	assertStyle(second, "◆", { fg: "\x1b[38;2;20;20;20m" });
+	assert.equal(first.slice(first.indexOf("Read")), second.slice(second.indexOf("Read")));
+});
+
 test("empty and folded results retain their call without adding a row", () => {
 	for (const [name, content] of [["read", [text("folded file")]], ["bash", []], ["codemode", []],
 		["mcp__demo__lookup", [text(" \n")]]] as const) {
@@ -482,7 +526,7 @@ test("custom tool hooks share the Grok shell and unregistered MCP calls still ha
 		const args = { query: "redacted-query", token: "redacted-token" };
 		const collapsed = call(args, testTheme, context({ isPartial: true }));
 		assert.deepEqual(visible(collapsed.render(60)), [
-			`${fullscreen ? indent : "  "}◇ Call new_plugin_tool`,
+			`${fullscreen ? indent : "  "}◆ Call new_plugin_tool`,
 			`${fullscreen ? indent : "  │ "}plugin call detail`,
 		]);
 		const expanded = call(args, testTheme, context({ expanded: true, lastComponent: collapsed }));
@@ -545,8 +589,8 @@ test("agent calls identify the task and target, and expand the original multilin
 		for (const [name, input, title] of cases) {
 			const { call } = renderer(name, () => fullscreen);
 			const row = call(input, testTheme, context({ isPartial: true })).render(100);
-			assert.deepEqual(visible(row), [`${fullscreen ? gutter : "  "}◇ ${title}`]);
-			assertStyle(row[0], "◇", { fg: testTheme.getFgAnsi("accent") });
+			assert.deepEqual(visible(row), [`${fullscreen ? gutter : "  "}◆ ${title}`]);
+			assertStyle(row[0], "◆", { fg: fullscreen ? stylesAt(row[0], "┃")[0].fg : testTheme.getFgAnsi("syntaxKeyword") });
 		}
 		const expanded = renderer("Agent", () => fullscreen).call(args, testTheme, context({ expanded: true })).render(80);
 		const bodyPrefix = fullscreen ? gutter : "  │ ";
@@ -667,9 +711,9 @@ test("background launches use the shell layout and distinguish starting a job fr
 		const prefix = fullscreen ? gutter : "  │ ";
 		const call = view.call(args, testTheme, ctx).render(100);
 		assert.deepEqual(visible(call), [
-			`${fullscreen ? gutter : "  "}◇ Start in background · 后台测试`, `${prefix}$ npm test --silent`,
+			`${fullscreen ? gutter : "  "}◆ Start in background · 后台测试`, `${fullscreen ? gutter : "    "}$ npm test --silent`,
 		]);
-		assertStyle(call[0], "◇", { fg: testTheme.getFgAnsi("accent") });
+		assertStyle(call[0], "◆", { fg: fullscreen ? stylesAt(call[0], "┃")[0].fg : testTheme.getFgAnsi("syntaxKeyword") });
 		assertStyle(call[1], "npm", { fg: testTheme.getFgAnsi("syntaxFunction") });
 		const expanded = context({ args, expanded: true });
 		const expandedCall = plain(view.call(args, testTheme, expanded).render(100));
@@ -740,22 +784,23 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 			for (const [state, glyph, action, color] of [
 				[{}, "◆", "Ran", "success"],
 				[{ isError: true }, "◆", "Ran", "error"],
-				[{ isPartial: true }, "◇", "Run", "accent"],
+				[{ isPartial: true }, "◆", "Running", "syntaxKeyword"],
 			] as const) {
 				const args = { command: `${command}${unsafe}`, description };
 				const call = shell.call(args, testTheme, context(state)).render(120);
 				const [title, invocation] = call;
 				assert.deepEqual(visible(call), [
 					`${fullscreen ? gutter : "  "}${glyph} ${action} ${description}`,
-					`${fullscreen ? gutter : "  │ "}$ ${command}`,
+					`${fullscreen ? gutter : action === "Running" ? "    " : "  │ "}$ ${command}`,
 				]);
 				assertDefaultBackground(call);
 				assert.doesNotMatch(invocation, /hidden-command|\x1b\[31m|\x1b\]/);
-				assertStyle(title, glyph, { fg: testTheme.getFgAnsi(color) });
+				const animated = fullscreen && action === "Running";
+				assertStyle(title, glyph, { fg: animated ? stylesAt(title, "┃")[0].fg : testTheme.getFgAnsi(color) });
 				assertStyle(title, action, { bold: true });
 				assertStyle(title, description, { bold: false });
-				if (fullscreen) assertStyle(title, "┃", { fg: testTheme.getFgAnsi(color) });
-				assertStyle(invocation, fullscreen ? "┃" : "│", { fg: testTheme.getFgAnsi(color) });
+				if (fullscreen && !animated) assertStyle(title, "┃", { fg: testTheme.getFgAnsi(color) });
+				if (action !== "Running") assertStyle(invocation, fullscreen ? "┃" : "│", { fg: testTheme.getFgAnsi(color) });
 				for (const [token, styleToken] of tokens) {
 					assertStyle(invocation, token, { fg: testTheme.getFgAnsi(styleToken) });
 				}
@@ -822,7 +867,7 @@ test("shell previews keep head-2/tail-3 lines and render failures with output pa
 	assertPanel([head1, head2, tail1, tail2, tail3], 70, neutral);
 	assert.match(plain([hint]), /… more · ctrl\+o/);
 	assertDefaultBackground([runningGap, hint]);
-	for (const line of progress.render(70)) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("accent"), bg: "" });
+	assert.ok(new Set(progress.render(70).map(line => stylesAt(line, "┃")[0].fg)).size > 1, "adjacent rows sample different phases");
 });
 
 test("step titles prefer an explicit intent and retain the exact command on expansion", () => {

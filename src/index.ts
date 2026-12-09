@@ -31,6 +31,19 @@ function hasTranscript(ctx: ExtensionContext): boolean {
 export default function grokUI(pi: ExtensionAPI): void {
   const promptDisplay = installPromptDisplay(pi);
   let tui: TUI | undefined;
+  let toolFrame: ReturnType<typeof setTimeout> | undefined;
+  function requestToolFrame() {
+    if (toolFrame || tui?.mode !== "fullscreen") return;
+    toolFrame = setTimeout(() => {
+      toolFrame = undefined;
+      tui?.requestRender();
+    }, 1000 / 30);
+    toolFrame.unref();
+  }
+  function cancelToolFrame() {
+    clearTimeout(toolFrame);
+    toolFrame = undefined;
+  }
   let header: SessionHeader | undefined;
   let editor: GrokEditor | undefined;
   let canvas: CanvasBackgroundController | undefined;
@@ -55,7 +68,7 @@ export default function grokUI(pi: ExtensionAPI): void {
     tui?.requestRender();
   }
 
-  pi.registerToolRenderer((name, next) => resolveToolRenderer(name, next, () => tui?.mode !== "regular"));
+  pi.registerToolRenderer((name, next) => resolveToolRenderer(name, next, () => tui?.mode !== "regular", requestToolFrame));
   pi.on("tool_result", (event, ctx) => ctx.mode === "tui" ? markEmptyShellOutput(event) : undefined);
   pi.on("before_agent_start", (event, ctx) => {
     if (ctx.mode !== "tui") return;
@@ -92,7 +105,7 @@ export default function grokUI(pi: ExtensionAPI): void {
         const attachments = Array.isArray(message.content) && message.content.some(part => part.type === "image")
           ? projectPromptAttachments(message.content, displayText) : undefined;
         return { displayText, attachments, invocation: displayText?.match(/^\/\S+/u)?.[0] };
-      });
+      }, requestToolFrame);
       transcript.restore(ctx.sessionManager);
       let branch = "";
       let unsubscribe: (() => void) | undefined;
@@ -150,6 +163,7 @@ export default function grokUI(pi: ExtensionAPI): void {
       canvas = installCanvasBackground(instance, () => canvasBgAnsi(ctx.ui.theme));
       stickyPrompt?.dispose();
       stickyPrompt = installStickyPrompt(instance, () => ctx.ui.theme);
+      cancelToolFrame();
       tui = instance;
       editorKeys = keybindings;
       editor = new GrokEditor(instance, editorTheme, keybindings, () => ctx.ui.theme, model,
@@ -251,6 +265,7 @@ export default function grokUI(pi: ExtensionAPI): void {
     if (ctx.mode === "tui") tui?.requestRender();
   });
   pi.on("session_shutdown", () => {
+    cancelToolFrame();
     header?.dispose();
     canvas?.dispose();
     canvas = undefined;

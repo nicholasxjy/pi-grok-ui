@@ -3,6 +3,7 @@ import { AssistantMessageComponent, BashExecutionComponent, SkillInvocationMessa
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, type Color, type DefaultTextStyle, foregroundAnsi, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
+import { activityPalette, activityPhase, THINKING_RAIL, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
 import { PromptSources } from "./prompt-source.ts";
 import { decorateUserPrompt, localTime, type PromptOptions, setPromptExpanded } from "./user-prompt.ts";
 import { decorateSkill, skillArgumentRows } from "./skill.ts";
@@ -56,32 +57,6 @@ function* thinkingRuns(message: AssistantMessage, times?: Durations, starts?: Re
 		yield { active, hasText, ms, start, visibleBlocks };
 		if (hasText) visibleBlocks++;
 	}
-}
-
-const THINKING_RAIL = "#585858";
-const shimmerCache = new WeakMap<object, Map<string, readonly string[]>>();
-
-function getShimmerPalette(theme: Theme): readonly string[] {
-	const colors = theme.colors;
-	const mode = theme.getColorMode();
-	const key = `${theme.name ?? ""}:${mode}`;
-	let byMode = shimmerCache.get(colors);
-	let entries = byMode?.get(key);
-	if (entries) return entries;
-	const extra = grokExtra(theme);
-	const base = extra ? parseColor(extra.bgBase) : colors.customMessageBg;
-	const peak = extra ? parseColor(THINKING_RAIL) : colors.dim;
-	const palette = new Array<string>(32);
-	for (let step = 0; step < 32; step++) {
-		const amount = (1 + Math.cos((step * Math.PI) / 16)) / 2;
-		palette[step] = foregroundAnsi(mixColors(base, peak, amount, "srgb"), mode);
-	}
-	if (!byMode) {
-		byMode = new Map();
-		shimmerCache.set(colors, byMode);
-	}
-	byMode.set(key, palette);
-	return palette;
 }
 
 class ThinkingBlock implements Component {
@@ -145,7 +120,7 @@ class ThinkingBlock implements Component {
 		if (phase < 0) {
 			return this.open ? fgSlot(this.theme, extra?.accentTool, "muted", glyph) : this.theme.fg("muted", glyph);
 		}
-		const palette = getShimmerPalette(this.theme);
+		const palette = activityPalette(this.theme, "thinking");
 		const step = (phase + 2 * row) % 32;
 		return `${palette[step]}${glyph}\x1b[39m`;
 	}
@@ -157,7 +132,7 @@ class ThinkingBlock implements Component {
 		const minimal = this.tui.mode === "regular";
 		const open = this.open;
 		const selected = this.showSelection(width);
-		const phase = this.active && open && !minimal ? Math.floor(performance.now() / 23) % 32 : -1;
+		const phase = this.active && open && !minimal ? activityPhase() : -1;
 		const themeName = this.theme.name;
 		const colorMode = this.theme.getColorMode();
 		const themeColors = this.theme.colors;
@@ -840,7 +815,9 @@ export class ThinkingTranscript {
 	private readonly theme: Theme;
 	private readonly displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined;
 
-	constructor(pi: ExtensionAPI, tui: TUI, theme: Theme, displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined) {
+	private readonly requestToolFrame?: () => void;
+	constructor(pi: ExtensionAPI, tui: TUI, theme: Theme, displayUser?: (message: UserMessage, id?: string) => PromptOptions | undefined, requestToolFrame?: () => void) {
+		this.requestToolFrame = requestToolFrame;
 		this.pi = pi;
 		this.tui = tui;
 		this.theme = theme;
@@ -975,7 +952,7 @@ export class ThinkingTranscript {
 			} else if (child instanceof SkillInvocationMessageComponent) {
 				this.mounted.set(child, decorateSkill(child, this.theme, () => this.tui.mode === "fullscreen", this.promptOptions(child), this.chat, this.count));
 			} else if (child instanceof BashExecutionComponent) {
-				this.mounted.set(child, decorateBashExecution(child, this.theme, () => this.tui.mode === "fullscreen"));
+				this.mounted.set(child, decorateBashExecution(child, this.theme, () => this.tui.mode === "fullscreen", this.requestToolFrame));
 			} else if (child instanceof Text) {
 				this.mounted.set(child, alignNotice(child, () => this.tui.mode === "fullscreen", () => this.pi.getSettings().outputPad ?? 1));
 			} else if (isPluginRecord(child)) {
@@ -1131,6 +1108,7 @@ function decorateBashExecution(
 	component: BashExecutionComponent,
 	theme: Theme,
 	fullscreen: () => boolean,
+	requestFrame?: () => void,
 ): () => void {
 	const originalRender = component.render;
 	const originalInvalidate = component.invalidate;
@@ -1149,10 +1127,12 @@ function decorateBashExecution(
 		rows: string[];
 	} | undefined;
 
-	const renderBash: Component["render"] = (width) => {
+	let animation: ToolRailAnimation | undefined;
+	const layoutBash = (width: number): string[] => {
 		if (width < 1) return [];
 		const host = component as unknown as BashExecutionInternals;
 		const full = fullscreen();
+		const running = full && host.status === "running";
 		const themeName = theme.name;
 		const colorMode = theme.getColorMode();
 		const themeColors = theme.colors;
@@ -1174,6 +1154,7 @@ function decorateBashExecution(
 		) {
 			return cache.rows;
 		}
+		animation = running ? (animation ?? new ToolRailAnimation()) : undefined;
 		const statusColor = host.status === "error"
 			? "error"
 			: host.status === "cancelled"
@@ -1181,15 +1162,15 @@ function decorateBashExecution(
 				: host.status === "running"
 					? "accent"
 					: "success";
-		const frame = theme.fg(statusColor, full ? "┃" : "│");
+		const frame = full ? (running ? "┃" : theme.fg(statusColor, "┃")) : "";
 		const layout = toolRowLayout(width, full, host.outputPad, frame);
-		const prefix = full ? layout.prefix : layout.prefix + (layout.bodyWidth > 2 ? `${frame} ` : "");
-		const room = full ? layout.bodyWidth : Math.max(1, layout.bodyWidth - (layout.bodyWidth > 2 ? 2 : 0));
-		const glyph = host.status === "running" ? "◇ " : "◆ ";
-		const verb = host.status === "running" ? "Run" : "Ran";
+		const prefix = layout.prefix;
+		const room = layout.bodyWidth;
+		const glyph = running ? "◆ " : theme.fg(host.status === "running" ? toolActivityColor(theme) : statusColor, "◆ ");
+		const verb = host.status === "running" ? "Running" : "Ran";
 		const cmdText = terminalText(host.command);
 		const noCtx = host.colorKey === "dim" ? " · no context" : "";
-		const title = `${theme.fg(statusColor, glyph)}${theme.style(`${verb} `, { fg: "toolTitle", bold: true })}${theme.fg("muted", "(user) ")}${theme.fg("toolTitle", singleLine(cmdText))}${noCtx ? theme.fg("muted", noCtx) : ""}`;
+		const title = `${glyph}${theme.style(`${verb} `, { fg: "toolTitle", bold: true })}${theme.fg("muted", "(user) ")}${theme.fg("toolTitle", singleLine(cmdText))}${noCtx ? theme.fg("muted", noCtx) : ""}`;
 		const rows: string[] = [
 			"",
 			layout.prefix + truncateToWidth(title, room),
@@ -1233,6 +1214,13 @@ function decorateBashExecution(
 			lineCount, lastLine, rows,
 		};
 		return rows;
+	};
+	const renderBash: Component["render"] = width => {
+		const rows = layoutBash(width);
+		if (!animation) return rows;
+		requestFrame?.();
+		// BashExecutionComponent reserves the first row for a spacer.
+		return animation.render(rows, theme, width, activityPhase(), true, 1);
 	};
 	const invalidateBash = () => {
 		cache = undefined;

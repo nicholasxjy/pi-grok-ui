@@ -1364,7 +1364,7 @@ def render_hooks_scenario(term, checks, *, probe):
     partial = "pty-dial-partial"
     screen, styled = frame("partial", lambda s: partial in s or "pty-raw-dial-partial" in s)
     record("partial update uses the custom body", partial in screen and "pty-raw-dial-partial" not in screen, screen)
-    record("pending common title", f"◇ {title}" in screen, screen)
+    record("running common title", f"◆ {title}" in screen, screen)
     if partial in screen:
         row = next(line for line in styled.splitlines() if partial in line)
         record("initial custom body keeps bold ANSI", bool(re.search(
@@ -1372,7 +1372,7 @@ def render_hooks_scenario(term, checks, *, probe):
         )), row)
     if fullscreen:
         record("common title and body share the fullscreen main column", bool(re.search(
-            rf"(?m)^     ◇ {title}.*\n(?:^ *\n)?^     {partial}", screen,
+            rf"(?m)^     ◆ {title}.*\n(?:^ *\n)?^     {partial}", screen,
         )), screen)
         try:
             assert_tool_background(styled, partial, "night", WIDE, railed=False)

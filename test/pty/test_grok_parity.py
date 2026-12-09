@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Cell-level RGB, SGR, glyph, and column parity verifier against Grok Build 1.0.106."""
 
+import argparse
 import base64
+import codecs
 import fcntl
 import json
 import os
@@ -17,6 +19,7 @@ import termios
 import time
 import unicodedata
 from pathlib import Path
+from statistics import median
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
@@ -125,13 +128,14 @@ class MiniTerm:
         self.fg = None
         self.bg = None
         self.attrs = set()
+        self.utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.pending = ""
 
     def clear_all(self):
         self.grid = [[(" ", None, self.bg, frozenset()) for _ in range(self.cols)] for _ in range(self.rows)]
 
     def feed(self, data: bytes):
-        s = self.pending + data.decode("utf-8", errors="replace")
+        s = self.pending + self.utf8.decode(data)
         self.pending = ""
         i = 0
         n = len(s)
@@ -311,6 +315,7 @@ class PiPtySession:
         prompt_template: str | None = None,
         tools: str = "read,bash,codemode",
         editor_padding_x: int = 0,
+        light_terminal: bool = False,
     ):
         self.tmp = tempfile.TemporaryDirectory(prefix="grok-parity-", dir=Path("/tmp").resolve())
         self.root = Path(self.tmp.name)
@@ -341,6 +346,8 @@ class PiPtySession:
             "COLUMNS": str(COLS),
             "LINES": str(ROWS),
         }
+        if light_terminal:
+            env["COLORFGBG"] = "0;15"
         self.proc = subprocess.Popen(
             [
                 pi_bin,
@@ -388,7 +395,7 @@ class PiPtySession:
         while time.monotonic() < deadline:
             r, _, _ = select.select([self.master], [], [], 0.05)
             if r:
-                while True:
+                while time.monotonic() < deadline:
                     try:
                         chunk = os.read(self.master, 65536)
                         if not chunk:
@@ -1030,10 +1037,158 @@ def verify_grok_106_transcript(pi_bin: str):
         check_106("day")
 
 
+def shell_wave_rows(term: MiniTerm, command: str, marker: str) -> range:
+    output_row = term.find_row(f"{marker} first line")
+    title_row = output_row - 3
+    assert title_row >= 0, term.text()
+    assert term.line_text(title_row + 1)[5:].strip() == f"$ {command}", term.text()
+    assert term.line_text(title_row + 2).strip() == "┃", term.text()
+    assert term.line_text(output_row + 1)[5:].strip() == f"{marker} second line", term.text()
+    return range(title_row, output_row + 2)
+
+
+def shell_wave_colors(term: MiniTerm, rows: range, background: str) -> tuple[str | None, ...]:
+    rail = [term.grid[row][2] for row in rows]
+    diamond = term.grid[rows.start][5]
+    assert all(cell[0] == "┃" for cell in rail) and diamond[0] == "◆", term.text()
+    assert_cells(rail + [diamond], bg=background, label="shell rail and diamond")
+    assert rail[0][1] == diamond[1], f"Shell title rail and diamond differ: {rail[0]} vs {diamond}"
+    return tuple(cell[1] for cell in rail)
+
+
+def assert_shell_wave(samples, background: str, peak: str):
+    base = bytes.fromhex(background[1:])
+    amplitudes = [bright - dark for dark, bright in zip(base, bytes.fromhex(peak[1:]))]
+    channel = max(range(3), key=lambda i: abs(amplitudes[i]))
+
+    def blend_fraction(color):
+        assert color and re.fullmatch(r"#[0-9A-F]{6}", color), f"Expected RGB shell rail, got {color}"
+        rgb = bytes.fromhex(color[1:])
+        fraction = (rgb[channel] - base[channel]) / amplitudes[channel]
+        assert -0.02 <= fraction <= 1.02 and all(
+            abs(value - (low + fraction * delta)) <= 4
+            for value, low, delta in zip(rgb, base, amplitudes)
+        ), f"{color} is outside the blend from {background} to {peak}"
+        return fraction
+
+    times, frames = zip(*samples)
+    traces = tuple(zip(*(tuple(map(blend_fraction, colors)) for colors in frames)))
+    period_ref = 0.74
+    phases = []
+    for label, trace in zip(("title", "command", "separator", "first output", "second output"), traces):
+        assert min(trace) < 0.08 and max(trace) > 0.92, (
+            f"{label} rail blend only reached {min(trace):.2f}–{max(trace):.2f}"
+        )
+        # Compare rising midpoint crossings so the period estimate tolerates skipped frames.
+        crossings = []
+        for i, (before, after) in enumerate(zip(trace, trace[1:])):
+            if before < 0.5 <= after:
+                weight = (0.5 - before) / (after - before)
+                crossings.append(times[i] + weight * (times[i + 1] - times[i]))
+        periods = [end - start for start, end in zip(crossings, crossings[1:])]
+        assert periods and all(abs(period - period_ref) < 0.16 for period in periods), (
+            f"{label} rail periods {periods} differ from the ~{period_ref} s reference"
+        )
+        phases.append(crossings)
+    # Wrap neighboring crossing differences to compare the phases even across a cycle boundary.
+    half_cycle = period_ref / 2
+    offsets = [
+        median((b - a + half_cycle) % period_ref - half_cycle for a, b in zip(upper, lower))
+        for upper, lower in zip(phases, phases[1:])
+    ]
+    assert all(offset > 0.015 for offset in offsets) or all(offset < -0.015 for offset in offsets), (
+        f"Shell rail phases do not progress along the rows: offsets {offsets} s"
+    )
+
+
+def verify_shell_wave(pi_bin: str, theme_name: str):
+    ref = GROK_REF[theme_name]
+    bg = ref["bg_base"]
+    day = theme_name == "day"
+    peak = "#7D4BC6" if day else "#BB9AF7"
+    with PiPtySession(pi_bin, light_terminal=day) as s:
+        (s.ws / "pty-shell-wave.sh").write_text(
+            "printf '%s first line\\n%s second line\\n' \"$1\" \"$1\"\n"
+            "attempt=0\n"
+            "while [ \"$attempt\" -lt 200 ]; do\n"
+            "    if [ -f \"$1.release\" ]; then exit \"$2\"; fi\n"
+            "    sleep 0.05\n"
+            "    attempt=$((attempt + 1))\n"
+            "done\n"
+            "exit 124\n",
+            encoding="utf-8",
+        )
+        s.wait(f"{theme_name} cold startup", lambda t: "Resume session" in t.text() and t.grid[0][0][2] == bg)
+        for entry, exit_code in (("model", 7 if day else 0), ("user", 0 if day else 7)):
+            outcome = "error" if exit_code else "ok"
+            marker = f"{entry}-{outcome}"
+            command = f"sh pty-shell-wave.sh {marker} {exit_code}"
+            label = f"{theme_name} {entry} shell"
+            s.send((f"PTY shell wave {outcome}" if entry == "model" else f"!{command}").encode() + b"\r")
+            samples = []
+            start: float
+
+            def sample(term):
+                rows = shell_wave_rows(term, command, marker)
+                title = term.line_text(rows.start)
+                assert " Ran " not in title, f"{label} settled before release: {title}"
+                now = time.monotonic() - start
+                colors = shell_wave_colors(term, rows, bg)
+                if not samples or samples[-1][1] != colors:
+                    samples.append((now, colors))
+                return now >= 2.1
+
+            # The shell emits no new output while the gate is closed. PTY reads drive observation only.
+            try:
+                s.wait(f"{label} live output", lambda t: f"{marker} second line" in t.text(), timeout=5)
+                start = time.monotonic()
+                s.wait(f"{label} animation samples", sample, timeout=4)
+                assert_shell_wave(samples, bg, peak)
+            except AssertionError as error:
+                raise AssertionError(f"{label}: {error}") from error
+            finally:
+                (s.ws / f"{marker}.release").touch()
+
+            title = f"┃  ◆ Ran {'(user) ' if entry == 'user' else ''}{command}"
+            exit_status = "exit code 7" if entry == "user" else "Command exited with code 7"
+            s.wait(f"{label} settled", lambda t: (
+                title in t.text()
+                and (not exit_code or exit_status in t.text())
+                and (entry == "user" or "PTY fixture finished" in t.text())
+            ), timeout=5)
+            settled_since = time.monotonic()
+            settled_color = ref["error" if exit_code else "success"]
+
+            def settled(term):
+                rows = shell_wave_rows(term, command, marker)
+                if exit_code:
+                    status_row, _, status_cells = term.find_span(exit_status)
+                    assert status_row >= rows.stop, term.text()
+                    rows = range(rows.start, status_row + 1)
+                    assert_cells(status_cells, fg=settled_color, bg=bg, label=f"{label} exit status")
+                colors = shell_wave_colors(term, rows, bg)
+                assert all(color == settled_color for color in colors), (
+                    f"{label} settled rail colors: {colors} != {settled_color}"
+                )
+                return time.monotonic() - settled_since >= 0.8
+
+            s.wait(f"{label} steady after exit", settled, timeout=2)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shell-wave", choices=("night", "day", "both"), help="Run only the Shell animation cases")
+    args = parser.parse_args()
     pi_bin = os.path.abspath(shutil.which(os.environ.get("PI_BIN", "pi")) or str(PROJECT / "node_modules/.bin/pi"))
+    if args.shell_wave:
+        for theme_name in ("night", "day") if args.shell_wave == "both" else (args.shell_wave,):
+            verify_shell_wave(pi_bin, theme_name)
+            print(f"PASS {theme_name} model Bash and direct Shell animation")
+        return
     verify_tools_and_slash(pi_bin)
     verify_grok_106_transcript(pi_bin)
+    verify_shell_wave(pi_bin, "night")
+    verify_shell_wave(pi_bin, "day")
     verify_reasoning(pi_bin)
     verify_sticky_prompt(pi_bin)
     verify_prompt_templates(pi_bin)
