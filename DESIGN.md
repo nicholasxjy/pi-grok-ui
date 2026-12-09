@@ -1,6 +1,6 @@
 # Grok Build 风格的 Pi 界面
 
-需求中「Pi 中有的功能如 codemode」指向 **展示层扩展**。用户仍在 Pi 里输入提示词、运行工具和恢复历史，区别体现在终端呈现。单做 **主题** 也能解决颜色问题，验证信号是更换 JSON 即可，但它无法挪动输入框内的模型标签或折叠 Codemode 的子调用。若在 Grok 自己的 Dashboard 里调度 Pi，问题会变成 **客户端适配**，信号是操作者始终留在 Grok 进程里。这里采用展示层扩展，并以真实 Grok Build 1.0.104 的欢迎页、斜杠补全、读文件、Shell 和编辑记录为参考。 [Pi 扩展](https://docs.pi.dev/latest/extensions) · [Grok Build](https://github.com/xai-org/grok-build)
+需求中「Pi 中有的功能如 codemode」指向 **展示层扩展**。用户仍在 Pi 里输入提示词、运行工具和恢复历史，区别体现在终端呈现。单做 **主题** 也能解决颜色问题，验证信号是更换 JSON 即可，但它无法挪动输入框内的模型标签或折叠 Codemode 的子调用。若在 Grok 自己的 Dashboard 里调度 Pi，问题会变成 **客户端适配**，信号是操作者始终留在 Grok 进程里。这里采用展示层扩展，并以真实 Grok Build 1.0.106 的欢迎页、`/` 与 `@` 补全面板、`!` Shell 模式、Markdown（含首行时间戳与 `◇ lang` 代码块）、读文件、Edit 差异轨、Bash 报错面板、Thinking 与底部动态快捷键为参考。 [Pi 扩展](https://docs.pi.dev/latest/extensions) · [Grok Build](https://github.com/xai-org/grok-build)
 
 ## 按实现影响排序的术语
 

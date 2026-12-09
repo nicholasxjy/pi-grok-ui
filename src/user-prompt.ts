@@ -33,7 +33,7 @@ export function setPromptExpanded(component: Component, open: boolean): boolean 
 	return expanders.get(component)?.(open) ?? false;
 }
 
-function localTime(timestamp: PromptOptions["timestamp"]): string {
+export function localTime(timestamp: PromptOptions["timestamp"]): string {
 	if (timestamp === undefined) return "";
 	const date = new Date(timestamp);
 	if (!Number.isFinite(date.getTime())) return "";

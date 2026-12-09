@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AssistantMessageComponent, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, BashExecutionComponent, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, getCapabilities, type MarkdownTheme, resetCapabilitiesCache, setCapabilities, stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
 import { grokTheme } from "../src/appearance.ts";
@@ -85,6 +85,9 @@ test("styleAssistantMarkdown caches rendered line arrays by identity, recolors H
 	const h3Ansi256 = fgAnsiFor(current, extra.mdH3, "mdHeading");
 	const h3Line = first.find((line) => line.includes("Title"));
 	assert.ok(h3Line && h3Line.includes(h3Ansi256), `H3 must use 256color ANSI ${JSON.stringify(h3Ansi256)}: ${JSON.stringify(h3Line)}`);
+	assert.ok(!stripTerminalSequences(h3Line).includes("### "), "H3 must strip ### prefix");
+	assert.ok(!first.some((l) => stripTerminalSequences(l).includes("```")), "code fences must be replaced");
+	assert.ok(first.some((l) => stripTerminalSequences(l).trim() === "◇ ts"), "code footer must show ◇ ts");
 
 	const codeBg = current.getBgAnsi("toolPendingBg");
 	const codeLine = first.find((line) => line.includes("const a"));
@@ -377,4 +380,46 @@ test("ThinkingTranscript skips fullscreen markdown themes in regular mode and ap
 	const dayLines = component.render(80);
 	const dayHeading = dayLines.find((l) => l.includes("RegularThenFullscreen"))!;
 	assert.ok(dayHeading.includes(dayH3), "theme swap after fullscreen switch must update H3 color");
+});
+
+test("Grok Markdown renders • bullets, ─── hr, non-italic quote, first-line timestamp, and decorates BashExecutionComponent", () => {
+	const night = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	(globalThis as Record<symbol, unknown>)[THEME_KEY] = night;
+	const { transcript, chat, dummyHeader, proxyTheme } = setupTranscript(() => night);
+	const ts = new Date(2026, 0, 1, 10, 47, 0).getTime();
+	const msg = {
+		role: "assistant" as const,
+		content: [{ type: "text" as const, text: "Summary line\n\n> Quoted text\n\n- item one\n\n---" }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "test",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "stop" as const,
+		timestamp: ts,
+	};
+	const component = new AssistantMessageComponent(msg, false, makeMarkdownTheme(proxyTheme), "Thought", 1, []);
+	chat.addChild(component);
+	transcript.prepare(dummyHeader);
+	const rendered = component.render(80);
+	const plain = rendered.map(stripTerminalSequences);
+	assert.ok(plain.some((l) => l.includes("Summary line") && l.trimEnd().endsWith("10:47 AM")), plain.join("\n"));
+	const quoteRow = rendered.find((l) => l.includes("Quoted text"))!;
+	assert.ok(!quoteRow.includes("\x1b[3m"), "blockquote body must not be italic");
+	assert.ok(plain.some((l) => l.trimStart().startsWith("• item one")), plain.join("\n"));
+	assert.ok(plain.some((l) => l.trim() === "───"), plain.join("\n"));
+
+	const bashUi = { requestRender() {}, startAnimation() {}, stopAnimation() {} } as unknown as TUI;
+	const bash = new BashExecutionComponent("echo hi", bashUi, false, 1);
+	bash.appendOutput("hi-out\n");
+	bash.setComplete(2, false);
+	chat.addChild(bash);
+	transcript.prepare(dummyHeader);
+	const bashLines = bash.render(80);
+	const bashPlain = bashLines.map(stripTerminalSequences);
+	assert.ok(bashPlain.some((l) => l.includes("┃  ◆ Ran echo hi")), bashPlain.join("\n"));
+	assert.ok(bashPlain.some((l) => l.includes("┃  $ echo hi")), bashPlain.join("\n"));
+	assert.ok(bashLines.some((l) => l.includes("hi-out") && l.includes(night.getBgAnsi("toolPendingBg"))), "bash output must use bg_dark panel");
+	assert.ok(bashPlain.some((l) => l.includes("┃  exit code 2")), bashPlain.join("\n"));
+	transcript.dispose();
+	assert.notDeepEqual(bash.render(80), bashLines, "dispose must restore original BashExecutionComponent render");
 });

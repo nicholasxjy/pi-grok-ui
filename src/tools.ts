@@ -1358,9 +1358,13 @@ class ToolRows implements Component {
 			} else {
 				let blockLines = reuseCache?.get(row);
 				if (!blockLines) {
-					const rawLines = drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen);
-					blockLines = new Array<string>(rawLines.length);
-					for (let i = 0; i < rawLines.length; i++) blockLines[i] = prefix + rawLines[i];
+					if (!row.header && row.text === "" && !row.background && !row.rail) {
+						blockLines = [separator];
+					} else {
+						const rawLines = drawBlock(row, theme, bodyWidth, rail, this.hint, this.fullscreen);
+						blockLines = new Array<string>(rawLines.length);
+						for (let i = 0; i < rawLines.length; i++) blockLines[i] = prefix + rawLines[i];
+					}
 				}
 				nextCache.set(row, blockLines);
 				for (let i = 0; i < blockLines.length; i++) rendered.push(blockLines[i]);
@@ -1934,10 +1938,21 @@ function codemodeCalls(
 	return { blocks, cache: { expanded, cwd, background, byKey: nextByKey } };
 }
 
+const SHELL_ERROR_STATUS = /^(?:Command exited with code \d+|exit code \d+|Command aborted[^\r\n]*|Command timed out[^\r\n]*)$/;
+
+function splitShellErrorStatus(text: string): { body: string; status?: string } {
+	const clean = text.replace(/\r?\n$/, "");
+	const nl = clean.lastIndexOf("\n");
+	const lastLine = (nl < 0 ? clean : clean.slice(nl + 1)).trimEnd();
+	if (!SHELL_ERROR_STATUS.test(lastLine)) return { body: text };
+	const before = nl < 0 ? "" : clean.slice(0, nl).replace(/\r?\n$/, "");
+	return { body: before, status: lastLine };
+}
+
 function renderers(name: string, fullscreen: () => boolean, native?: ToolRenderers): ToolRenderers {
 	const shell = commandShells.get(name);
 	const executionStyle = executionTools.has(name);
-	const hasRail = executionStyle || name === "codemode";
+	const hasRail = executionStyle || name === "codemode" || name === "edit";
 	const agent = name === "Agent" || name === "SubagentWorkflow";
 	const { renderCall: nativeCall, renderResult: nativeResult } = native ?? {};
 	return {
@@ -2025,20 +2040,44 @@ function renderers(name: string, fullscreen: () => boolean, native?: ToolRendere
 				if (name === "read" && !context.isError && output.images && output.text.startsWith("Read image file [image/")) {
 					style.background = undefined;
 				}
-				const body = preview(
-					output.text.replace(/\r?\n$/, ""),
-					color,
-					expanded || useHeadTail ? undefined : lines,
-					style,
-				);
-				if (body.text.trimEnd()) {
-					blocks.push({
-						...body,
-						clipped: body.clipped || output.clipped,
-						keepEnd,
-						tailCutLine: output.tailCutLine,
-						tailCutOffsetFromEnd: output.tailCutOffsetFromEnd,
-					});
+				const shellSplit = shell && failed ? splitShellErrorStatus(output.text) : undefined;
+				if (shellSplit?.status && shellSplit.body.trimEnd()) {
+					const body = preview(
+						shellSplit.body.replace(/\r?\n$/, ""),
+						"toolOutput",
+						expanded ? undefined : lines,
+						{
+							rail: "error",
+							background: framed ? "toolPendingBg" : undefined,
+						},
+					);
+					if (body.text.trimEnd()) {
+						blocks.push({
+							...body,
+							clipped: body.clipped || output.clipped,
+							keepEnd,
+							tailCutLine: output.tailCutLine,
+							tailCutOffsetFromEnd: output.tailCutOffsetFromEnd,
+						});
+						if (framed) blocks.push(block(""));
+					}
+					blocks.push(preview(shellSplit.status, "error", undefined, { rail: "error", background: undefined }));
+				} else {
+					const body = preview(
+						output.text.replace(/\r?\n$/, ""),
+						color,
+						expanded || useHeadTail ? undefined : lines,
+						style,
+					);
+					if (body.text.trimEnd()) {
+						blocks.push({
+							...body,
+							clipped: body.clipped || output.clipped,
+							keepEnd,
+							tailCutLine: output.tailCutLine,
+							tailCutOffsetFromEnd: output.tailCutOffsetFromEnd,
+						});
+					}
 				}
 			}
 			if (output.images) {

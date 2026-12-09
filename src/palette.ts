@@ -19,6 +19,7 @@ export interface GrokExtraPalette {
 	readonly grayBright: string;
 	readonly grayBrightUnfocused: string;
 	readonly unfocusedChevron: string;
+	readonly unfocusedPlaceholder: string;
 	readonly accentTool: string;
 	readonly path: string;
 	readonly command: string;
@@ -27,8 +28,6 @@ export interface GrokExtraPalette {
 	readonly mdH2: string;
 	readonly mdH3: string;
 	readonly thinkingCode: string;
-	readonly dimSuccess: string;
-	readonly dimError: string;
 }
 
 const NIGHT_EXTRA: GrokExtraPalette = {
@@ -40,6 +39,7 @@ const NIGHT_EXTRA: GrokExtraPalette = {
 	grayBright: "#808080",
 	grayBrightUnfocused: "#5C5C5C",
 	unfocusedChevron: "#414141",
+	unfocusedPlaceholder: "#4E4E4E",
 	accentTool: "#787878",
 	path: "#FF9E64",
 	command: "#7AA2F7",
@@ -48,8 +48,6 @@ const NIGHT_EXTRA: GrokExtraPalette = {
 	mdH2: "#7AA2F7",
 	mdH3: "#9D7CD8",
 	thinkingCode: "#2F6E7E",
-	dimSuccess: "#59713F",
-	dimError: "#864551",
 };
 
 const DAY_EXTRA: GrokExtraPalette = {
@@ -61,6 +59,7 @@ const DAY_EXTRA: GrokExtraPalette = {
 	grayBright: "#888888",
 	grayBrightUnfocused: "#AAAAAA",
 	unfocusedChevron: "#BEBEBE",
+	unfocusedPlaceholder: "#A5A5A5",
 	accentTool: "#626262",
 	path: "#C3691E",
 	command: "#2F64D2",
@@ -69,8 +68,6 @@ const DAY_EXTRA: GrokExtraPalette = {
 	mdH2: "#2F64D2",
 	mdH3: "#6C3EB2",
 	thinkingCode: "#52A6B9",
-	dimSuccess: "#93BE89",
-	dimError: "#DE8F9B",
 };
 
 const parsedColors = new Map<string, Color>();

@@ -122,6 +122,7 @@ export default function grokUI(pi: ExtensionAPI): void {
         // Pi invalidates the remounted layout before starting a replacement renderer.
         onInvalidate: () => topbar.sync(),
         location: () => location,
+        usage: () => contextUsage,
         keys: () => editorKeys,
         model,
         canNavigate: () => !!editor?.focused && !editor.getText() && !editor.isShowingAutocomplete(),
@@ -155,6 +156,8 @@ export default function grokUI(pi: ExtensionAPI): void {
         data => (header?.handleWelcomeInput(data) ?? false) ||
           (!editor?.getText() && (transcript?.handleKey(data, keybindings) ?? false)),
         current => { if (header?.isWelcome && current.getText()) header.setWelcome(false); },
+        () => header?.hasSelection ?? false,
+        () => header?.clearSelection(),
       );
       return editor;
     });
@@ -182,6 +185,7 @@ export default function grokUI(pi: ExtensionAPI): void {
       return footer(instance, theme, data, {
         keys: () => editorKeys, welcome: () => header?.isWelcome ?? false,
         working: () => started !== undefined, completing: () => editor?.isShowingCommandMenu() ?? false,
+        hasDraft: () => Boolean(editor?.getText()),
         usage: () => contextUsage, model,
         syncPalette: restorePaletteAfterHostReload,
       });

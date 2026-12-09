@@ -127,3 +127,64 @@ test("highlightSlashCommand treats DCS sequences consistently with visibleWidth 
 	assert.ok(bodyLine, "rendered editor line should exist");
 	assert.match(bodyLine, /bar\x1b\[39m args/);
 });
+
+test("unified popup styles @ file items, highlights matched query in blue, and omits duplicate description", () => {
+	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const editor = makeEditor(theme);
+	const items: AutocompleteItem[] = [
+		{ value: "src/editor.ts", label: "src/editor.ts", description: "src/editor.ts" },
+		{ value: "src/header.ts", label: "src/header.ts", description: "Header module" },
+	];
+	const result = (editor as unknown as {
+		renderCommandMenu(menu: { text: string }[], items: readonly AutocompleteItem[], width: number, kind?: "command" | "file" | "arg", query?: string): {
+			rows: { text: string }[];
+		};
+	}).renderCommandMenu([{ text: "→ src/editor.ts" }, { text: "  src/header.ts" }], items, 70, "file", "ed");
+	const firstPlain = stripTerminalSequences(result.rows[1].text);
+	assert.ok(!firstPlain.includes("/src/editor.ts"), `file item must not prepend slash: ${firstPlain}`);
+	assert.equal(firstPlain.match(/src\/editor\.ts/g)?.length, 1, `duplicate description must be omitted: ${firstPlain}`);
+	assert.ok(result.rows[1].text.includes("\x1b[38;2;122;162;247m"), "matched query must use command blue highlight");
+	assert.ok(stripTerminalSequences(result.rows[2].text).includes("Header module"), "non-duplicate description stays visible");
+});
+
+test("welcome-selected editor shows dimmed border, unfocused chevron, Type a message… placeholder, and ! bash mode", () => {
+	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	let welcomeSelected = true;
+	const tui = {
+		mode: "fullscreen",
+		terminal: { rows: 40, columns: 100 },
+		requestRender() {},
+		getScreenLines: () => [],
+	} as unknown as TUI;
+	const editorTheme: EditorTheme = {
+		borderColor: (s) => theme.fg("borderAccent", s),
+		selectList: {
+			selectedPrefix: (s) => theme.fg("accent", s),
+			selectedText: (s) => theme.fg("accent", s),
+			description: (s) => theme.fg("muted", s),
+			scrollInfo: (s) => theme.fg("muted", s),
+			noMatch: (s) => theme.fg("muted", s),
+		},
+	};
+	const keys = { getKeys: () => ["up"], matches: () => false } as unknown as KeybindingsManager;
+	const editor = new GrokEditor(tui, editorTheme, keys, () => theme, () => "Model · Provider", undefined, undefined, () => welcomeSelected, () => { welcomeSelected = false; });
+	editor.focused = true;
+	const unfocused = editor.render(60);
+	assert.ok(unfocused.some((l) => stripTerminalSequences(l).includes("❯ Type a message…")));
+	assert.ok(unfocused.some((l) => l.includes("\x1b[38;2;50;50;55m╭───")), "welcome-selected border must dim to borderMuted");
+	assert.ok(unfocused.some((l) => l.includes("\x1b[38;2;78;78;78mType a message…")), "placeholder must use #4E4E4E");
+
+	welcomeSelected = false;
+	editor.setText("!ls -la");
+	const bashLines = editor.render(60);
+	const bashPlain = bashLines.map(stripTerminalSequences);
+	assert.ok(bashLines.every((l) => visibleWidth(l) === 60), "bash mode rows must fit exact width 60");
+	assert.match(bashPlain[1], /^  │ !ls -la/);
+	assert.match(bashPlain[2].trimEnd(), /Run shell command ─╯$/);
+	assert.ok(bashLines[1].includes("\x1b[38;2;224;175;104m!\x1b[39m"), "single ! must use bashMode amber");
+
+	editor.setText("!!pwd");
+	const noCtxLines = editor.render(60);
+	assert.ok(noCtxLines.every((l) => visibleWidth(l) === 60), "no-context bash mode rows must fit exact width 60");
+	assert.match(stripTerminalSequences(noCtxLines[2]).trimEnd(), /Run shell command \(no context\) ─╯$/);
+});

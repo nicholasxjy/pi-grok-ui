@@ -85,6 +85,7 @@ interface HeaderData {
 	onInvalidate?(): void;
 	dispose?(): void;
 	location(): HeaderLocation;
+	usage?(): string;
 	model(): string;
 	keys(): Pick<KeybindingsManager, "getKeys" | "matches"> | undefined;
 	canNavigate(): boolean;
@@ -141,6 +142,14 @@ export class SessionHeader implements Component {
 	}
 
 	get isWelcome() { return this.welcome; }
+
+	get hasSelection() { return this.welcome && this.selected >= 0; }
+
+	clearSelection() {
+		if (this.selected < 0) return;
+		this.selected = -1;
+		this.tui.requestRender();
+	}
 
 	setWelcome(show: boolean) {
 		if (this.welcome === show) return;
@@ -297,11 +306,22 @@ export class SessionHeader implements Component {
 	renderTopbar(width: number): string {
 		if (width < 1) return "";
 		const inset = statusInset(width);
-		const { label, counts } = formatLocation(this.data.location(), width - 2 * inset);
+		const room = width - 2 * inset;
+		const usage = !this.welcome ? (this.data.usage?.() ?? "") : "";
+		let right = "";
+		if (usage && room - visibleWidth(usage) >= 10) {
+			const slashAt = usage.indexOf(" / ");
+			right = slashAt >= 0
+				? this.theme.fg("text", usage.slice(0, slashAt)) + this.theme.fg("muted", usage.slice(slashAt))
+				: this.theme.fg("muted", usage);
+		}
+		const leftRoom = right ? room - visibleWidth(right) - 2 : room;
+		const { label, counts } = formatLocation(this.data.location(), leftRoom);
 		const coloredCounts = counts.replace(/\+\d+|−\d+/g, count =>
 			this.theme.fg(count.startsWith("+") ? "toolDiffAdded" : "toolDiffRemoved", count),
 		);
-		return " ".repeat(inset) + this.theme.fg(this.welcome ? "dim" : "accent", label) + coloredCounts;
+		const left = this.theme.fg(this.welcome ? "dim" : "accent", label) + coloredCounts;
+		return right ? " ".repeat(inset) + aligned(left, right, room) : " ".repeat(inset) + left;
 	}
 
 	render(width: number): string[] {
@@ -387,7 +407,10 @@ class TopbarLayout extends VStack {
 }
 
 export function installTopbar(tui: TUI, header: SessionHeader) {
-	const row: Component = { render: width => [header.renderTopbar(width)], invalidate() {} };
+	const row: Component = {
+		render: width => (tui.terminal.rows >= 14 ? ["", header.renderTopbar(width)] : [header.renderTopbar(width)]),
+		invalidate() {},
+	};
 	let layout: { host: Component; fixed: VStack } | undefined;
 	let disposed = false;
 
@@ -398,7 +421,7 @@ export function installTopbar(tui: TUI, header: SessionHeader) {
 		if (host !== layout?.host) {
 			layout?.fixed.removeChild(row);
 			const fixed = new TopbarLayout([
-				{ component: row, basis: 1, shrink: 0 },
+				{ component: row, basis: "auto", shrink: 0 },
 				{ component: host, basis: 0, grow: 1 },
 			]);
 			layout = { host, fixed };

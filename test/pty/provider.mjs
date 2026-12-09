@@ -35,6 +35,38 @@ const calls = [
 ];
 
 const transcriptPrompt = "PTY exercise plugin transcript";
+const parity106Prompt = "PTY grok 106 parity";
+const parity106Calls = [
+  {
+    type: "toolCall",
+    id: "pty-106-edit",
+    name: "edit",
+    arguments: { path: "sample.txt", oldText: "beta", newText: "beta-edited\ndelta" },
+  },
+  {
+    type: "toolCall",
+    id: "pty-106-bash-err",
+    name: "bash",
+    arguments: { command: "# Summary: Fail fixture command\necho oops >&2; exit 2" },
+  },
+];
+const parity106Markdown = [
+  "# Heading One",
+  "",
+  "## Heading Two",
+  "",
+  "### Heading Three",
+  "",
+  "> Quote text",
+  "",
+  "- Bullet item",
+  "",
+  "---",
+  "",
+  "```ts",
+  "const x = 1;",
+  "```",
+].join("\n");
 const transcriptCalls = [
   {
     type: "toolCall",
@@ -223,6 +255,7 @@ export default function (pi) {
         : last?.content.filter((block) => block.type === "text").map((block) => block.text).join("");
       const fixtureCalls = [
         [transcriptPrompt, transcriptCalls],
+        [parity106Prompt, parity106Calls],
         [dialPrompt, dialSuccessCalls],
         [dialFailurePrompt, dialFailureCalls],
         [prompt, calls],
@@ -231,7 +264,7 @@ export default function (pi) {
         input === userText || toolCalls.some(({ id }) => id === last?.toolCallId)
       )) ?? [prompt, calls];
       const index = activeCalls.findIndex((call) => call.id === last?.toolCallId);
-      const expectedError = activeCalls[index]?.id === "pty-dial-failure";
+      const expectedError = activeCalls[index]?.id === "pty-dial-failure" || activeCalls[index]?.id === "pty-106-bash-err";
       const validResult = last?.role === "toolResult" && index !== -1 && Boolean(last.isError) === expectedError;
       const call = last?.role === "user" && userText === fixturePrompt
         ? activeCalls[0]
@@ -252,9 +285,11 @@ export default function (pi) {
           ? Array.from({ length: 55 }, (_, i) => `sticky-${stickyMatch}-line-${String(i + 1).padStart(2, "0")}`).join("\n\n")
           : skill
             ? "PTY skill finished"
-            : finished
-              ? "PTY fixture finished"
-              : `Unexpected fixture input: ${userText}`;
+            : finished && activeCalls === parity106Calls
+              ? parity106Markdown
+              : finished
+                ? "PTY fixture finished"
+                : `Unexpected fixture input: ${userText}`;
       const message = {
         role: "assistant",
         content: [],

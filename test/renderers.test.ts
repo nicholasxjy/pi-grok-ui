@@ -332,9 +332,10 @@ test("diff additions and removals match Grok 1.0.104 line numbers, code colors, 
 		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
 		const rowsFull = renderer("edit", () => true).result(
 			{ content: [text("Applied")], details: { diff } }, { expanded: false, isPartial: false }, theme, context()).render(70);
-		assert.equal(visible(rowsFull)[0], "");
+		assert.equal(visible(rowsFull)[0], "  ┃");
 		const [, before, removed, added] = rowsFull;
 		assertDefaultBackground([before]);
+		assertStyle(before, "┃", { fg: theme.getFgAnsi("toolDiffAdded") });
 		assertStyle(before, "1", { fg: theme.getFgAnsi("muted"), bg: "" });
 		assertStyle(before, "before", { fg: theme.getFgAnsi("toolOutput"), bg: "" });
 		assertStyle(removed, "2", { fg: theme.getFgAnsi("toolDiffRemoved"), bg: "" });
@@ -342,9 +343,9 @@ test("diff additions and removals match Grok 1.0.104 line numbers, code colors, 
 		assertStyle(added, "2", { fg: theme.getFgAnsi("toolDiffAdded"), bg: "" });
 		assertStyle(added, "added", { fg: theme.getFgAnsi("toolOutput"), bg: theme.getBgAnsi("toolSuccessBg") });
 		assert.deepEqual(visible([before, removed, added]), [
-			"       1  before",
-			"       2  removed",
-			"       2  added",
+			"  ┃    1  before",
+			"  ┃    2  removed",
+			"  ┃    2  added",
 		]);
 
 		const rowsReg = renderer("edit", () => false).result(
@@ -367,7 +368,7 @@ test("diff additions and removals retain signs and foreground with empty backgro
 		assertStyle(removed, "-2 removed", { fg: theme.getFgAnsi("toolDiffRemoved") });
 		assertStyle(added, "+2 added", { fg: theme.getFgAnsi("toolDiffAdded") });
 		assertDefaultBackground(rendered);
-		const prefix = fullscreen ? indent : "  │ ";
+		const prefix = fullscreen ? gutter : "  │ ";
 		assert.deepEqual(visible([removed, added]), [`${prefix}-2 removed`, `${prefix}+2 added`]);
 	}
 });
@@ -770,19 +771,28 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 	assertStyle(builtinCall[1], "ready\\n", { fg: testTheme.getFgAnsi("syntaxString") });
 });
 
-test("shell previews keep head-2/tail-3 lines and render failures without panel backgrounds", () => {
+test("shell previews keep head-2/tail-3 lines and render failures with output panel plus red exit code", () => {
 	const bash = renderer("bash");
 	const value = { content: [text("setup\n".repeat(1500)), text("FAILED: deadline exceeded\nCommand exited with code 1\n")], details: {} };
 	const shown = bash.result(value, { expanded: false, isPartial: false }, toolBackgroundTheme, context({ isError: true }));
 	assert.match(plain(shown.render(70)), /FAILED: deadline exceeded/);
-	const [errorGap, errorHint, ...errorOutput] = shown.render(70);
+	const rowsErr = shown.render(70);
+	const neutral = toolBackgroundTheme.getBgAnsi("toolPendingBg");
+	const [errorGap, errorHint] = rowsErr;
+	const errorOuts = rowsErr.slice(2, -2);
+	const [sepGap, exitLine] = rowsErr.slice(-2);
 	assert.equal(visible([errorGap])[0], gap);
 	assert.match(plain([errorHint]), /… more · ctrl\+o/);
-	assertDefaultBackground(shown.render(70));
-	for (const line of shown.render(70)) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("error"), bg: "" });
-	assert.match(plain(errorOutput), /Command exited with code 1/);
+	assertPanel(errorOuts, 70, neutral);
+	assertDefaultBackground([errorGap, errorHint, exitLine]);
+	assert.equal(visible([sepGap])[0], gap);
+	for (const line of rowsErr) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("error"), bg: "" });
+	assertStyle(exitLine, "Command exited with code 1", { fg: toolBackgroundTheme.getFgAnsi("error"), bg: "" });
 
-	const neutral = toolBackgroundTheme.getBgAnsi("toolPendingBg");
+	const pureError = bash.result({ content: [text("Could not spawn shell")], details: {} },
+		{ expanded: false, isPartial: false }, toolBackgroundTheme, context({ isError: true })).render(70);
+	assertDefaultBackground(pureError);
+
 	const success = bash.result({ content: [text("completed")], details: {} }, { expanded: false, isPartial: false },
 		toolBackgroundTheme, context()).render(70);
 	assertPanel(success.slice(1), 70, neutral);

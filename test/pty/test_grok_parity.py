@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cell-level RGB, SGR, glyph, and column parity verifier against Grok Build 1.0.104."""
+"""Cell-level RGB, SGR, glyph, and column parity verifier against Grok Build 1.0.106."""
 
 import base64
 import fcntl
@@ -33,19 +33,34 @@ GROK_REF = {
         "bg_highlight": "#363636",
         "welcome_border": "#333333",
         "prompt_border_active": "#505058",
+        "prompt_border_muted": "#323237",
         "dim": "#585858",
         "muted": "#6C6C6C",
         "accent_tool": "#787878",
         "gray_bright": "#808080",
+        "gray_bright_unfocused": "#5C5C5C",
+        "unfocused_chevron": "#414141",
+        "unfocused_placeholder": "#4E4E4E",
         "thinking_text": "#929292",
         "tool_output": "#B2B2B2",
         "accent": "#C8C8C8",
         "text": "#E1E1E1",
         "success": "#9ECE6A",
+        "error": "#F7768E",
+        "bash_mode": "#E0AF68",
         "path": "#FF9E64",
         "command": "#7AA2F7",
         "builtin": "#0DB9D7",
         "operator": "#89DDFF",
+        "md_text": "#C8C8C8",
+        "md_h1": "#1ABC9C",
+        "md_h2": "#7AA2F7",
+        "md_h3": "#9D7CD8",
+        "md_hr": "#6C6C6C",
+        "md_quote": "#C8C8C8",
+        "md_list_bullet": "#6C6C6C",
+        "diff_add_bg": "#063806",
+        "diff_del_bg": "#420E14",
     },
     "day": {
         "bg_base": "#EEEEEE",
@@ -54,19 +69,34 @@ GROK_REF = {
         "bg_highlight": "#C6C6C6",
         "welcome_border": "#CDCDCD",
         "prompt_border_active": "#A5A5AF",
+        "prompt_border_muted": "#C8C8CD",
         "dim": "#A5A5A5",
         "muted": "#767676",
         "accent_tool": "#626262",
         "gray_bright": "#888888",
+        "gray_bright_unfocused": "#AAAAAA",
+        "unfocused_chevron": "#BEBEBE",
+        "unfocused_placeholder": "#A5A5A5",
         "thinking_text": "#777777",
         "tool_output": "#444444",
         "accent": "#444444",
         "text": "#262626",
         "success": "#378E23",
+        "error": "#CD3048",
+        "bash_mode": "#A27612",
         "path": "#C3691E",
         "command": "#2F64D2",
         "builtin": "#0F87A2",
         "operator": "#5580A8",
+        "md_text": "#444444",
+        "md_h1": "#0A8E70",
+        "md_h2": "#2F64D2",
+        "md_h3": "#6C3EB2",
+        "md_hr": "#767676",
+        "md_quote": "#444444",
+        "md_list_bullet": "#767676",
+        "diff_add_bg": "#DAF2DC",
+        "diff_del_bg": "#F5DADE",
     },
 }
 
@@ -260,7 +290,7 @@ class MiniTerm:
 
 
 class PiPtySession:
-    def __init__(self, pi_bin: str, *, reasoning: bool = False, argv: tuple[str, ...] = (), prompt_template: str | None = None):
+    def __init__(self, pi_bin: str, *, reasoning: bool = False, argv: tuple[str, ...] = (), prompt_template: str | None = None, tools: str = "read,bash,codemode"):
         self.tmp = tempfile.TemporaryDirectory(prefix="grok-parity-", dir=Path("/tmp").resolve())
         self.root = Path(self.tmp.name)
         ws = self.root / "workspace"
@@ -297,7 +327,7 @@ class PiPtySession:
                 "-e", str(EXTENSION),
                 "-e", str(PROVIDER),
                 "-e", "builtin:codemode",
-                "--tools", "read,bash,codemode",
+                "--tools", tools,
                 "--model", "pty-fixture/pty-reasoning" if reasoning else "pty-fixture/pty-model",
                 "--thinking", "low" if reasoning else "off",
                 "--agent-dir", str(agent),
@@ -367,14 +397,20 @@ def assert_cells(cells, *, fg=None, bg=None, bold=None, dim=None, underline=None
             assert ("underline" in attrs) == underline, f"{label}[{idx}] {ch!r} attrs={attrs} underline!={underline}"
 
 
-def assert_topbar(term: MiniTerm, theme_name: str, *, welcome=False):
+def assert_topbar(term: MiniTerm, theme_name: str, *, welcome=False, check_usage=False):
     ref = GROK_REF[theme_name]
-    _, column, path_cells = term.find_span("/workspace", row=0)
+    assert term.line_text(0).strip() == "", term.text()
+    assert_cells(term.grid[0], bg=ref["bg_base"], label="topbar blank row 0")
+    _, column, path_cells = term.find_span("/workspace", row=1)
     assert column >= 2
-    assert term.line_text(0).strip().endswith("/workspace"), term.text()
+    row1_text = term.line_text(1).strip()
+    assert "/workspace" in row1_text, term.text()
     assert sum("/workspace" in row for row in term.lines()) == 1, term.text()
-    assert_cells(term.grid[0], bg=ref["bg_base"], label="topbar background")
+    assert_cells(term.grid[1], bg=ref["bg_base"], label="topbar background")
     assert_cells(path_cells, fg=ref["dim" if welcome else "accent"], label="topbar path")
+    if check_usage and not welcome:
+        _, _, usage_cells = term.find_span("/ 16.4k", row=1)
+        assert_cells(usage_cells, fg=ref["muted"], bg=ref["bg_base"], label="topbar usage total")
 
 
 def assert_welcome_and_slash(term: MiniTerm, theme_name: str):
@@ -408,7 +444,23 @@ def verify_tools_and_slash(pi_bin: str):
         s.wait("night welcome", lambda t: "Resume session" in t.text() and "PTY Model" in t.text())
         assert_welcome_and_slash(s.term, "night")
 
-        # Open slash menu
+        # Test welcome menu navigation -> unfocused composer + placeholder, then Esc restores focus
+        s.send(b"\x1b[B")
+        s.wait("welcome menu selected", lambda t: "Type a message…" in t.text())
+        r_comp_top = max(r for r, l in enumerate(s.term.lines()) if "╭───" in l)
+        r_comp_bot = max(r for r, l in enumerate(s.term.lines()) if "╰───" in l)
+        assert_cells(s.term.grid[r_comp_top][2:3], fg=GROK_REF["night"]["prompt_border_muted"], bg=GROK_REF["night"]["bg_base"], label="unfocused border")
+        _, _, u_chev = s.term.find_span("❯", row=r_comp_top + 1)
+        assert_cells(u_chev, fg=GROK_REF["night"]["unfocused_chevron"], bg=GROK_REF["night"]["bg_base"], label="unfocused chevron")
+        _, _, ph_cells = s.term.find_span("Type a message…", row=r_comp_top + 1)
+        assert_cells(ph_cells, fg=GROK_REF["night"]["unfocused_placeholder"], bg=GROK_REF["night"]["bg_base"], label="unfocused placeholder")
+        _, _, um_cells = s.term.find_span("PTY Model", row=r_comp_bot)
+        assert_cells(um_cells, fg=GROK_REF["night"]["gray_bright_unfocused"], bg=GROK_REF["night"]["bg_base"], label="unfocused model")
+        s.send(b"\x1b")
+        s.wait("welcome selection cleared", lambda t: "Type a message…" not in t.text())
+        assert_cells(s.term.grid[r_comp_top][2:3], fg=GROK_REF["night"]["prompt_border_active"], bg=GROK_REF["night"]["bg_base"], label="refocused border")
+
+        # Open slash menu + test filter highlight & muted ghost suffix
         s.send(b"/")
         s.wait("slash menu", lambda t: "/tree" in t.text() and "─6" not in t.text() and "╭───" in t.text())
         r_comp_top = max(r for r, l in enumerate(s.term.lines()) if "╭───" in l)
@@ -422,10 +474,46 @@ def verify_tools_and_slash(pi_bin: str):
         r_sel = next(r for r, l in enumerate(s.term.lines()) if "❯ /" in l and r < r_slash)
         _, _, sel_cells = s.term.find_span("❯ /", row=r_sel)
         assert_cells(sel_cells, fg=GROK_REF["night"]["text"], bg=GROK_REF["night"]["bg_highlight"], bold=True, label="slash selected row")
+        # Non-empty draft shows Enter:send in footer
+        r_foot, _, foot_key = s.term.find_span("Enter:send")
+        assert_cells(foot_key[:5], fg=GROK_REF["night"]["accent"], bg=GROK_REF["night"]["bg_base"], bold=True, label="draft footer key")
+        assert_cells(foot_key[5:], fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="draft footer action")
+        # Filter with "tr" -> matched "tr" blue in popup + muted ghost suffix "ee"
+        s.send(b"tr")
+        s.wait("filtered tree", lambda t: "❯ /tr" in t.text() and "ee" in t.line_text(r_slash))
+        r_sel_tr = next(r for r, l in enumerate(s.term.lines()) if "❯ /tr" in l and r < r_slash)
+        _, _, tr_cells = s.term.find_span("tr", row=r_sel_tr)
+        assert_cells(tr_cells, fg=GROK_REF["night"]["command"], bg=GROK_REF["night"]["bg_highlight"], bold=True, label="popup match blue")
+        _, _, ghost_cells = s.term.find_span("ee", row=r_slash)
+        assert_cells(ghost_cells, fg=GROK_REF["night"]["muted"], bg=GROK_REF["night"]["bg_base"], label="muted ghost suffix")
         s.send(b"\x1b")  # Escape closes slash menu
         s.wait("slash closed", lambda t: "/tree" not in t.text())
-        s.send(b"\x15")  # Ctrl+U clears /
-        s.wait("empty prompt", lambda t: "❯    /" not in t.text())
+        s.send(b"\x15")  # Ctrl+U clears /tr
+        s.wait("empty prompt", lambda t: "/tr" not in t.text())
+
+        # @ file completion popup parity
+        s.send(b"@")
+        s.wait("@ file menu", lambda t: "nested.txt" in t.text() and "sample.txt" in t.text())
+        r_file, _, file_cells = s.term.find_span("sample.txt")
+        assert_cells(file_cells, fg=GROK_REF["night"]["text"], bg=GROK_REF["night"]["bg_light"], label="@ file unselected")
+        s.send(b"\x1b")
+        s.wait("@ menu closed", lambda t: "nested.txt" not in t.text())
+        s.send(b"\x15")
+        s.wait("@ text cleared", lambda t: "@" not in t.line_text(r_slash))
+
+        # ! bash mode parity
+        s.send(b"!")
+        s.wait("! bash mode", lambda t: "Run shell command" in t.text())
+        r_comp_top = max(r for r, l in enumerate(s.term.lines()) if "╭" in l)
+        r_comp_bot = max(r for r, l in enumerate(s.term.lines()) if "╰" in l)
+        assert_cells(s.term.grid[r_comp_top][2:3], fg=GROK_REF["night"]["prompt_border_active"], bg=GROK_REF["night"]["bg_base"], label="! border active")
+        _, col_bang, bang_cells = s.term.find_span("!", row=r_comp_top + 1)
+        assert col_bang in (4, 7), f"! col={col_bang}"
+        assert_cells(bang_cells, fg=GROK_REF["night"]["bash_mode"], bg=GROK_REF["night"]["bg_base"], label="! amber")
+        _, _, run_cells = s.term.find_span("Run shell command", row=r_comp_bot)
+        assert_cells(run_cells, fg=GROK_REF["night"]["gray_bright"], bg=GROK_REF["night"]["bg_base"], label="Run shell command label")
+        s.send(b"\x15")
+        s.wait("! cleared", lambda t: "Run shell command" not in t.text())
 
         # Run full tool prompt
         s.send("PTY exercise 界中語".encode("utf-8"))
@@ -436,7 +524,7 @@ def verify_tools_and_slash(pi_bin: str):
         def check_transcript(theme_name: str):
             ref = GROK_REF[theme_name]
             bg = ref["bg_base"]
-            assert_topbar(s.term, theme_name)
+            assert_topbar(s.term, theme_name, check_usage=True)
             # User message band (2-col bg_base margin + bg_light band + accent chevron)
             r_user, c_user, u_chev = s.term.find_span("❯ PTY exercise")
             assert c_user == 5, f"user chevron col={c_user}"
@@ -462,10 +550,11 @@ def verify_tools_and_slash(pi_bin: str):
             assert_cells(q_cells[1:-1], fg=ref["success"], bg=bg, label=f"{theme_name} bash string")
             r_out, _, out_cells = s.term.find_span("pty-bash-output")
             assert_cells(out_cells, fg=ref["tool_output"], bg=ref["bg_dark"], label=f"{theme_name} bash output")
-            # Footer shortcuts
-            r_foot, _, foot_key = s.term.find_span("Enter:send")
-            assert_cells(foot_key[:5], fg=ref["accent"], bg=bg, bold=True, label=f"{theme_name} footer key")
-            assert_cells(foot_key[5:], fg=ref["muted"], bg=bg, label=f"{theme_name} footer action")
+            # Footer shortcuts (empty composer hides Enter:send)
+            assert "Enter:send" not in s.term.text(), s.term.text()
+            r_foot, _, foot_key = s.term.find_span("Ctrl+O:tools")
+            assert_cells(foot_key[:6], fg=ref["accent"], bg=bg, bold=True, label=f"{theme_name} footer key")
+            assert_cells(foot_key[6:], fg=ref["muted"], bg=bg, label=f"{theme_name} footer action")
 
         check_transcript("night")
 
@@ -552,21 +641,21 @@ def verify_sticky_prompt(pi_bin: str):
             bg = ref["bg_base"]
             band_bg = ref["bg_light"]
             assert_topbar(s.term, theme_name)
-            assert_cells(s.term.grid[1][:2], bg=bg, label=f"{theme_name} sticky top margin")
-            assert_cells(s.term.grid[1][2:98], bg=band_bg, label=f"{theme_name} sticky top padding")
-            _, col, prompt_cells = s.term.find_span(f"❯ {prompt}", row=2)
+            assert_cells(s.term.grid[2][:2], bg=bg, label=f"{theme_name} sticky top margin")
+            assert_cells(s.term.grid[2][2:98], bg=band_bg, label=f"{theme_name} sticky top padding")
+            _, col, prompt_cells = s.term.find_span(f"❯ {prompt}", row=3)
             assert col == 5, f"sticky prompt col={col}"
-            assert_cells(s.term.grid[2][:2], bg=bg, label=f"{theme_name} sticky outer margin")
-            assert_cells(s.term.grid[2][2:5], bg=band_bg, label=f"{theme_name} sticky inner padding")
+            assert_cells(s.term.grid[3][:2], bg=bg, label=f"{theme_name} sticky outer margin")
+            assert_cells(s.term.grid[3][2:5], bg=band_bg, label=f"{theme_name} sticky inner padding")
             assert_cells(prompt_cells[:1], fg=ref["accent"], bg=band_bg, label=f"{theme_name} sticky chevron")
             assert_cells(prompt_cells[2:], fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky text")
-            bottom = 3
+            bottom = 4
             if continuation is not None:
-                _, col, cells = s.term.find_span(continuation, row=3)
+                _, col, cells = s.term.find_span(continuation, row=4)
                 assert col == 7, f"sticky continuation col={col}"
                 assert_cells(cells, fg=ref["text"], bg=band_bg, label=f"{theme_name} sticky continuation")
                 if suffix is not None:
-                    _, _, cells = s.term.find_span(suffix, row=3)
+                    _, _, cells = s.term.find_span(suffix, row=4)
                     assert_cells(cells, fg=ref["muted"], bg=band_bg, label=f"{theme_name} sticky suffix")
                 bottom += 1
             assert_cells(s.term.grid[bottom][:2], bg=bg, label=f"{theme_name} sticky bottom margin")
@@ -574,8 +663,8 @@ def verify_sticky_prompt(pi_bin: str):
 
         assert_sticky_band("night", "PTY sticky one")
 
-        # SGR row 3 clicks the pinned prompt and jumps to the start of the turn.
-        s.send(b"\x1b[<0;11;3M\x1b[<0;11;3m")
+        # SGR row 4 (1-based) clicks the pinned prompt (0-based row 3) and jumps to the start of the turn.
+        s.send(b"\x1b[<0;11;4M\x1b[<0;11;4m")
         s.wait("jumped to prompt one", lambda t: "sticky-one-line-01" in t.text() and "sticky-one-line-55" not in t.text())
         assert_topbar(s.term, "night")
 
@@ -745,16 +834,71 @@ def verify_image_prompts(pi_bin: str):
         check_images()
 
 
+def verify_grok_106_transcript(pi_bin: str):
+    with PiPtySession(pi_bin, tools="read,edit,bash,codemode") as s:
+        s.wait("106 welcome", lambda t: "Resume session" in t.text())
+        s.send(b"PTY grok 106 parity\r")
+        s.wait("106 transcript settled", lambda t: "◇ ts" in t.text() and "Command exited with code 2" in t.text())
+
+        def check_106(theme_name: str):
+            ref = GROK_REF[theme_name]
+            bg = ref["bg_base"]
+            assert_topbar(s.term, theme_name, check_usage=True)
+            # Edit left rail + diff background
+            r_edit, c_edit, edit_rail = s.term.find_span("┃  ◆ Edit sample.txt")
+            assert c_edit == 2, f"edit rail col={c_edit}"
+            assert_cells(edit_rail[:1], fg=ref["success"], bg=bg, label=f"{theme_name} edit rail")
+            assert_cells(edit_rail[3:4], fg=ref["accent_tool"], bg=bg, label=f"{theme_name} edit diamond")
+            _, _, add_cells = s.term.find_span("beta-edited")
+            assert_cells(add_cells, fg=ref["tool_output"], bg=ref["diff_add_bg"], label=f"{theme_name} edit add bg")
+            _, _, del_cells = s.term.find_span("beta", row=r_edit + 3)
+            assert_cells(del_cells, fg=ref["tool_output"], bg=ref["diff_del_bg"], label=f"{theme_name} edit del bg")
+            # Bash error keeps bg_dark output and separates red exit status
+            r_exit, _, exit_cells = s.term.find_span("Command exited with code 2")
+            assert_cells(exit_cells, fg=ref["error"], bg=bg, label=f"{theme_name} bash exit status")
+            r_oops = next(r for r in range(r_edit + 1, r_exit) if "oops" in s.term.line_text(r) and "$" not in s.term.line_text(r))
+            _, _, oops_cells = s.term.find_span("oops", row=r_oops)
+            assert_cells(oops_cells, fg=ref["tool_output"], bg=ref["bg_dark"], label=f"{theme_name} bash err output")
+            # Assistant Markdown: H1/H2/H3 without ###, non-italic quote, bullet, short hr, ◇ ts code block
+            r_h1, _, h1_cells = s.term.find_span("Heading One")
+            assert_cells(h1_cells, fg=ref["md_h1"], bg=bg, bold=True, label=f"{theme_name} H1")
+            assert re.search(r"\d{1,2}:\d{2} [AP]M\s*$", s.term.line_text(r_h1)), s.term.line_text(r_h1)
+            _, _, h2_cells = s.term.find_span("Heading Two")
+            assert_cells(h2_cells, fg=ref["md_h2"], bg=bg, bold=True, label=f"{theme_name} H2")
+            r_h3, _, h3_cells = s.term.find_span("Heading Three")
+            assert "###" not in s.term.line_text(r_h3), s.term.line_text(r_h3)
+            assert_cells(h3_cells, fg=ref["md_h3"], bg=bg, bold=True, label=f"{theme_name} H3")
+            _, _, q_cells = s.term.find_span("Quote text")
+            assert all("italic" not in c[3] for c in q_cells), "blockquote body must not be italic"
+            assert_cells(q_cells, fg=ref["md_quote"], bg=bg, label=f"{theme_name} quote body")
+            _, _, b_cells = s.term.find_span("• Bullet item")
+            assert_cells(b_cells[:1], fg=ref["md_list_bullet"], bg=bg, label=f"{theme_name} bullet")
+            _, _, hr_cells = s.term.find_span("───")
+            assert_cells(hr_cells, fg=ref["md_hr"], bg=bg, label=f"{theme_name} hr")
+            assert "```" not in s.term.text(), s.term.text()
+            _, _, code_cells = s.term.find_span("const x = 1;")
+            assert_cells(code_cells, bg=ref["bg_dark"], label=f"{theme_name} code block bg")
+            _, _, lang_cells = s.term.find_span("◇ ts")
+            assert_cells(lang_cells[:1], fg=ref["dim"], bg=bg, label=f"{theme_name} code footer diamond")
+            assert_cells(lang_cells[2:], fg=ref["muted"], bg=bg, label=f"{theme_name} code footer lang")
+
+        check_106("night")
+        s.send(b"/grok-theme grokday\r")
+        s.wait("day 106 applied", lambda t: t.grid[0][0][2] == GROK_REF["day"]["bg_base"])
+        check_106("day")
+
+
 def main():
     pi_bin = os.path.abspath(shutil.which(os.environ.get("PI_BIN", "pi")) or str(PROJECT / "node_modules/.bin/pi"))
     verify_tools_and_slash(pi_bin)
+    verify_grok_106_transcript(pi_bin)
     verify_reasoning(pi_bin)
     verify_sticky_prompt(pi_bin)
     verify_prompt_templates(pi_bin)
     verify_startup_file_prompt(pi_bin)
     verify_literal_prompt(pi_bin)
     verify_image_prompts(pi_bin)
-    print("PASS grok 1.0.104 cell-level RGB/SGR/column parity for groknight and grokday and Pi user prompts")
+    print("PASS grok 1.0.106 cell-level RGB/SGR/column parity for groknight and grokday and Pi user prompts")
 
 
 if __name__ == "__main__":

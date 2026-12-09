@@ -251,7 +251,9 @@ def assert_topbar(term, screen, *, shortened=False):
     tmp_prefix = "/p/t" if Path("/tmp").resolve() == Path("/private/tmp") else "/t"
     path = f"…/{workspace}" if shortened else f"{tmp_prefix}/{term.root.name}/{workspace}"
     lines = screen.splitlines()
-    assert lines[0].strip() == path, screen
+    assert lines[0].strip() == "", screen
+    row1 = lines[1].strip()
+    assert row1.startswith(path) or (shortened and row1.startswith(workspace)), screen
     assert sum(workspace in row for row in lines) == 1, screen
 
 
@@ -319,10 +321,14 @@ def verify_welcome(term):
     term.key("C-u")
     screen = term.wait("clearing the draft stays in the session", lambda screen: empty_composer(screen, WIDE))
     assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
-    assert_footer_shortcuts(screen, WIDE, SHORTCUTS)
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS[2:])
     term.resize(60)
     screen = term.wait("60-column session composer", lambda screen: empty_composer(screen, 60))
+    assert_footer_shortcuts(screen, 60, SHORTCUTS[2:])
+    term.type("a")
+    screen = term.wait("60-column draft restores send shortcut", lambda screen: has_prompt(screen, 60, "a"))
     assert_footer_shortcuts(screen, 60, SHORTCUTS[:3])
+    term.key("C-u")
     term.resize(WIDE)
     term.wait("wide session composer after shortcut clipping", lambda screen: empty_composer(screen, WIDE))
     print("PASS welcome layout, keyboard and mouse actions, and first-character dismissal")
@@ -339,8 +345,8 @@ def verify_fixed_topbar(term):
 
     def assert_sticky(screen):
         lines = screen.splitlines()
-        assert not lines[1].rstrip("│┃ "), screen
-        assert is_sent_prompt(lines[2], stream_prompt), screen
+        assert not lines[2].rstrip("│┃ "), screen
+        assert is_sent_prompt(lines[3], stream_prompt), screen
         assert screen.count(f"❯ {stream_prompt}") == 1, screen
 
     def jump_to_bottom(screen):
@@ -376,7 +382,7 @@ def verify_fixed_topbar(term):
     screen = term.wait("narrow transcript still follows the end", lambda s: last in s and composer(s, NARROW))
     assert_topbar(term, screen, shortened=True)
     assert_sticky(screen)
-    term.click(10, 3)
+    term.click(10, 4)
     screen = term.wait("clicking the shifted sticky prompt reveals the start of the turn", lambda s: (
         first in s and last not in s
     ))
@@ -456,7 +462,7 @@ def verify(term):
 
     term.resize(NARROW)
     screen = term.wait("38-column prompt frame", lambda screen: composer(screen, NARROW))
-    assert_footer_shortcuts(screen, NARROW, SHORTCUTS[:2])
+    assert_footer_shortcuts(screen, NARROW, SHORTCUTS[2:])
     term.type("PTY exercise 界語")
     term.wait("CJK input at 38 columns", lambda screen: has_prompt(screen, NARROW, "PTY exercise 界語"))
     term.key("Left")
@@ -560,7 +566,7 @@ def verify(term):
     ))
     screen = term.wait("restored turn duration", lambda screen: "Worked for" in screen)
     assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
-    assert_footer_shortcuts(screen, WIDE, SHORTCUTS)
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS[2:])
     print("PASS /new restores welcome and /resume restores the transcript")
 
 
@@ -609,14 +615,14 @@ def verify_palette(term):
     screen = term.wait("reload completed with night palette and updated shortcut hint", lambda screen: (
         "Reloaded keybindings" in screen and "Ctrl+E:tools" in screen and night in term.screen(styled=True)
     ))
-    assert_footer_shortcuts(screen, WIDE, (*SHORTCUTS[:2], "Ctrl+E:tools", SHORTCUTS[3]))
+    assert_footer_shortcuts(screen, WIDE, ("Ctrl+E:tools", SHORTCUTS[3]))
     term.key("C-e")
     screen = term.wait("Ctrl+E expands the restored tools", lambda screen: (
         SCRIPT_DETAIL in screen and f"❯ {PROMPT}" in screen
     ))
     if "pty-read-output" not in screen:
-        assert is_sent_prompt(screen.splitlines()[2], PROMPT), screen
-        term.click(10, 3)
+        assert is_sent_prompt(screen.splitlines()[3], PROMPT), screen
+        term.click(10, 4)
         term.wait("clicking sticky prompt reveals expanded read output", lambda screen: (
             "pty-read-output" in screen and SCRIPT_DETAIL in screen
         ))
@@ -1405,10 +1411,10 @@ def verify_git_header(pi, tmux):
     workspace_name = "项目工作区"
     with terminal(pi, tmux, EXTENSION, prepare=prepare, workspace_name=workspace_name) as term:
         def location(screen):
-            return screen.splitlines()[0].strip()
+            return screen.splitlines()[1].strip()
 
         def has_location(suffix):
-            return lambda screen: location(screen).endswith(f"/{workspace_name} · {suffix}")
+            return lambda screen: location(screen).split("  ")[0].endswith(f"/{workspace_name} · {suffix}")
 
         screen = term.wait("current directory before Git branch", has_location("main"))
         assert sum(workspace_name in row for row in screen.splitlines()) == 1, screen
@@ -1427,7 +1433,7 @@ def verify_git_header(pi, tmux):
         term.wait("external branch switch with diff", has_location("测试 +2 −2"))
         term.resize(NARROW)
         term.wait("CJK workspace and branch survive a narrow viewport",
-                  lambda s: location(s) == f"…/{workspace_name} · 测试 +2 −2")
+                  lambda s: location(s).split("  ")[0] == f"…/{workspace_name} · 测试 +2 −2")
         term.resize(WIDE)
         git(term, "switch", "--quiet", "--detach")
         term.wait("detached HEAD with diff", has_location("detached +2 −2"))

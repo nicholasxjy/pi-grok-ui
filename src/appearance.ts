@@ -69,6 +69,7 @@ interface FooterState {
 	welcome(): boolean;
 	working(): boolean;
 	completing(): boolean;
+	hasDraft?(): boolean;
 	usage(): string;
 	model(): string;
 	syncPalette(): void;
@@ -83,6 +84,7 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 		mode: TUI["mode"];
 		welcome: boolean;
 		working: boolean;
+		hasDraft: boolean;
 		compact: boolean;
 		submit: string | undefined;
 		newline: string | undefined;
@@ -108,6 +110,7 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 			const mode = tui.mode;
 			const welcome = state.welcome();
 			const working = state.working();
+			const hasDraft = state.hasDraft?.() ?? true;
 			const compact = tui.terminal.rows < 14;
 			const context = mode === "regular" ? state.usage() : "";
 			const model = state.model();
@@ -124,6 +127,7 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 				cached.mode === mode &&
 				cached.welcome === welcome &&
 				cached.working === working &&
+				cached.hasDraft === hasDraft &&
 				cached.compact === compact &&
 				cached.submit === submit &&
 				cached.newline === newline &&
@@ -136,7 +140,7 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 				return lines;
 			}
 			cached = {
-				themeName, colorMode, themeColors, width, mode, welcome, working, compact,
+				themeName, colorMode, themeColors, width, mode, welcome, working, hasDraft, compact,
 				submit, newline, expand, interrupt, statuses, context, model,
 			};
 			if (mode === "regular") {
@@ -151,7 +155,11 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 				const version = theme.style("Pi  ", { fg: "text", bold: true }) + theme.fg("muted", VERSION);
 				right = right ? right + theme.style("  │  ", { fg: "muted", dim: true }) + version : version;
 			}
-			const hints = working ? [[interrupt, "cancel"], [expand, "tools"]] : [[submit, "send"], [newline, "newline"], [expand, "tools"], ["/hotkeys", "shortcuts"]];
+			const hints = working
+				? [[interrupt, "cancel"], [expand, "tools"]]
+				: hasDraft
+					? [[submit, "send"], [newline, "newline"], [expand, "tools"], ["/hotkeys", "shortcuts"]]
+					: [[expand, "tools"], ["/hotkeys", "shortcuts"]];
 			let left = "";
 			if (!welcome) {
 				const sepBar = theme.style("  │  ", { fg: "muted", dim: true });

@@ -17,6 +17,7 @@ function setup(mode: TUI["mode"], theme: Theme = testTheme) {
 	const tui = { mode, terminal, requestRender() {}, getScreenLines: () => view.screen } as unknown as TUI;
 	const header = new SessionHeader(tui, theme, {
 		location: () => location,
+		usage: () => "1.3k / 200k",
 		keys: () => keys, model: () => "Some Model", canNavigate: () => view.focused,
 		open: cmd => view.opened.push(cmd),
 	}, true);
@@ -63,17 +64,18 @@ test("fullscreen topbar shows only the directory and whole Git fields that fit",
 	assert.equal(row(100), `${location.directory} · main +2 −3`);
 	header.setWelcome(false);
 	assert.deepEqual(header.render(100), []);
-	assert.equal(row(100), `${location.directory} · main +2 −3`);
-	assert.equal(row(25), "…/界中語 · main +2 −3");
-	assert.equal(row(19), "…/界中語 · main");
+	assert.equal(row(100), `${location.directory} · main +2 −3${" ".repeat(38)}1.3k / 200k`);
+	assert.equal(row(32), "…/界中語 · main    1.3k / 200k");
+	assert.equal(row(25), "…/界中語    1.3k / 200k");
 	assert.equal(row(12), "…/界中語");
 	assert.equal(row(7), "界中語");
 	location.branch = "detached";
-	assert.equal(row(33), "…/界中語 · detached +2 −3");
+	assert.equal(row(37), "…/界中語 · detached     1.3k / 200k");
+	assert.equal(row(44), "…/界中語 · detached +2 −3    1.3k / 200k");
 	location.diff = "+9 −7";
-	assert.equal(row(33), "…/界中語 · detached +9 −7");
+	assert.equal(row(44), "…/界中語 · detached +9 −7    1.3k / 200k");
 	location.branch = "";
-	assert.equal(row(100), location.directory);
+	assert.equal(row(100), `${location.directory}${" ".repeat(51)}1.3k / 200k`);
 });
 
 test("fullscreen topbar uses the theme's diff colors for Git counts", () => {
@@ -85,7 +87,10 @@ test("fullscreen topbar uses the theme's diff colors for Git counts", () => {
 		const path = `${location.directory} · main`;
 		assert.equal(header.renderTopbar(80), `  ${theme.fg("dim", path)} ${counts}`);
 		header.setWelcome(false);
-		assert.equal(header.renderTopbar(80), `  ${theme.fg("accent", path)} ${counts}`);
+		const expectedUsage = `${theme.fg("text", "1.3k")}${theme.fg("muted", " / 200k")}`;
+		const left = `${theme.fg("accent", path)} ${counts}`;
+		const gap = " ".repeat(76 - visibleWidth(left) - visibleWidth(expectedUsage));
+		assert.equal(header.renderTopbar(80), `  ${left}${gap}${expectedUsage}`);
 	}
 });
 
@@ -99,13 +104,13 @@ test("topbar preserves unrestricted host output and detaches from nested layouts
 	tui.setLayoutRoot(host);
 	const topbar = installTopbar(tui, header);
 	const lines = () => tui.render(80).map(line => stripTerminalSequences(line).trim());
-	assert.deepEqual(lines(), ["~/资料/界中語 · main", "host output"]);
+	assert.deepEqual(lines(), ["", "~/资料/界中語 · main", "host output"]);
 
 	const outer = new VStack([tui.root]);
 	tui.setLayoutRoot(outer);
 	topbar.sync();
 	assert.equal(tui.root, outer);
-	assert.deepEqual(lines(), ["~/资料/界中語 · main", "host output"]);
+	assert.deepEqual(lines(), ["", "~/资料/界中語 · main", "host output"]);
 
 	topbar.dispose();
 	assert.equal(tui.root, outer);
@@ -219,6 +224,7 @@ test("SessionHeader and footer refresh when live theme Proxy changes colorMode a
 		welcome: () => false,
 		working: () => false,
 		completing: () => false,
+		hasDraft: () => true,
 		usage: () => "1k / 100k",
 		model: () => "m · p",
 		syncPalette() {},
@@ -227,4 +233,21 @@ test("SessionHeader and footer refresh when live theme Proxy changes colorMode a
 	current = grokTheme({ appearance: "dark", getColorMode: () => "256color" });
 	const f256 = f.render(100);
 	assert.notDeepEqual(f256, fTrue);
+
+	let hasDraft = false;
+	const dynamicFooter = footer(tui, current, footerData, {
+		keys: () => ({ getKeys: (id: string) => [id === "tui.input.submit" ? "enter" : id === "tui.input.newLine" ? "shift+enter" : "ctrl+o"] } as unknown as KeybindingsManager),
+		welcome: () => false,
+		working: () => false,
+		completing: () => false,
+		hasDraft: () => hasDraft,
+		usage: () => "",
+		model: () => "m · p",
+		syncPalette() {},
+	});
+	const emptyRow = stripTerminalSequences(dynamicFooter.render(100).join(" "));
+	assert.ok(!emptyRow.includes("send") && !emptyRow.includes("newline") && emptyRow.includes("Ctrl+O:tools"));
+	hasDraft = true;
+	const draftRow = stripTerminalSequences(dynamicFooter.render(100).join(" "));
+	assert.ok(draftRow.includes("Enter:send") && draftRow.includes("Shift+Enter:newline"));
 });

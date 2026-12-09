@@ -58,7 +58,11 @@ test("grokExtra and canvasBgAnsi stay strictly scoped to Grok themes", () => {
 	const unnamed = new Theme(night.colors, night.colors, "truecolor");
 
 	assert.equal(grokExtra(nightTheme)?.bgBase, "#141414");
+	assert.equal(grokExtra(nightTheme)?.unfocusedPlaceholder, "#4E4E4E");
 	assert.equal(grokExtra(dayTheme)?.bgBase, "#EEEEEE");
+	assert.equal(grokExtra(dayTheme)?.unfocusedPlaceholder, "#A5A5A5");
+	assert.equal("dimSuccess" in grokExtra(nightTheme)!, false);
+	assert.equal("dimError" in grokExtra(nightTheme)!, false);
 	assert.equal(canvasBgAnsi(nightTheme), "\x1b[48;2;20;20;20m");
 	assert.equal(canvasBgAnsi(dayTheme), "\x1b[48;2;238;238;238m");
 

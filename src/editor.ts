@@ -17,8 +17,60 @@ const BOTTOM_BORDER = "\x1b_pi-grok:bottom\x07";
 
 type Row = { text: string; nativeRow?: number };
 
+type PopupKind = "command" | "file" | "arg";
+type PopupState = { items: readonly AutocompleteItem[]; kind: PopupKind; query: string };
+
 function commandLabel(label: string): string {
 	return label.startsWith("/") ? label : `/${label}`;
+}
+
+function findMatchedRanges(label: string, query: string, minStart: number): Array<[number, number]> | undefined {
+	if (!query || minStart >= label.length) return undefined;
+	const hay = label.slice(minStart).toLowerCase();
+	const needle = query.toLowerCase();
+	const subIdx = hay.indexOf(needle);
+	if (subIdx >= 0) return [[minStart + subIdx, minStart + subIdx + needle.length]];
+	const ranges: Array<[number, number]> = [];
+	let pos = 0;
+	for (let i = 0; i < needle.length; i++) {
+		const idx = hay.indexOf(needle[i], pos);
+		if (idx < 0) return undefined;
+		const abs = minStart + idx;
+		const last = ranges.at(-1);
+		if (last && last[1] === abs) last[1] = abs + 1;
+		else ranges.push([abs, abs + 1]);
+		pos = idx + 1;
+	}
+	return ranges.length ? ranges : undefined;
+}
+
+function styleMatchedLabel(
+	prefix: string,
+	label: string,
+	query: string,
+	minStart: number,
+	theme: Theme,
+	matchFg: string,
+	rowBg: "selectedBg" | "userMessageBg" | undefined,
+	selected: boolean,
+): string {
+	const prefixStyled = theme.style(prefix, { fg: "text", bg: rowBg, bold: selected });
+	const ranges = findMatchedRanges(label, query, minStart);
+	if (!ranges) return prefixStyled + theme.style(label, { fg: "text", bg: rowBg, bold: selected });
+	const bgAnsi = rowBg ? theme.getBgAnsi(rowBg) : "";
+	const baseFg = theme.getFgAnsi("text");
+	const boldOn = selected ? "\x1b[1m" : "";
+	const boldOff = selected ? "\x1b[22m" : "";
+	const bgOff = bgAnsi ? "\x1b[49m" : "";
+	let out = prefixStyled;
+	let cursor = 0;
+	for (const [start, end] of ranges) {
+		if (start > cursor) out += `${bgAnsi}${baseFg}${boldOn}${label.slice(cursor, start)}`;
+		out += `${bgAnsi}${matchFg}${boldOn}${label.slice(start, end)}`;
+		cursor = end;
+	}
+	if (cursor < label.length) out += `${bgAnsi}${baseFg}${boldOn}${label.slice(cursor)}`;
+	return `${out}${boldOff}\x1b[39m${bgOff}`;
 }
 
 function commandMenuHint(keys: KeybindingsManager): string {
@@ -38,17 +90,20 @@ export class GrokEditor extends CustomEditor {
 	private readonly modelStatus: () => string;
 	private readonly handleWelcomeInput?: (data: string) => boolean;
 	private readonly onDraftInput?: (editor: GrokEditor) => void;
+	private readonly isWelcomeSelected?: () => boolean;
+	private readonly clearWelcomeSelection?: () => void;
 	private readonly hostKeys: KeybindingsManager;
 	private thinkingSince?: number;
 	private indicator?: Parameters<CustomEditor["setWorkingStatusIndicator"]>[0];
 	private readonly nativeScroll: { text?: string };
 	private readonly defaultAutocompleteLimit = this.getAutocompleteMaxVisible();
 	private nativeAutocompleteLimit = this.defaultAutocompleteLimit;
-	private commandItems: readonly AutocompleteItem[] | undefined;
+	private popupState: PopupState | undefined;
 	private bottomBorder = "";
 	private hasHiddenLinesBelow = false;
 	private rows: Row[] = [];
 	private framed = false;
+	private bashPrompt = false;
 	private textColumn = 0;
 	private nativeWidth = 0;
 	private frameTopRow = 0;
@@ -57,6 +112,7 @@ export class GrokEditor extends CustomEditor {
 		tui: TUI, editorTheme: EditorTheme, keybindings: KeybindingsManager,
 		activeTheme: () => Theme, modelStatus: () => string,
 		handleWelcomeInput?: (data: string) => boolean, onDraftInput?: (editor: GrokEditor) => void,
+		isWelcomeSelected?: () => boolean, clearWelcomeSelection?: () => void,
 	) {
 		const nativeScroll: { text?: string } = {};
 		super(tui, {
@@ -73,6 +129,8 @@ export class GrokEditor extends CustomEditor {
 		this.modelStatus = modelStatus;
 		this.handleWelcomeInput = handleWelcomeInput;
 		this.onDraftInput = onDraftInput;
+		this.isWelcomeSelected = isWelcomeSelected;
+		this.clearWelcomeSelection = clearWelcomeSelection;
 		this.hostKeys = keybindings;
 		this.nativeScroll = nativeScroll;
 	}
@@ -89,6 +147,7 @@ export class GrokEditor extends CustomEditor {
 
 	override handleInput(data: string): void {
 		if (!this.isShowingAutocomplete() && this.handleWelcomeInput?.(data)) return;
+		if (this.isWelcomeSelected?.()) this.clearWelcomeSelection?.();
 		super.handleInput(data);
 		this.onDraftInput?.(this);
 	}
@@ -109,7 +168,7 @@ export class GrokEditor extends CustomEditor {
 	}
 
 	override setAutocompleteProvider(provider: AutocompleteProvider): void {
-		this.commandItems = undefined;
+		this.popupState = undefined;
 		super.setAutocompleteProvider({
 			triggerCharacters: provider.triggerCharacters,
 			shouldTriggerFileCompletion: (...args) => provider.shouldTriggerFileCompletion?.(...args) ?? true,
@@ -122,19 +181,26 @@ export class GrokEditor extends CustomEditor {
 				if (options.signal.aborted || cursor.line !== line || cursor.col !== col || draft !== this.getText()) {
 					return suggestions;
 				}
-				const commandMenu = !options.force && line === 0 &&
-					beforeCursor.startsWith("/") && !beforeCursor.includes(" ") && suggestions?.prefix === beforeCursor;
-				this.commandItems = commandMenu ? suggestions.items : undefined;
-				const commandLimit = this.nativeAutocompleteLimit === this.defaultAutocompleteLimit
-					? COMMAND_MENU_LIMIT : Math.min(this.nativeAutocompleteLimit, COMMAND_MENU_LIMIT);
-				super.setAutocompleteMaxVisible(commandMenu ? commandLimit : this.nativeAutocompleteLimit);
+				if (suggestions?.items?.length) {
+					const isCommand = !options.force && line === 0 &&
+						beforeCursor.startsWith("/") && !beforeCursor.includes(" ") && suggestions.prefix === beforeCursor;
+					const kind: PopupKind = isCommand ? "command" : suggestions.prefix.startsWith("@") ? "file" : "arg";
+					const query = kind === "command" || kind === "file" ? suggestions.prefix.slice(1) : suggestions.prefix;
+					this.popupState = { items: suggestions.items, kind, query };
+					const commandLimit = this.nativeAutocompleteLimit === this.defaultAutocompleteLimit
+						? COMMAND_MENU_LIMIT : Math.min(this.nativeAutocompleteLimit, COMMAND_MENU_LIMIT);
+					super.setAutocompleteMaxVisible(commandLimit);
+				} else {
+					this.popupState = undefined;
+					super.setAutocompleteMaxVisible(this.nativeAutocompleteLimit);
+				}
 				return suggestions;
 			},
 		});
 	}
 
 	isShowingCommandMenu(): boolean {
-		return this.isShowingAutocomplete() && Boolean(this.commandItems?.length);
+		return this.isShowingAutocomplete() && Boolean(this.popupState?.items.length);
 	}
 
 	protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
@@ -148,9 +214,11 @@ export class GrokEditor extends CustomEditor {
 		const padding = this.getPaddingX();
 		const minEditorWidth = 4 + (padding ? 2 * padding : 1);
 		this.framed = this.tui.mode === "fullscreen" && width >= Math.max(MIN_FRAME_WIDTH, FRAME_CHROME + minEditorWidth);
+		const trimmed = this.getText().trimStart();
+		this.bashPrompt = this.framed && trimmed.startsWith("!");
 		const regularInset = width >= minEditorWidth + 2 ? 2 : 0;
-		this.textColumn = this.framed ? FRAME_TEXT_COLUMN : regularInset;
-		this.nativeWidth = width - (this.framed ? FRAME_CHROME : this.textColumn);
+		this.textColumn = this.framed ? (this.bashPrompt ? 4 : FRAME_TEXT_COLUMN) : regularInset;
+		this.nativeWidth = width - (this.framed ? this.textColumn + 1 + FRAME_MARGIN.length : this.textColumn);
 		this.frameTopRow = 0;
 		if (this.nativeWidth >= minEditorWidth) {
 			this.rows = this.renderEditor(width);
@@ -173,8 +241,16 @@ export class GrokEditor extends CustomEditor {
 		this.nativeScroll.text = undefined;
 		const theme = this.activeTheme();
 		const extra = grokExtra(theme);
+		const composerFocused = this.focused && !(this.isWelcomeSelected?.() ?? false);
+		const trimmedDraft = this.getText().trimStart();
+		const isBash = this.bashPrompt && trimmedDraft.startsWith("!");
+		const isNoContextBash = isBash && trimmedDraft.startsWith("!!");
 		const savedBorder = this.borderColor;
-		const frameBorder = this.framed && !this.focused ? (s: string) => theme.fg("borderMuted", s) : savedBorder;
+		const frameBorder = this.framed && !composerFocused
+			? (s: string) => theme.fg("borderMuted", s)
+			: this.framed && isBash && extra
+				? (s: string) => theme.fg("borderAccent", s)
+				: savedBorder;
 		let native: string[];
 		this.borderColor = frameBorder;
 		try {
@@ -185,21 +261,33 @@ export class GrokEditor extends CustomEditor {
 		const bottom = native.indexOf(BOTTOM_BORDER, 1);
 		const topBorder = { text: native[0], nativeRow: 0 };
 		const bottomBorder = { text: this.bottomBorder, nativeRow: bottom };
-		const chevron = this.focused
+		const chevron = composerFocused
 			? theme.fg("accent", "❯")
 			: fgSlot(theme, extra?.unfocusedChevron, "dim", "❯");
-		const prompt = this.textColumn ? `${chevron} ` : "";
+		const prompt = this.textColumn && !isBash ? `${chevron} ` : "";
 		const left = this.framed ? `${FRAME_MARGIN}${frameBorder("│")} ` : "";
 		const right = this.framed ? `${frameBorder("│")}${FRAME_MARGIN}` : "";
 		const menu = native.slice(bottom + 1).map((text, index) => ({ text, nativeRow: bottom + 1 + index }));
-		const commands = width >= MIN_FRAME_WIDTH && this.commandItems?.length && menu.length
-			? this.renderCommandMenu(menu, this.commandItems, width)
+		const popup = this.isShowingAutocomplete() ? this.popupState : undefined;
+		const commands = width >= MIN_FRAME_WIDTH && popup?.items.length && menu.length
+			? this.renderCommandMenu(menu, popup.items, width, popup.kind, popup.query)
 			: undefined;
-		const ghost = this.commandSuffix(commands?.selectedItem);
+		const ghost = popup?.kind === "command" ? this.commandSuffix(commands?.selectedItem, composerFocused) : "";
 		const slashColor = this.framed ? fgAnsiFor(theme, extra?.command, "customMessageLabel") : "";
+		const bashColor = isBash ? theme.getFgAnsi(isNoContextBash ? "dim" : "bashMode") : "";
+		const showPlaceholder = this.framed && !composerFocused && !this.getText();
 		const lines = native.slice(1, bottom).map((line, index) => {
+			if (index === 0 && showPlaceholder) {
+				const pad = this.getPaddingX();
+				const room = Math.max(0, this.nativeWidth - pad);
+				const ph = truncateToWidth("Type a message…", room, "…");
+				const styledPh = fgSlot(theme, extra?.unfocusedPlaceholder, "dim", ph);
+				const body = " ".repeat(pad) + styledPh + " ".repeat(Math.max(0, room - visibleWidth(ph)));
+				return { text: left + prompt + body + right, nativeRow: index + 1 };
+			}
 			let body = this.withCommandSuffix(line, ghost);
-			if (index === 0 && slashColor) body = this.highlightSlashCommand(body, slashColor);
+			if (index === 0 && isBash && bashColor) body = this.highlightLeadingToken(body, bashColor, /^(\s*)(!+)/);
+			else if (index === 0 && slashColor) body = this.highlightSlashCommand(body, slashColor);
 			return {
 				text: left + (index === 0 ? prompt : " ".repeat(prompt ? 2 : 0)) + body + right,
 				nativeRow: index + 1,
@@ -218,26 +306,30 @@ export class GrokEditor extends CustomEditor {
 			...row, text: " ".repeat(FRAME_TEXT_COLUMN) + row.text + " ".repeat(1 + FRAME_MARGIN.length),
 		}));
 		this.frameTopRow = displayedMenu.length;
+		const cornerCap = isBash ? "─" : "───";
 		return [
 			...displayedMenu,
-			{ ...topBorder, text: `${FRAME_MARGIN}${frameBorder("╭───")}${topBorder.text}${frameBorder("╮")}${FRAME_MARGIN}` },
+			{ ...topBorder, text: `${FRAME_MARGIN}${frameBorder(`╭${cornerCap}`)}${topBorder.text}${frameBorder("╮")}${FRAME_MARGIN}` },
 			...lines,
-			{ ...bottomBorder, text: `${FRAME_MARGIN}${frameBorder("╰───")}${this.renderModelBorder(frameBorder)}${frameBorder("╯")}${FRAME_MARGIN}` },
+			{
+				...bottomBorder,
+				text: `${FRAME_MARGIN}${frameBorder(`╰${cornerCap}`)}${this.renderModelBorder(frameBorder, composerFocused, isBash ? (isNoContextBash ? "Run shell command (no context)" : "Run shell command") : undefined)}${frameBorder("╯")}${FRAME_MARGIN}`,
+			},
 		];
 	}
 
-	private renderModelBorder(frameBorder: (text: string) => string): string {
+	private renderModelBorder(frameBorder: (text: string) => string, composerFocused: boolean, overrideLabel?: string): string {
 		if (this.hasHiddenLinesBelow) return this.bottomBorder;
-		const label = truncateToWidth(this.modelStatus(), this.nativeWidth - 3, "…");
+		const label = truncateToWidth(overrideLabel ?? this.modelStatus(), this.nativeWidth - 3, "…");
 		if (!label) return this.bottomBorder;
 		const theme = this.activeTheme();
 		const extra = grokExtra(theme);
 		const fill = "─".repeat(this.nativeWidth - visibleWidth(label) - 3);
-		const colorize = this.focused
+		const colorize = composerFocused
 			? (s: string) => fgSlot(theme, extra?.grayBright, "muted", s)
 			: (s: string) => fgSlot(theme, extra?.grayBrightUnfocused, "dim", s);
 		const sep = " · ";
-		const sepAt = label.indexOf(sep);
+		const sepAt = overrideLabel ? -1 : label.indexOf(sep);
 		const styledLabel = sepAt < 0
 			? colorize(label)
 			: colorize(label.slice(0, sepAt)) + theme.fg("dim", sep) + colorize(label.slice(sepAt + sep.length));
@@ -245,8 +337,12 @@ export class GrokEditor extends CustomEditor {
 	}
 
 	private highlightSlashCommand(line: string, fgAnsi: string): string {
+		return this.highlightLeadingToken(line, fgAnsi, /^(\s*)(\/\S*)/);
+	}
+
+	private highlightLeadingToken(line: string, fgAnsi: string, pattern: RegExp): string {
 		const draft = this.getLines()[0] ?? "";
-		const match = /^(\s*)(\/\S*)/.exec(draft);
+		const match = pattern.exec(draft);
 		if (!match) return line;
 		const leadSpaces = visibleWidth(match[1]);
 		const tokenWidth = visibleWidth(match[2]);
@@ -325,8 +421,8 @@ export class GrokEditor extends CustomEditor {
 		return line.slice(0, startIdx) + fgAnsi + line.slice(startIdx, endIdx) + "\x1b[39m" + line.slice(endIdx);
 	}
 
-	private commandSuffix(item: AutocompleteItem | undefined): string {
-		if (!item || !this.focused) return "";
+	private commandSuffix(item: AutocompleteItem | undefined, composerFocused: boolean): string {
+		if (!item || !composerFocused) return "";
 		const [draft, nextLine] = this.getLines();
 		const cursor = this.getCursor();
 		if (!draft || nextLine !== undefined || cursor.col !== draft.length) return "";
@@ -348,10 +444,10 @@ export class GrokEditor extends CustomEditor {
 		if (!first || !visibleWidth(first)) return line;
 		// Keep the native cursor cell and only change the text painted inside it.
 		const hint = cursorAtEnd.replace(" ", () => first) + ghost.slice(first.length);
-		return line.slice(0, offset) + CURSOR_MARKER + this.activeTheme().fg("dim", hint) + " ".repeat(Math.max(0, remaining - visibleWidth(ghost)));
+		return line.slice(0, offset) + CURSOR_MARKER + this.activeTheme().fg("muted", hint) + " ".repeat(Math.max(0, remaining - visibleWidth(ghost)));
 	}
 
-	private renderCommandMenu(menu: Row[], items: readonly AutocompleteItem[], width: number): {
+	private renderCommandMenu(menu: Row[], items: readonly AutocompleteItem[], width: number, kind: PopupKind = "command", query = ""): {
 		rows: Row[];
 		selectedItem?: AutocompleteItem;
 	} {
@@ -386,6 +482,7 @@ export class GrokEditor extends CustomEditor {
 		const innerPadRight = this.framed ? 1 : 0;
 		const innerWidth = Math.max(1, rowWidth - outerIndent - innerPadRight);
 		const room = Math.max(1, innerWidth - 2);
+		const formatLabel = (raw: string) => (kind === "command" ? commandLabel(singleLine(raw)) : singleLine(raw));
 		let widest = 0;
 		for (let i = 0; i < items.length; i++) {
 			const raw = items[i].label || items[i].value;
@@ -396,7 +493,7 @@ export class GrokEditor extends CustomEditor {
 					if (c < 0x20 || c > 0x7e) { ascii = false; break; }
 				}
 			}
-			const w = ascii ? raw.length + (raw.charCodeAt(0) === 47 ? 0 : 1) : visibleWidth(commandLabel(singleLine(raw)));
+			const w = ascii ? raw.length + (kind === "command" && raw.charCodeAt(0) !== 47 ? 1 : 0) : visibleWidth(formatLabel(raw));
 			if (w > widest) widest = w;
 		}
 		const descriptionStart = Math.min(room - 10, 32, Math.max(12, widest + 2));
@@ -413,13 +510,15 @@ export class GrokEditor extends CustomEditor {
 		const hasTrackBg = theme.getBgAnsi("toolPendingBg") !== "\x1b[49m";
 		const thumbColor = theme.colors.scrollbarThumb;
 		const thumbAnsi = thumbColor ? `${backgroundAnsi(thumbColor, theme.getColorMode())} \x1b[49m` : theme.style(" ", { fg: "scrollbarThumb", inverse: true });
+		const matchFg = fgAnsiFor(theme, extra?.command, "customMessageLabel");
 
 		const rows = [
 			topRule(),
 			...candidates.map((row, index) => {
 				const item = firstIndex === undefined ? undefined : items[firstIndex + index];
-				const name = commandLabel(singleLine(item ? item.label || item.value : nativeText[index].slice(2)));
-				const description = item?.description ? singleLine(item.description) : "";
+				const name = formatLabel(item ? item.label || item.value : nativeText[index].slice(2));
+				const rawDesc = item?.description ? singleLine(item.description) : "";
+				const description = kind === "file" && (rawDesc === name || rawDesc === singleLine(item?.value ?? "")) ? "" : rawDesc;
 				const selected = index === selectedRow;
 				const rowBg = selected ? selBg : panelBg;
 				const prefix = selected ? "❯ " : "  ";
@@ -431,7 +530,7 @@ export class GrokEditor extends CustomEditor {
 				} else {
 					cmdPart = truncateToWidth(name, room, "…");
 				}
-				const styledCmd = theme.style(prefix + cmdPart, { fg: "text", bg: rowBg, bold: selected });
+				const styledCmd = styleMatchedLabel(prefix, cmdPart, query, kind === "command" && cmdPart.startsWith("/") ? 1 : 0, theme, matchFg, rowBg, selected);
 				const styledDesc = descPart ? theme.style(descPart, { fg: "muted", bg: rowBg }) : "";
 				const usedWidth = visibleWidth(prefix + cmdPart + descPart);
 				const tail = " ".repeat(Math.max(0, innerWidth - usedWidth));
