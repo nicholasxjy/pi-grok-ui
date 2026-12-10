@@ -66,9 +66,6 @@ function assertDefaultBackground(lines: readonly string[], label = "transcript r
 	for (const line of lines) assert.ok(styledRuns(line).every(({ bg }) => !bg), label);
 }
 
-// Check the rest of a live row independently of the animated rail cell.
-const withoutRailBackground = (line: string) => line.replace(/[┃│]/, "\x1b[49m$&");
-
 function assertPanel(
 	lines: readonly string[],
 	width: number,
@@ -164,7 +161,8 @@ test("tool loading follows the rendered rows across call and result, then stops 
 	const live = [...call.render(80), ...result.render(80)];
 	assert.deepEqual(visible(live), [gutter + "◆ Running echo ready", gutter + "$ echo ready", gap, gutter + "one", gutter + "two"]);
 	assertStyle(live[0], "◆", { fg: "\x1b[38;2;187;154;247m" });
-	assertStyle(live[0], "┃", { fg: "\x1b[38;2;187;154;247m" });
+	assertStyle(live[0], "┃", { fg: "\x1b[38;2;187;154;247m", bg: "" });
+	for (const row of live) assert.equal(stylesAt(row, "┃")[0].bg, "");
 	// At the next row's peak the entire pattern has moved up one row.
 	now = 2 * 23;
 	const next = [...call.render(80), ...result.render(80)];
@@ -201,7 +199,8 @@ test("pending and executing file calls show a loading rail and panel in both mod
 			assert.deepEqual(visible([first]), visible([second]));
 			assertStyle(first, glyph, { fg: testTheme.getFgAnsi("syntaxKeyword"), bg: testTheme.getBgAnsi("toolPendingBg") });
 			assertStyle(second, "Read", { bg: testTheme.getBgAnsi("toolPendingBg") });
-			assert.notEqual(stylesAt(first, rail)[0].bg, stylesAt(second, rail)[0].bg);
+			assert.equal(stylesAt(first, rail)[0].bg, "");
+			assert.equal(stylesAt(second, rail)[0].bg, "");
 			assert.notEqual(stylesAt(first, rail)[0].fg, stylesAt(second, rail)[0].fg);
 			const settled = view.call(args, testTheme, { ...ctx, isPartial: false, lastComponent: component });
 			assertDefaultBackground(settled.render(60));
@@ -513,7 +512,7 @@ test("Codemode surfaces live child states and keeps error details and script out
 	assertStyle(writeRow, "Write", { fg: testTheme.getFgAnsi("error"), bold: true });
 	assert.doesNotMatch(plain(partialRows), /\{"path"/);
 	assert.doesNotMatch(plain(partialRows), /child failed|script output/);
-	assertDefaultBackground(partialRows.map(withoutRailBackground));
+	assertDefaultBackground(partialRows);
 	const final = code.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true, lastComponent: partial }));
 	const output = final.render(80).filter((line) => /child failed|script output/.test(plain([line])));
 	assert.deepEqual(visible(output), [`${gutter}child failed`, `${gutter}script output`]);
@@ -945,9 +944,9 @@ test("shell previews keep head-2/tail-3 lines and render failures with output pa
 	assert.match(plain(progress.render(70)), /Progress at 98%/);
 	const [runningGap, head1, head2, hint, tail1, tail2, tail3] = progress.render(70);
 	assert.equal(visible([runningGap])[0], gap);
-	assertPanel([head1, head2, tail1, tail2, tail3].map(withoutRailBackground), 70, neutral);
+	assertPanel([head1, head2, tail1, tail2, tail3], 70, neutral);
 	assert.match(plain([hint]), /… more · ctrl\+o/);
-	assertDefaultBackground([runningGap, hint].map(withoutRailBackground));
+	assertDefaultBackground([runningGap, hint]);
 	assert.ok(new Set(progress.render(70).map(line => stylesAt(line, "┃")[0].fg)).size > 1, "adjacent rows sample different phases");
 });
 
@@ -1109,7 +1108,7 @@ test("an expanded live Codemode call is bounded and reveals earlier calls upon c
 	const live = code.result(result, { expanded: true, isPartial: true }, testTheme, context({ expanded: true, isPartial: true }));
 	assert.equal(live.render(80).length, 22);
 	assert.equal(visible(live.render(80))[0], gap);
-	assertDefaultBackground(live.render(80).map(withoutRailBackground));
+	assertDefaultBackground(live.render(80));
 	assert.match(plain(live.render(80)), /280 earlier calls · shown on completion/);
 	assert.match(plain(live.render(80)), /child-299/);
 	const final = code.result(result, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, lastComponent: live }));

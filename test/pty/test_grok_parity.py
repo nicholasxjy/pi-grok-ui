@@ -1158,7 +1158,7 @@ def verify_shell_wave(pi_bin: str, theme_name: str, mode: str = "fullscreen"):
                     rows = shell_wave_rows(term, command, marker)
                     assert rows.start == row, term.text()
                     colors = shell_wave_colors(term, rows)
-                    rail_backgrounds.add(term.grid[row][2][2])
+                    rail_backgrounds.update(term.grid[r][2][2] for r in rows)
                 else:
                     _, column, rail = term.find_span("│ ◆", row=row)
                     assert column == output_pad, f"{label} running rail col={column}, expected {output_pad}"
@@ -1184,8 +1184,10 @@ def verify_shell_wave(pi_bin: str, theme_name: str, mode: str = "fullscreen"):
                 else:
                     colors = {frame[0] for _, frame in samples}
                     assert len(colors) >= 3, f"Regular shell rail foreground does not animate: {colors}"
-                rgb_backgrounds = {color for color in rail_backgrounds if color and re.fullmatch(r"#[0-9A-F]{6}", color)}
-                assert len(rgb_backgrounds) >= 2, f"Shell title rail background does not animate in RGB: {rail_backgrounds}"
+                expected_rail_bg = bg if fullscreen else None
+                assert rail_backgrounds == {expected_rail_bg}, (
+                    f"Shell rail background should stay {expected_rail_bg!r}, got {rail_backgrounds}"
+                )
             except AssertionError as error:
                 raise AssertionError(f"{label}: {error}") from error
             finally:

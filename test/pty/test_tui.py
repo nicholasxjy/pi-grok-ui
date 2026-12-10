@@ -904,7 +904,7 @@ def assert_backgrounds(styled, expected_colors):
         assert set(backgrounds[start:start + len(marker)]) == {expected}, (marker, expected, styled)
 
 
-def assert_tool_background(styled, marker, palette, width, *, railed=True, loading=False):
+def assert_tool_background(styled, marker, palette, width, *, railed=True):
     text, backgrounds = terminal_backgrounds(styled)
     start = text.index(marker)
     row_start = text.rfind("\n", 0, start) + 1
@@ -916,9 +916,6 @@ def assert_tool_background(styled, marker, palette, width, *, railed=True, loadi
     fill = theme_color(palette, "toolPendingBg", background=True)
     canvas = theme_canvas_bg(palette)
     expected = [canvas] * prefix.end() + [fill] * (width - prefix.end() - end_margin) + [canvas] * end_margin
-    if loading:
-        rail = row.index("┃")
-        expected[rail] = backgrounds[row_start + rail]
     assert backgrounds[row_start:row_end] == expected, (marker, row, styled)
 
 
@@ -1612,7 +1609,7 @@ def render_hooks_scenario(term, checks, *, probe):
             rf"(?m)^  ┃  ◆ {title}.*\n(?:^  ┃ *\n)?^  ┃  {partial}", screen,
         )), screen)
         try:
-            assert_tool_background(styled, partial, "night", WIDE, loading=True)
+            assert_tool_background(styled, partial, "night", WIDE)
         except (AssertionError, ValueError):
             record("custom body uses the fullscreen tool panel background", False, styled)
         else:

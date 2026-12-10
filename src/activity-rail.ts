@@ -1,5 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { backgroundAnsi, foregroundAnsi, mixColors, parseColor } from "@earendil-works/pi-tui";
+import { foregroundAnsi, mixColors, parseColor } from "@earendil-works/pi-tui";
 import { grokExtra } from "./palette.ts";
 
 export const THINKING_RAIL = "#585858";
@@ -14,7 +14,7 @@ export function toolActivityColor(theme: Theme) {
 	return grokExtra(theme) ? "syntaxKeyword" : "accent";
 }
 
-export function activityPalette(theme: Theme, kind: "thinking" | "tool" | "toolTrack"): readonly string[] {
+export function activityPalette(theme: Theme, kind: "thinking" | "tool"): readonly string[] {
 	const colors = theme.colors;
 	const mode = theme.getColorMode();
 	const key = `${theme.name ?? ""}:${mode}:${kind}`;
@@ -24,12 +24,10 @@ export function activityPalette(theme: Theme, kind: "thinking" | "tool" | "toolT
 	const extra = grokExtra(theme);
 	const base = extra ? parseColor(extra.bgBase) : colors.customMessageBg;
 	const peak = kind === "thinking" ? (extra ? parseColor(THINKING_RAIL) : colors.dim)
-		: kind === "toolTrack" ? (extra ? parseColor(extra.bgHighlight) : colors.toolPendingBg)
 		: colors[toolActivityColor(theme)];
-	const ansi = kind === "toolTrack" ? backgroundAnsi : foregroundAnsi;
 	const palette = Array.from({ length: 32 }, (_, step) => {
 		const amount = (1 + Math.cos(step * Math.PI / 16)) / 2;
-		return ansi(mixColors(base, peak, amount, "srgb"), mode);
+		return foregroundAnsi(mixColors(base, peak, amount, "srgb"), mode);
 	});
 	if (!byMode) {
 		byMode = new Map();
@@ -50,7 +48,6 @@ export class ToolRailAnimation {
 		if (!source.length) return source;
 		if (source === this.source && phase === this.phase) return this.rows;
 		const palette = activityPalette(theme, "tool");
-		const track = activityPalette(theme, "toolTrack");
 		const pendingBg = theme.getBgAnsi("toolPendingBg");
 		this.rows = source.map((line, index) => {
 			const rail = line[col];
@@ -62,8 +59,7 @@ export class ToolRailAnimation {
 				if (line.startsWith(pendingBg, diamond)) diamond += pendingBg.length;
 				if (line[diamond] === "◆" || line[diamond] === "◇") end = diamond + 1;
 			}
-			return line.slice(0, col) + palette[step] + track[step] + rail + "\x1b[49m" +
-				line.slice(col + 1, end) + "\x1b[39m" + line.slice(end);
+			return line.slice(0, col) + palette[step] + line.slice(col, end) + "\x1b[39m" + line.slice(end);
 		});
 		this.source = source;
 		this.phase = phase;
