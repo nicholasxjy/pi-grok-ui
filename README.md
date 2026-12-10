@@ -29,7 +29,7 @@ Merge the fields you want into `~/.pi/agent/settings.json` (user) or `.pi/settin
 
 | Pi setting | Values and effect |
 | --- | --- |
-| `theme` | `grok-ui-day`, `grok-ui-night`, or another Pi theme. Leave unset to match the terminal's light or dark appearance at startup. |
+| `theme` | `grok-ui-day`, `grok-ui-night`, `system`, or another Pi theme. Leave unset to match the terminal's light or dark appearance at startup. |
 | `tuiMode` | `fullscreen` (default) or `regular`. For one launch, use `pi --tui-mode regular`. |
 | `quietStartup` | `false` (default) shows loaded resources below the welcome screen. `true` or `"header"` hides the list. |
 | `hideThinkingBlock` | With `false` (default), both modes preview the last three wrapped lines of thinking in place. An `…` above them marks earlier lines. The block folds to a single `Thought` row as soon as thinking ends, with elapsed time when available. With `true`, the live preview is hidden. |
@@ -38,8 +38,9 @@ Merge the fields you want into `~/.pi/agent/settings.json` (user) or `.pi/settin
 | `defaultTools` | `"+codemode"` adds nested tool calls. For one launch, use `pi --tools +codemode`. |
 | `defaultProvider` / `defaultModel` / `defaultThinkingLevel` | Set the startup provider, model, and reasoning level shown in the editor or footer. `/model` opens Pi's model picker. |
 
-Use `/grok-theme` to open the picker or `/grok-theme day` to switch directly. All accepted arguments are listed below. Both themes also appear in `/settings`.
+Use `/grok-theme` to open the picker or `/grok-theme auto` / `/grok-theme day` to switch directly. All accepted arguments are listed below. `system`, `grok-ui-day`, and `grok-ui-night` also appear in `/settings`.
 
+- **Auto** — `auto`, `system`, `grokauto`, `grok-auto`, `grok-ui-auto` (switches to Pi's `system` theme to inherit the terminal's light/dark colors)
 - **Day** — `day`, `grokday`, `grok-day`, `light`, `grok-ui-day`
 - **Night** — `night`, `groknight`, `grok-night`, `dark`, `grok-ui-night`
 

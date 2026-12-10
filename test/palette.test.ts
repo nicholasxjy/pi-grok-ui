@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { AssistantMessageComponent, BashExecutionComponent, type KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, BashExecutionComponent, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { GrokEditor } from "../src/editor.ts";
 import { SessionHeader } from "../src/header.ts";
 import { resolveThemeAlias } from "../src/appearance.ts";
+import grokUI from "../src/index.ts";
 import { canvasBgAnsi, grokExtra, installCanvasBackground, paintFrameBackground } from "../src/palette.ts";
 import { ThinkingTranscript } from "../src/thinking.ts";
 import { resolveToolRenderer } from "../src/tools.ts";
@@ -45,7 +46,10 @@ test("theme JSON files satisfy Pi theme schema and match exact Grok 1.0.104 colo
 	assert.equal(day.colors.syntaxComment, "#909090");
 });
 
-test("resolveThemeAlias supports groknight, grokday, and legacy aliases", () => {
+test("resolveThemeAlias supports auto, groknight, grokday, and legacy aliases", () => {
+	for (const alias of ["auto", "system", "GROKAUTO", "grok-auto", "grok-ui-auto"]) {
+		assert.equal(resolveThemeAlias(alias), "auto", alias);
+	}
 	for (const alias of ["night", "groknight", "GROK-NIGHT", "dark", "grok-ui-night"]) {
 		assert.equal(resolveThemeAlias(alias), "night", alias);
 	}
@@ -59,6 +63,8 @@ test("resolveThemeAlias supports groknight, grokday, and legacy aliases", () => 
 test("grokExtra and canvasBgAnsi stay strictly scoped to Grok themes", () => {
 	const nightTheme = new Theme(night.colors, night.colors, "truecolor", { name: "grok-ui-night", appearance: "dark" });
 	const dayTheme = new Theme(day.colors, day.colors, "truecolor", { name: "grok-ui-day", appearance: "light" });
+	const systemDark = new Theme(night.colors, night.colors, "truecolor", { name: "system", appearance: "dark" });
+	const systemLight = new Theme(day.colors, day.colors, "truecolor", { name: "system", appearance: "light" });
 	const thirdParty = new Theme(night.colors, night.colors, "truecolor", { name: "dark", appearance: "dark" });
 	const unnamed = new Theme(night.colors, night.colors, "truecolor");
 
@@ -71,8 +77,12 @@ test("grokExtra and canvasBgAnsi stay strictly scoped to Grok themes", () => {
 	assert.equal(canvasBgAnsi(nightTheme), "\x1b[48;2;20;20;20m");
 	assert.equal(canvasBgAnsi(dayTheme), "\x1b[48;2;238;238;238m");
 
+	assert.equal(grokExtra(systemDark), undefined);
+	assert.equal(grokExtra(systemLight), undefined);
 	assert.equal(grokExtra(thirdParty), undefined);
 	assert.equal(grokExtra(unnamed), undefined);
+	assert.equal(canvasBgAnsi(systemDark), "");
+	assert.equal(canvasBgAnsi(systemLight), "");
 	assert.equal(canvasBgAnsi(thirdParty), "");
 	assert.equal(canvasBgAnsi(unnamed), "");
 });
@@ -310,5 +320,175 @@ test("non-Grok custom theme falls back cleanly to host theme tokens across all c
 	} finally {
 		transcript.dispose();
 		(globalThis as Record<symbol, unknown>)[themeKey] = prevTheme;
+	}
+});
+
+test("/grok-theme auto switches to Pi system theme, clears canvas painting, and survives session_start", async () => {
+	const handlers = new Map<string, Array<(event: never, ctx: ExtensionContext) => unknown>>();
+	const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+	let configuredTheme: string | undefined;
+
+	const pi = {
+		on(event: string, handler: (event: never, ctx: ExtensionContext) => unknown) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+		},
+		registerToolRenderer() {},
+		registerEntryRenderer() {},
+		registerCommand(name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) {
+			commands.set(name, options);
+		},
+		getCommands: () => [],
+		getSettings: () => ({ theme: configuredTheme }),
+		getThinkingLevel: () => "off",
+		appendEntry() {},
+	} as unknown as ExtensionAPI;
+
+	grokUI(pi);
+
+	const grokThemeCommand = commands.get("grok-theme");
+	assert.ok(grokThemeCommand);
+
+	const nightTheme = new Theme(night.colors, night.colors, "truecolor", { name: "grok-ui-night", appearance: "dark" });
+	const dayTheme = new Theme(day.colors, day.colors, "truecolor", { name: "grok-ui-day", appearance: "light" });
+	const systemTheme = new Theme(night.colors, night.colors, "truecolor", { name: "system", appearance: "dark" });
+	const themes = new Map<string, Theme>([
+		["grok-ui-night", nightTheme],
+		["grok-ui-day", dayTheme],
+		["system", systemTheme],
+	]);
+
+	const writes: string[] = [];
+	const terminal = { rows: 32, columns: 90, write(data: string) { writes.push(data); } };
+	let renderCount = 0;
+	const tui = {
+		mode: "fullscreen",
+		terminal,
+		children: [new Container()],
+		requestRender() { renderCount++; },
+		getScreenLines: () => [],
+		startAnimation() {},
+		stopAnimation() {},
+		addInputListener: () => () => {},
+		onTerminalColorSchemeChange: () => () => {},
+	} as unknown as TUI;
+
+	let activeTheme = systemTheme;
+	const setThemeCalls: Array<string | Theme> = [];
+	const selectCalls: Array<{ title: string; options: string[] }> = [];
+	const notifications: Array<{ message: string; level: string | undefined }> = [];
+	let selectResult: string | undefined;
+
+	const editorTheme: EditorTheme = {
+		borderColor: (s) => activeTheme.fg("borderMuted", s),
+		selectList: {
+			selectedPrefix: (s) => activeTheme.fg("accent", s),
+			selectedText: (s) => activeTheme.fg("accent", s),
+			description: (s) => activeTheme.fg("muted", s),
+			scrollInfo: (s) => activeTheme.fg("muted", s),
+			noMatch: (s) => activeTheme.fg("muted", s),
+		},
+	};
+	const keys = { getKeys: () => [], matches: () => false } as unknown as KeybindingsManager;
+
+	const ctx = {
+		mode: "tui",
+		cwd: "/tmp/grok-ui-test",
+		model: undefined,
+		sessionManager: { getBranch: () => [], getEntries: () => [], getEntry: () => undefined },
+		getContextUsage: () => undefined,
+		ui: {
+			get theme() { return activeTheme; },
+			getTheme: (name: string) => themes.get(name),
+			setTheme(choice: string | Theme) {
+				setThemeCalls.push(choice);
+				if (typeof choice === "string") {
+					const found = themes.get(choice);
+					if (!found) return { success: false, error: `Unknown theme: ${choice}` };
+					activeTheme = found;
+					configuredTheme = choice;
+				} else {
+					activeTheme = choice;
+				}
+				return { success: true };
+			},
+			setWorkingIndicator() {},
+			setWorkingMessage() {},
+			setHiddenThinkingLabel() {},
+			addAutocompleteProvider() {},
+			setHeader() {},
+			setEditorComponent(factory: (instance: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => unknown) {
+				factory(tui, editorTheme, keys);
+			},
+			setFooter() {},
+			async select(title: string, options: string[]) {
+				selectCalls.push({ title, options });
+				return selectResult;
+			},
+			notify(message: string, level?: string) {
+				notifications.push({ message, level });
+			},
+		},
+	} as unknown as ExtensionContext;
+
+	const emit = async (event: string) => {
+		for (const handler of handlers.get(event) ?? []) {
+			await handler({ type: event, reason: "startup" } as never, ctx);
+		}
+	};
+
+	try {
+		// Unset settings.theme still selects Grok Night on startup and installs canvas fill.
+		await emit("session_start");
+		assert.equal(activeTheme.name, "grok-ui-night");
+		const sampleFrame = "\x1b[?2026hhello\x1b[?2026l";
+		terminal.write(sampleFrame);
+		assert.equal(writes.at(-1), `\x1b[?2026h\x1b[48;2;20;20;20mhello\x1b[0m\x1b[?2026l`);
+
+		// No-arg /grok-theme offers auto first and switches to system.
+		const rendersBefore = renderCount;
+		selectResult = "auto";
+		await grokThemeCommand.handler("", ctx as never);
+		assert.deepEqual(selectCalls, [{ title: "Grok UI palette", options: ["auto", "night", "day"] }]);
+		assert.equal(setThemeCalls.at(-1), "system");
+		assert.equal(activeTheme.name, "system");
+		assert.ok(renderCount > rendersBefore, "canvas.sync() should trigger redraw when clearing bgBase");
+		terminal.write(sampleFrame);
+		assert.equal(writes.at(-1), sampleFrame);
+
+		// /grok-theme day -> /grok-theme system switches back to system and clears canvas fill.
+		await grokThemeCommand.handler("day", ctx as never);
+		assert.equal(activeTheme.name, "grok-ui-day");
+		terminal.write(sampleFrame);
+		assert.equal(writes.at(-1), `\x1b[?2026h\x1b[48;2;238;238;238mhello\x1b[0m\x1b[?2026l`);
+
+		await grokThemeCommand.handler("system", ctx as never);
+		assert.equal(setThemeCalls.at(-1), "system");
+		assert.equal(activeTheme.name, "system");
+		terminal.write(sampleFrame);
+		assert.equal(writes.at(-1), sampleFrame);
+
+		// /grok-theme auto also works directly as an argument.
+		await grokThemeCommand.handler("night", ctx as never);
+		assert.equal(activeTheme.name, "grok-ui-night");
+		await grokThemeCommand.handler("auto", ctx as never);
+		assert.equal(setThemeCalls.at(-1), "system");
+		assert.equal(activeTheme.name, "system");
+
+		// Invalid argument shows updated guidance.
+		await grokThemeCommand.handler("bogus", ctx as never);
+		assert.deepEqual(notifications.at(-1), {
+			message: "Choose /grok-theme auto, night, day, system, groknight, or grokday",
+			level: "warning",
+		});
+
+		// Subsequent session_start preserves configured "system" theme instead of forcing Grok Night/Day.
+		const setCountBeforeRestart = setThemeCalls.length;
+		await emit("session_start");
+		assert.equal(setThemeCalls.length, setCountBeforeRestart);
+		assert.equal(activeTheme.name, "system");
+	} finally {
+		await emit("session_shutdown");
 	}
 });

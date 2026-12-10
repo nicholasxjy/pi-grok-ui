@@ -288,18 +288,24 @@ export default function grokUI(pi: ExtensionAPI): void {
     description: "Switch the Grok UI palette",
     handler: async (args, ctx) => {
       if (ctx.mode !== "tui") return;
-      const raw = args.trim() || await ctx.ui.select("Grok UI palette", ["night", "day"]);
+      const raw = args.trim() || await ctx.ui.select("Grok UI palette", ["auto", "night", "day"]);
       if (!raw) return;
       const requested = resolveThemeAlias(raw);
       if (!requested) {
-        ctx.ui.notify("Choose /grok-theme night, day, groknight, or grokday", "warning");
+        ctx.ui.notify("Choose /grok-theme auto, night, day, system, groknight, or grokday", "warning");
         return;
       }
-      const name = `grok-ui-${requested}`;
-      const appearance = requested === "day" ? "light" : "dark";
-      const choice = ctx.ui.getTheme(name) ? name : grokTheme(ctx.ui.theme, appearance);
+      let choice: string | ReturnType<typeof grokTheme>;
+      if (requested === "auto") {
+        choice = "system";
+      } else {
+        const name = `grok-ui-${requested}`;
+        const appearance = requested === "day" ? "light" : "dark";
+        choice = ctx.ui.getTheme(name) ? name : grokTheme(ctx.ui.theme, appearance);
+      }
       const result = ctx.ui.setTheme(choice);
       canvas?.sync();
+      stickyPrompt?.sync();
       if (!result.success) ctx.ui.notify(result.error ?? "Unable to switch the palette", "error");
     },
   });

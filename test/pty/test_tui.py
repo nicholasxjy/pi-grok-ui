@@ -757,6 +757,21 @@ def verify_palette(term):
         welcome_menu(screen) and "Reloaded keybindings" not in screen
         and composer(screen, WIDE) and has_day_palette(screen)
     ))
+
+    def has_system_palette(_screen):
+        styled = term.screen(styled=True)
+        return theme_canvas_bg("day") not in styled and theme_canvas_bg("night") not in styled
+
+    term.type("/grok-theme auto")
+    term.key("Enter")
+    term.wait("auto mode switches to system theme without Grok canvas fill", has_system_palette)
+    saved_settings = json.loads((term.root / "agent" / "settings.json").read_text(encoding="utf-8"))
+    assert saved_settings.get("theme") == "system", saved_settings
+    term.type("/reload")
+    term.key("Enter")
+    term.wait("reload preserves system theme", lambda screen: (
+        "Reloaded keybindings" in screen and has_system_palette(screen)
+    ))
     print("PASS palettes and the reloaded Ctrl+E binding")
 
 

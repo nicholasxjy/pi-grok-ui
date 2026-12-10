@@ -11,8 +11,16 @@ import { aligned, statusInset } from "./header.ts";
 
 export const themeNames = [night.name, day.name];
 
-export function resolveThemeAlias(input: string): "night" | "day" | undefined {
+export type GrokThemeChoice = "auto" | "night" | "day";
+
+export function resolveThemeAlias(input: string): GrokThemeChoice | undefined {
 	switch (input.trim().toLowerCase()) {
+		case "auto":
+		case "system":
+		case "grokauto":
+		case "grok-auto":
+		case "grok-ui-auto":
+			return "auto";
 		case "night":
 		case "groknight":
 		case "grok-night":
