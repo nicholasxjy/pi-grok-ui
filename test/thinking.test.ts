@@ -298,3 +298,30 @@ test("Editorial Markdown renders • bullets, ─── hr, non-italic quote, an
 	transcript.dispose();
 	assert.notDeepEqual(bash.render(80), bashLines, "dispose must restore original BashExecutionComponent render");
 });
+
+test("live ThinkingBlock repaints animation phase across ticks while preserving layout width", (t) => {
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const { transcript, chat, dummyHeader, proxyTheme } = setupTranscript(() => theme);
+	const component = new AssistantMessageComponent(undefined, false, makeMarkdownTheme(proxyTheme), "Thought", 1, []);
+	chat.addChild(component);
+	transcript.prepare(dummyHeader);
+	const msg: AssistantMessage = {
+		role: "assistant", api: "anthropic-messages", provider: "fixture", model: "fixture", stopReason: "stop", timestamp: 1,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		content: [{ type: "thinking", thinking: "Step one reasoning\n\nStep two reasoning" }],
+	};
+	transcript.updateMessage(msg, { type: "thinking_start", contentIndex: 0, partial: msg });
+	component.updateContent(msg, true);
+	const frame1 = component.render(60);
+	const samePhase = component.render(60);
+	assert.strictEqual(samePhase, frame1, "same animation phase returns cached lines");
+
+	now = 16 * 23;
+	const frame2 = component.render(60);
+	assert.notDeepEqual(frame2, frame1, "phase transition repaints diamond and rail colors");
+	assert.deepEqual(frame2.map(stripTerminalSequences), frame1.map(stripTerminalSequences));
+	assert.ok(frame2.every(row => visibleWidth(row) <= 60));
+	transcript.dispose();
+});

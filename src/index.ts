@@ -40,7 +40,7 @@ export default function slateUI(pi: ExtensionAPI): void {
 		toolFrame = setTimeout(() => {
 			toolFrame = undefined;
 			tui?.requestRender();
-		}, 1000 / 30);
+		}, 66);
 		toolFrame.unref();
 	}
 	function cancelToolFrame() {
@@ -52,9 +52,53 @@ export default function slateUI(pi: ExtensionAPI): void {
 	let stickyPrompt: StickyPromptController | undefined;
 	let editorKeys: KeybindingsManager | undefined;
 	let started: number | undefined;
+	const activeTools = new Map<string, string>();
 	let transcript: ThinkingTranscript | undefined;
 	let gitDiff: ReturnType<typeof watchGitDiff> | undefined;
 	let branchUnsubscribe: (() => void) | undefined;
+
+	function toolPhaseLabel(name: string): string {
+		switch (name) {
+			case "read": return "Reading";
+			case "edit": return "Editing";
+			case "write": return "Writing";
+			case "grep":
+			case "search":
+			case "find":
+			case "glob":
+			case "ls": return "Searching";
+			case "bash":
+			case "powershell":
+			case "bg_run": return "Running shell";
+			case "codemode": return "Running Code Mode";
+			default: return `Running ${singleLine(name)}`;
+		}
+	}
+
+	function syncLiveActivity(ctx: ExtensionContext): void {
+		if (ctx.mode !== "tui") return;
+		const thinkingSince = transcript?.thinkingSince;
+		if (thinkingSince !== undefined) {
+			ctx.ui.setWorkingMessage("Thinking…");
+			editor?.setThinkingSince(thinkingSince);
+			editor?.setActivity(undefined);
+			return;
+		}
+		editor?.setThinkingSince();
+		if (started === undefined && activeTools.size === 0) {
+			ctx.ui.setWorkingMessage("Working");
+			editor?.setActivity(undefined);
+			return;
+		}
+		let label = "Working";
+		if (activeTools.size === 1) {
+			label = activeTools.values().next().value ?? "Working";
+		} else if (activeTools.size > 1) {
+			label = `Running ${activeTools.size} tools`;
+		}
+		ctx.ui.setWorkingMessage(label);
+		editor?.setActivity(label, started ?? performance.now());
+	}
 
 	function disposeGitWatchers() {
 		branchUnsubscribe?.();
@@ -89,9 +133,11 @@ export default function slateUI(pi: ExtensionAPI): void {
 	pi.registerEntryRenderer<{ ms: number; aborted: boolean }>(WORK_ENTRY, (entry, _options, theme) => {
 		const data = entry.data;
 		if (!data || !Number.isFinite(data.ms) || data.ms < 0) return new Text("", 0, 0);
-		const text = `${data.aborted ? "Interrupted after" : "Worked for"} ${duration(data.ms)}`;
 		const pad = tui?.mode === "regular" ? 0 : 2;
-		return new Text(theme.fg("dim", text), pad, 0);
+		const styled = data.aborted
+			? theme.fg("warning", "⊘ ") + theme.fg("dim", `Interrupted after ${duration(data.ms)}`)
+			: theme.fg("dim", `· Worked for ${duration(data.ms)}`);
+		return new Text(styled, pad, 0);
 	});
 
 	pi.on("session_start", (event, ctx) => {
@@ -100,6 +146,8 @@ export default function slateUI(pi: ExtensionAPI): void {
 		const populated = hasTranscript(ctx);
 		const welcome = (event.reason === "startup" || event.reason === "new") && !populated;
 		started = undefined;
+		activeTools.clear();
+		editor?.setActivity(undefined);
 		syncDefaultPalette(pi, ctx);
 		ctx.ui.setWorkingIndicator({ frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], intervalMs: 80 });
 		ctx.ui.setWorkingMessage("Working");
@@ -228,19 +276,24 @@ export default function slateUI(pi: ExtensionAPI): void {
 		if (ctx.mode !== "tui" || event.message.role !== "assistant" || !transcript) return;
 		const previousStart = transcript.thinkingSince;
 		transcript.updateMessage(event.message, event.assistantMessageEvent);
-		const start = transcript.thinkingSince;
-		if (start !== previousStart) {
-			ctx.ui.setWorkingMessage(start === undefined ? "Working" : "Thinking…");
-			editor?.setThinkingSince(start);
+		if (transcript.thinkingSince !== previousStart) {
+			syncLiveActivity(ctx);
 		}
 	});
 	pi.on("message_end", (event, ctx) => {
 		if (ctx.mode !== "tui" || event.message.role !== "assistant" || !transcript) return;
-		if (transcript.thinkingSince !== undefined) {
-			ctx.ui.setWorkingMessage("Working");
-			editor?.setThinkingSince();
-		}
+		const wasThinking = transcript.thinkingSince !== undefined;
 		transcript.updateMessage(event.message, "message_end");
+		if (wasThinking) syncLiveActivity(ctx);
+	});
+	pi.on("tool_execution_start", (event, ctx) => {
+		if (ctx.mode !== "tui" || event.parentToolCallId) return;
+		activeTools.set(event.toolCallId, toolPhaseLabel(event.toolName));
+		syncLiveActivity(ctx);
+	});
+	pi.on("tool_execution_end", (event, ctx) => {
+		if (ctx.mode !== "tui" || event.parentToolCallId) return;
+		if (activeTools.delete(event.toolCallId)) syncLiveActivity(ctx);
 	});
 	pi.on("turn_end", (event, ctx) => {
 		if (ctx.mode === "tui" && event.message.role === "assistant") transcript?.save(event.message, event.messageEntryId);
@@ -250,6 +303,7 @@ export default function slateUI(pi: ExtensionAPI): void {
 		if (ctx.mode !== "tui") return;
 		header?.setWelcome(false);
 		started ??= performance.now();
+		syncLiveActivity(ctx);
 		tui?.requestRender();
 	});
 	pi.on("agent_settled", (event, ctx) => {
@@ -257,6 +311,8 @@ export default function slateUI(pi: ExtensionAPI): void {
 		gitDiff?.refresh();
 		const start = started;
 		started = undefined;
+		activeTools.clear();
+		syncLiveActivity(ctx);
 		if (start !== undefined) {
 			pi.appendEntry(WORK_ENTRY, { ms: Math.round(performance.now() - start), aborted: event.aborted });
 		}
@@ -282,9 +338,11 @@ export default function slateUI(pi: ExtensionAPI): void {
 		transcript?.dispose();
 		transcript = undefined;
 		tui = undefined;
+		editor?.setActivity(undefined);
 		editor = undefined;
 		editorKeys = undefined;
 		started = undefined;
+		activeTools.clear();
 	});
 
 	pi.registerCommand("ui-theme", {

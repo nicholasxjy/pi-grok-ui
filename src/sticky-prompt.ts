@@ -221,9 +221,10 @@ export function formatStickyPromptLines(
 
 	let effectiveContent: string[];
 	let collapsed = false;
+	const firstTrim = stripTerminalSequences(contentLines[0]).trim();
 	if (
 		contentLines.length >= 3 &&
-		stripTerminalSequences(contentLines[0]).trim() === "❯" &&
+		(firstTrim === "▎" || firstTrim === "❯") &&
 		stripTerminalSequences(contentLines[1]).trim() === ""
 	) {
 		collapsed = true;

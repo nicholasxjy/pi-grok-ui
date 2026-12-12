@@ -5,7 +5,7 @@ import type { ToolDefinition, ToolRenderers } from "@earendil-works/pi-coding-ag
 import { Box, Container, getCapabilities, Image, setCapabilities, stripTerminalSequences, type TUI, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { slateTheme } from "../src/appearance.ts";
-import { resolveToolRenderer, terminalText } from "../src/tools.ts";
+import { isFastWidth1Symbol, resolveToolRenderer, terminalText } from "../src/tools.ts";
 import dark from "../themes/slate-dark.json" with { type: "json" };
 import { context, testTheme } from "./fixtures.ts";
 
@@ -1689,4 +1689,15 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 	} finally {
 		(globalThis as Record<symbol, unknown>)[themeKey] = prevTheme;
 	}
+});
+
+test("isFastWidth1Symbol matches pi-tui visibleWidth === 1 for every fast-path glyph", () => {
+	const glyphs = ["·", "×", "–", "—", "•", "…", "−", "⊘", "─", "│", "┃", "▎", "▸", "◆", "◇", "✓", "✗"];
+	for (const glyph of glyphs) {
+		const code = glyph.codePointAt(0)!;
+		assert.equal(isFastWidth1Symbol(code), true, `expected fast-width-1 for ${glyph}`);
+		assert.equal(visibleWidth(glyph), 1, `visibleWidth(${glyph}) must equal 1`);
+	}
+	assert.equal(isFastWidth1Symbol("中".codePointAt(0)!), false);
+	assert.equal(isFastWidth1Symbol(0x0301), false);
 });

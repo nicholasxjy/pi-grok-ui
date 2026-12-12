@@ -3,7 +3,7 @@ import { AssistantMessageComponent, BashExecutionComponent, keyText, SkillInvoca
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, type DefaultTextStyle, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
-import { activityPalette, activityPhase, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
+import { activityPalette, activityPhase, activityRailTokens, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
 import { hasBg } from "./palette.ts";
 import { PromptSources } from "./prompt-source.ts";
 import { decorateUserPrompt, type PromptOptions, setPromptExpanded } from "./user-prompt.ts";
@@ -65,16 +65,31 @@ class ThinkingBlock implements Component {
 	private body?: Component;
 	private pad = 0;
 	private expanded = false;
-	private cache?: {
+	private layoutCache?: {
 		width: number;
-		phase: number;
 		open: boolean;
 		selected: boolean;
 		minimal: boolean;
+		active: boolean;
+		expanded: boolean;
+		ms: number | undefined;
+		pad: number;
 		themeName: string | undefined;
 		colorMode: TerminalColorMode;
 		themeColors: unknown;
 		bodyLines: readonly string[] | undefined;
+		margin: string;
+		railWidth: number;
+		headerRest: string;
+		bodyContent: string[];
+		selectedHeaderSuffix: string;
+		selectedBodySuffixes: string[];
+		selectedTop?: string;
+		selectedBottom?: string;
+		staticRows?: string[];
+	};
+	private animCache?: {
+		phase: number;
 		rows: string[];
 	};
 	private active = false;
@@ -99,7 +114,8 @@ class ThinkingBlock implements Component {
 		this.pad = pad;
 		this.active = active;
 		this.ms = ms;
-		this.cache = undefined;
+		this.layoutCache = undefined;
+		this.animCache = undefined;
 	}
 
 	private get open() {
@@ -113,7 +129,8 @@ class ThinkingBlock implements Component {
 
 	setExpanded(expanded = !this.expanded) {
 		this.expanded = expanded;
-		this.cache = undefined;
+		this.layoutCache = undefined;
+		this.animCache = undefined;
 		this.tui.requestRender();
 	}
 
@@ -121,14 +138,7 @@ class ThinkingBlock implements Component {
 		return width >= 12 && this.tui.mode === "fullscreen" && this.isSelected();
 	}
 
-	private accent(glyph: string, phase: number, row = 0): string {
-		if (phase < 0) return this.theme.fg("borderMuted", glyph);
-		const palette = activityPalette(this.theme, "thinking");
-		const step = (phase + 2 * row) % 32;
-		return `${palette[step]}${glyph}\x1b[39m`;
-	}
-
-	invalidate() { this.cache = undefined; this.body?.invalidate(); }
+	invalidate() { this.layoutCache = undefined; this.animCache = undefined; this.body?.invalidate(); }
 
 	render(width: number): readonly string[] {
 		if (width < 1) return [];
@@ -144,62 +154,116 @@ class ThinkingBlock implements Component {
 		const railWidth = width > margin.length + 3 ? desiredRailWidth : 0;
 		const rightMargin = margin ? 2 : 0;
 		const room = Math.max(1, width - margin.length - (open ? railWidth : 0) - rightMargin);
-		if (this.cache && (this.cache.themeName !== themeName || this.cache.colorMode !== colorMode || this.cache.themeColors !== themeColors)) {
+		if (this.layoutCache && (this.layoutCache.themeName !== themeName || this.layoutCache.colorMode !== colorMode || this.layoutCache.themeColors !== themeColors)) {
 			this.body?.invalidate();
 		}
 		const bodyLines = open ? this.body?.render(room + 2 * this.pad) : undefined;
+		let layout = this.layoutCache;
 		if (
-			this.cache &&
-			this.cache.width === width &&
-			this.cache.phase === phase &&
-			this.cache.open === open &&
-			this.cache.selected === selected &&
-			this.cache.minimal === minimal &&
-			this.cache.themeName === themeName &&
-			this.cache.colorMode === colorMode &&
-			this.cache.themeColors === themeColors &&
-			this.cache.bodyLines === bodyLines
+			!layout ||
+			layout.width !== width ||
+			layout.open !== open ||
+			layout.selected !== selected ||
+			layout.minimal !== minimal ||
+			layout.active !== this.active ||
+			layout.expanded !== this.expanded ||
+			layout.ms !== this.ms ||
+			layout.pad !== this.pad ||
+			layout.themeName !== themeName ||
+			layout.colorMode !== colorMode ||
+			layout.themeColors !== themeColors ||
+			layout.bodyLines !== bodyLines
 		) {
-			return this.cache.rows;
-		}
-		const { theme } = this;
-		const labelText = this.active ? "Thinking…" : "Thought";
-		const label = minimal
-			? theme.style(labelText, { bold: true, dim: true })
-			: theme.fg(selected ? "text" : open ? "thinkingText" : "muted", labelText);
-		const detail = !this.active && this.ms !== undefined ? ` · ${(this.ms / 1000).toFixed(1)}s` : "";
-		const diamond = minimal
-			? theme.fg("dim", "◇")
-			: (phase >= 0 ? this.accent("◇", phase) : theme.fg("dim", "◇"));
-		const header = diamond + " " + label + (minimal ? theme.style(detail, { dim: true }) : theme.fg("dim", detail));
-		let lines = [header];
-		if (bodyLines?.length) {
-			let body = bodyLines;
-			if (this.active && !this.expanded && body.length > THINKING_PREVIEW_LINES) {
-				lines.push(theme.fg("dim", "…"));
-				body = body.slice(-THINKING_PREVIEW_LINES);
+			const { theme } = this;
+			const labelText = this.active ? "Thinking…" : "Thought";
+			const label = minimal
+				? theme.style(labelText, { bold: true, dim: true })
+				: theme.fg(selected ? "text" : open ? "thinkingText" : "muted", labelText);
+			const detail = !this.active && this.ms !== undefined ? ` · ${(this.ms / 1000).toFixed(1)}s` : "";
+			const styledDetail = minimal ? theme.style(detail, { dim: true }) : theme.fg("dim", detail);
+			const rawHeaderTail = " " + label + styledDetail;
+			const contentLines: string[] = [];
+			if (bodyLines?.length) {
+				let body = bodyLines;
+				if (this.active && !this.expanded && body.length > THINKING_PREVIEW_LINES) {
+					contentLines.push(theme.fg("dim", "…"));
+					body = body.slice(-THINKING_PREVIEW_LINES);
+				}
+				for (let i = 0; i < body.length; i++) {
+					contentLines.push(sliceByColumn(body[i], this.pad, room, true));
+				}
 			}
-			lines = lines.concat(body.map(line => sliceByColumn(line, this.pad, room, true)));
-		}
-		const settledRail = theme.fg("borderMuted", "│");
-		const rows = lines.map((line, index) => {
-			if (minimal) {
-				if (index === 0) return truncateToWidth(line, width);
-				const body = truncateToWidth(line, room).replace(/\x1b\[(0?|22|23)m/g, "$&\x1b[2;3m");
-				return (railWidth ? `${theme.fg("dim", "│")} ` : "") + theme.style(body, { dim: true, italic: true });
+
+			if (minimal || !this.active || !open) {
+				const diamond = theme.fg("dim", "◇");
+				const allLines = [diamond + rawHeaderTail, ...contentLines];
+				const settledRail = theme.fg("borderMuted", "│");
+				const side = selected ? theme.fg("border", "│") : "";
+				const rows = allLines.map((line, index) => {
+					if (minimal) {
+						if (index === 0) return truncateToWidth(line, width);
+						const body = truncateToWidth(line, room).replace(/\x1b\[(0?|22|23)m/g, "$&\x1b[2;3m");
+						return (railWidth ? `${theme.fg("dim", "│")} ` : "") + theme.style(body, { dim: true, italic: true });
+					}
+					const rail = open && railWidth ? `${settledRail} ` : "";
+					const content = rail + truncateToWidth(line, room);
+					if (!selected) return margin + content;
+					return ` ${side}${content}${" ".repeat(Math.max(0, width - 4 - visibleWidth(content)))}${side}`;
+				});
+				if (selected) {
+					const gap = " ".repeat(Math.max(0, width - 4));
+					rows.unshift(" " + theme.fg("border", `┌${gap}┐`));
+					rows.push(" " + theme.fg("border", `└${gap}┘`));
+				}
+				layout = {
+					width, open, selected, minimal, active: this.active, expanded: this.expanded, ms: this.ms,
+					pad: this.pad, themeName, colorMode, themeColors, bodyLines, margin, railWidth,
+					headerRest: "", bodyContent: [], selectedHeaderSuffix: "", selectedBodySuffixes: [],
+					staticRows: rows,
+				};
+			} else {
+				const headerRest = room > 1 ? truncateToWidth(rawHeaderTail, room - 1) : "";
+				const bodyContent = contentLines.map(line => truncateToWidth(line, room));
+				const side = selected ? theme.fg("border", "│") : "";
+				const railW = open && railWidth ? 2 : 0;
+				const selectedHeaderSuffix = selected
+					? `${" ".repeat(Math.max(0, width - 4 - railW - 1 - visibleWidth(headerRest)))}${side}`
+					: "";
+				const selectedBodySuffixes = selected
+					? bodyContent.map(line => `${" ".repeat(Math.max(0, width - 4 - railW - visibleWidth(line)))}${side}`)
+					: [];
+				const gap = selected ? " ".repeat(Math.max(0, width - 4)) : "";
+				layout = {
+					width, open, selected, minimal, active: this.active, expanded: this.expanded, ms: this.ms,
+					pad: this.pad, themeName, colorMode, themeColors, bodyLines, margin, railWidth,
+					headerRest, bodyContent, selectedHeaderSuffix, selectedBodySuffixes,
+					selectedTop: selected ? " " + theme.fg("border", `┌${gap}┐`) : undefined,
+					selectedBottom: selected ? " " + theme.fg("border", `└${gap}┘`) : undefined,
+				};
 			}
-			const rail = open && railWidth ? (phase < 0 ? settledRail : this.accent("│", phase, index)) + " " : "";
-			const content = rail + truncateToWidth(line, room);
-			if (!selected) return margin + content;
-			const side = theme.fg("border", "│");
-			return ` ${side}${content}${" ".repeat(Math.max(0, width - 4 - visibleWidth(content)))}${side}`;
-		});
-		if (selected) {
-			const gap = " ".repeat(Math.max(0, width - 4));
-			rows.unshift(" " + theme.fg("border", `┌${gap}┐`));
-			rows.push(" " + theme.fg("border", `└${gap}┘`));
+			this.layoutCache = layout;
+			this.animCache = undefined;
 		}
-		this.cache = { width, phase, open, selected, minimal, themeName, colorMode, themeColors, bodyLines, rows };
+		if (layout.staticRows) return layout.staticRows;
+		if (this.animCache && this.animCache.phase === phase) return this.animCache.rows;
+
+		const fg = activityPalette(this.theme, "thinking");
+		const railTokens = activityRailTokens(this.theme, "thinking");
+		const hasRail = layout.open && layout.railWidth > 0;
+		const lead = layout.selected ? ` ${this.theme.fg("border", "│")}` : layout.margin;
+		const total = 1 + layout.bodyContent.length;
+		const rows: string[] = new Array(total + (layout.selected ? 2 : 0));
+		let outIdx = 0;
+		if (layout.selectedTop !== undefined) rows[outIdx++] = layout.selectedTop;
+		const hdrRail = hasRail ? `${railTokens[phase & 31]} ` : "";
+		rows[outIdx++] = `${lead}${hdrRail}${fg[phase & 31]}◇\x1b[39m${layout.headerRest}${layout.selectedHeaderSuffix}`;
+		for (let i = 0; i < layout.bodyContent.length; i++) {
+			const rowIdx = i + 1;
+			const rail = hasRail ? `${railTokens[(phase + 2 * rowIdx) & 31]} ` : "";
+			rows[outIdx++] = `${lead}${rail}${layout.bodyContent[i]}${layout.selected ? layout.selectedBodySuffixes[i] : ""}`;
+		}
+		if (layout.selectedBottom !== undefined) rows[outIdx] = layout.selectedBottom;
+		this.animCache = { phase, rows };
 		return rows;
 	}
 }

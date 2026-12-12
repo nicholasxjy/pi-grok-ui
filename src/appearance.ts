@@ -162,45 +162,52 @@ export function formatStatuslineTelemetry(
 	}
 
 	type SegKey = "dir" | "git" | "model" | "ctx";
+	const hasDir = Boolean(location.directory);
+	const hasGit = Boolean(location.branch);
+	const hasModel = Boolean(model);
+	const hasCtx = Boolean(usage);
+
+	const dirW0 = hasDir ? visibleWidth(location.directory) : 0;
+	const dirW1 = hasDir ? (dirName === location.directory ? dirW0 : visibleWidth(dirName)) : 0;
+	const git0 = hasGit ? (location.diff ? `${location.branch} ${location.diff}` : location.branch) : "";
+	const git1 = hasGit ? `${location.branch}${location.diff ? "*" : ""}` : "";
+	const gitW0 = hasGit ? visibleWidth(git0) : 0;
+	const gitW1 = hasGit ? visibleWidth(git1) : 0;
+	const model0 = hasModel ? model : "";
+	const model1 = hasModel ? compactModelLabel(model, 1) : "";
+	const model2 = hasModel ? compactModelLabel(model, 2) : "";
+	const modelW0 = hasModel ? visibleWidth(model0) : 0;
+	const modelW1 = hasModel ? (model1 === model0 ? modelW0 : visibleWidth(model1)) : 0;
+	const modelW2 = hasModel ? (model2 === model1 ? modelW1 : visibleWidth(model2)) : 0;
+	const ctx0 = hasCtx ? formatContextGauge(usage, "full") : undefined;
+	const ctx1 = hasCtx ? formatContextGauge(usage, "compact") : undefined;
+	const ctx2 = hasCtx ? formatContextGauge(usage, "minimal") : undefined;
+	const ctxW0 = ctx0 ? visibleWidth(ctx0.text) : 0;
+	const ctxW1 = ctx1 ? visibleWidth(ctx1.text) : 0;
+	const ctxW2 = ctx2 ? visibleWidth(ctx2.text) : 0;
+	const rightW = rightPlain ? visibleWidth(rightPlain) : 0;
+
 	const levels: Record<SegKey, 0 | 1 | 2 | 3> = {
-		dir: location.directory ? 0 : 3,
-		git: location.branch ? 0 : 3,
-		model: model ? 0 : 3,
-		ctx: usage ? 0 : 3,
+		dir: hasDir ? 0 : 3,
+		git: hasGit ? 0 : 3,
+		model: hasModel ? 0 : 3,
+		ctx: hasCtx ? 0 : 3,
 	};
 
-	const renderSegments = (styled: boolean): string => {
-		const parts: string[] = [];
-		if (levels.dir < 2 && location.directory) {
-			const text = levels.dir === 0 ? location.directory : dirName;
-			parts.push(styled ? theme.fg("muted", text) : text);
-		}
-		if (levels.git < 2 && location.branch) {
-			if (levels.git === 0) {
-				const diffPart = location.diff ? ` ${styled ? styleDiffCounts(location.diff, theme) : location.diff}` : "";
-				parts.push((styled ? theme.fg("toolTitle", location.branch) : location.branch) + diffPart);
-			} else {
-				const dirty = location.diff ? "*" : "";
-				const text = `${location.branch}${dirty}`;
-				parts.push(styled ? theme.fg("toolTitle", text) : text);
-			}
-		}
-		if (levels.model < 3 && model) {
-			const text = compactModelLabel(model, levels.model as 0 | 1 | 2);
-			parts.push(styled ? theme.fg("accent", text) : text);
-		}
-		if (levels.ctx < 3 && usage) {
-			const gauge = formatContextGauge(usage, levels.ctx === 0 ? "full" : levels.ctx === 1 ? "compact" : "minimal");
-			if (gauge) parts.push(styled ? theme.fg(gauge.tone, gauge.text) : gauge.text);
-		}
-		return parts.join(styled ? sepStyled : sepPlain);
+	const leftWidth = (): number => {
+		let sum = 0;
+		let count = 0;
+		if (levels.dir < 2 && hasDir) { sum += levels.dir === 0 ? dirW0 : dirW1; count++; }
+		if (levels.git < 2 && hasGit) { sum += levels.git === 0 ? gitW0 : gitW1; count++; }
+		if (levels.model < 3 && hasModel) { sum += levels.model === 0 ? modelW0 : levels.model === 1 ? modelW1 : modelW2; count++; }
+		if (levels.ctx < 3 && hasCtx) { sum += levels.ctx === 0 ? ctxW0 : levels.ctx === 1 ? ctxW1 : ctxW2; count++; }
+		return count > 1 ? sum + (count - 1) * 3 : sum;
 	};
 
 	const fits = (allowRight: boolean): boolean => {
-		const lw = visibleWidth(renderSegments(false));
-		if (!allowRight || !rightPlain) return lw <= width;
-		const rw = visibleWidth(rightPlain);
-		return lw + (lw > 0 ? 2 : 0) + rw <= width;
+		const lw = leftWidth();
+		if (!allowRight || !rightW) return lw <= width;
+		return lw + (lw > 0 ? 2 : 0) + rightW <= width;
 	};
 
 	// Shrink low-priority segments to compact form while keeping right side if room exists.
@@ -213,10 +220,10 @@ export function formatStatuslineTelemetry(
 	const includeRight = rightPlain.length > 0 && fits(true);
 	if (!includeRight) {
 		// Re-try full/compact without right-hand text if it fits cleanly now.
-		levels.dir = location.directory ? 0 : 3;
-		levels.git = location.branch ? 0 : 3;
-		levels.model = model ? 0 : 3;
-		levels.ctx = usage ? 0 : 3;
+		levels.dir = hasDir ? 0 : 3;
+		levels.git = hasGit ? 0 : 3;
+		levels.model = hasModel ? 0 : 3;
+		levels.ctx = hasCtx ? 0 : 3;
 		for (const key of shrinkOrder) {
 			if (fits(false)) break;
 			if (levels[key] === 0) levels[key] = 1;
@@ -235,8 +242,31 @@ export function formatStatuslineTelemetry(
 		if (levels.model < 2) levels.model = 2;
 	}
 
-	const leftStyled = renderSegments(true);
-	if (!includeRight) return truncateToWidth(leftStyled, width, "…");
+	const parts: string[] = [];
+	if (levels.dir < 2 && hasDir) {
+		parts.push(theme.fg("muted", levels.dir === 0 ? location.directory : dirName));
+	}
+	if (levels.git < 2 && hasGit) {
+		if (levels.git === 0) {
+			const diffPart = location.diff ? ` ${styleDiffCounts(location.diff, theme)}` : "";
+			parts.push(theme.fg("toolTitle", location.branch) + diffPart);
+		} else {
+			parts.push(theme.fg("toolTitle", git1));
+		}
+	}
+	if (levels.model < 3 && hasModel) {
+		parts.push(theme.fg("accent", levels.model === 0 ? model0 : levels.model === 1 ? model1 : model2));
+	}
+	if (levels.ctx < 3 && hasCtx) {
+		const gauge = levels.ctx === 0 ? ctx0 : levels.ctx === 1 ? ctx1 : ctx2;
+		if (gauge) parts.push(theme.fg(gauge.tone, gauge.text));
+	}
+	const leftStyled = parts.join(sepStyled);
+	const lw = leftWidth();
+	if (!includeRight) return lw <= width ? leftStyled : truncateToWidth(leftStyled, width, "…");
+	if (lw + (lw > 0 ? 2 : 0) + rightW <= width) {
+		return leftStyled + " ".repeat(width - lw - rightW) + rightStyled;
+	}
 	return aligned(leftStyled, rightStyled, width);
 }
 

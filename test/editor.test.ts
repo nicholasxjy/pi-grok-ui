@@ -635,3 +635,37 @@ test("popup extends selection to col width-2 without scrollbar, unbolds padding 
 	const fileRes = internals.renderCommandMenu([{ text: "→ nested.txt" }, { text: "  sample.txt" }], fileItems, 60, "file", "t");
 	assert.ok(stripTerminalSequences(fileRes.rows[0].text).includes("2/5"), `expected 2/5 count: ${fileRes.rows[0].text}`);
 });
+
+test("SlateEditor renders inline live activity telemetry on top hairline and falls back cleanly when narrow", (t) => {
+	let now = 1000;
+	t.mock.method(performance, "now", () => now);
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const editor = makeEditor(theme);
+
+	editor.setActivity("Reading", 0);
+	const single = editor.render(80);
+	const singleTop = stripTerminalSequences(single[0]);
+	assert.match(singleTop, /^  ─+ . Reading · 1\.0s ──  $/);
+	assert.equal(visibleWidth(single[0]), 80);
+
+	now = 2400;
+	editor.setActivity("Running 3 tools", 0);
+	const parallel = stripTerminalSequences(editor.render(80)[0]);
+	assert.match(parallel, /^  ─+ . Running 3 tools · 2\.4s ──  $/);
+
+	// Narrow width falls back to plain hairline with >= 4 dashes.
+	const narrow = stripTerminalSequences(editor.render(20)[0]);
+	assert.equal(narrow, `  ${"─".repeat(16)}  `);
+
+	// Thinking status takes precedence over tool/general activity when working indicator is active.
+	editor.setWorkingStatusIndicator({ kind: "working", renderInBorder: () => "◇ Thinking…" } as never);
+	editor.setThinkingSince(1900);
+	const thinkingTop = stripTerminalSequences(editor.render(80)[0]);
+	assert.match(thinkingTop, /^  ─+ ◇ Thinking… 0\.5s ──  $/);
+
+	// Clearing activity restores plain hairline.
+	editor.setThinkingSince(undefined);
+	editor.setActivity(undefined);
+	const idleTop = stripTerminalSequences(editor.render(80)[0]);
+	assert.equal(idleTop, `  ${"─".repeat(76)}  `);
+});

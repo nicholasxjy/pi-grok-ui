@@ -412,3 +412,18 @@ test("/ui-theme switches between dark, light, and system without wrapping termin
 		await emit("session_shutdown");
 	}
 });
+
+test("formatStatuslineTelemetry preserves exact width bounds across all breakpoints", () => {
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const input = {
+		location: { directory: "~/Projects/very-long-workspace-folder", branch: "feature/slate-ui", diff: "+14 −3" },
+		model: "Claude Opus 4 · anthropic (xhigh)",
+		usage: { tokens: 12000, contextWindow: 16400, percent: 73 },
+		statuses: "MCP ready",
+		welcome: true,
+	};
+	for (const width of [120, 100, 80, 70, 60, 38, 24]) {
+		const row = formatStatuslineTelemetry(input, width, theme);
+		assert.ok(visibleWidth(row) <= width, `width=${width} overflow: ${stripTerminalSequences(row)}`);
+	}
+});

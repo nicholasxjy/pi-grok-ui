@@ -12,6 +12,7 @@ const FRAME_CHROME = FRAME_TEXT_COLUMN + FRAME_MARGIN.length;
 const MIN_FRAME_WIDTH = 14;
 const MIN_EDITOR_CONTENT_WIDTH = 4;
 const COMMAND_MENU_LIMIT = 8;
+const ACTIVITY_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const cursorAtEnd = renderFakeCursor(" ");
 const [fakeCursorStart, fakeCursorEnd] = cursorAtEnd.split(" ");
@@ -310,6 +311,8 @@ export class SlateEditor extends CustomEditor {
 	private readonly getSkillHint?: (token: string) => string | undefined;
 	private readonly hostKeys: KeybindingsManager;
 	private thinkingSince?: number;
+	private activityLabel?: string;
+	private activitySince?: number;
 	private indicator?: Parameters<CustomEditor["setWorkingStatusIndicator"]>[0];
 	private readonly nativeScroll: { text?: string };
 	private configuredPaddingX = super.getPaddingX();
@@ -365,6 +368,14 @@ export class SlateEditor extends CustomEditor {
 	setThinkingSince(start?: number): void {
 		this.thinkingSince = start;
 		this.setWorkingStatusIndicator(this.indicator);
+	}
+
+	setActivity(label?: string, since?: number): void {
+		const nextSince = label ? since : undefined;
+		if (this.activityLabel === label && this.activitySince === nextSince) return;
+		this.activityLabel = label;
+		this.activitySince = nextSince;
+		this.tui.requestRender();
 	}
 
 	override handleInput(data: string): void {
@@ -541,19 +552,30 @@ export class SlateEditor extends CustomEditor {
 		theme: Theme,
 		showThinkingStatus: boolean,
 	): string {
-		if (!showThinkingStatus || this.thinkingSince === undefined || !this.indicator) {
-			return `${FRAME_MARGIN}${frameBorder("─".repeat(ruleWidth))}${FRAME_MARGIN}`;
+		if (showThinkingStatus && this.thinkingSince !== undefined && this.indicator) {
+			const seconds = (performance.now() - this.thinkingSince) / 1000;
+			const elapsed = seconds < 10 ? seconds.toFixed(1) : Math.floor(seconds);
+			const rawLabel = this.indicator.renderInBorder(Math.max(4, ruleWidth - 10)) + theme.fg("dim", ` ${elapsed}s`);
+			const badge = ` ${rawLabel} `;
+			const badgeWidth = visibleWidth(badge);
+			if (badgeWidth + 6 <= ruleWidth) {
+				const fill = ruleWidth - badgeWidth - 2;
+				return `${FRAME_MARGIN}${frameBorder("─".repeat(fill))}${badge}${frameBorder("──")}${FRAME_MARGIN}`;
+			}
+		} else if (this.activitySince !== undefined && this.activityLabel) {
+			const now = performance.now();
+			const spinner = ACTIVITY_FRAMES[Math.floor(now / 80) % ACTIVITY_FRAMES.length];
+			const seconds = Math.max(0, (now - this.activitySince) / 1000);
+			const elapsed = seconds < 10 ? seconds.toFixed(1) : Math.floor(seconds);
+			const rawLabel = `${theme.fg("accent", spinner)} ${theme.fg("muted", this.activityLabel)}${theme.fg("dim", ` · ${elapsed}s`)}`;
+			const badge = ` ${rawLabel} `;
+			const badgeWidth = visibleWidth(badge);
+			if (badgeWidth + 8 <= ruleWidth) {
+				const fill = ruleWidth - badgeWidth - 2;
+				return `${FRAME_MARGIN}${frameBorder("─".repeat(fill))}${badge}${frameBorder("──")}${FRAME_MARGIN}`;
+			}
 		}
-		const seconds = (performance.now() - this.thinkingSince) / 1000;
-		const elapsed = seconds < 10 ? seconds.toFixed(1) : Math.floor(seconds);
-		const rawLabel = this.indicator.renderInBorder(Math.max(4, ruleWidth - 10)) + theme.fg("dim", ` ${elapsed}s`);
-		const badge = ` ${rawLabel} `;
-		const badgeWidth = visibleWidth(badge);
-		if (badgeWidth + 4 > ruleWidth) {
-			return `${FRAME_MARGIN}${frameBorder("─".repeat(ruleWidth))}${FRAME_MARGIN}`;
-		}
-		const fill = ruleWidth - badgeWidth - 2;
-		return `${FRAME_MARGIN}${frameBorder("─".repeat(fill))}${badge}${frameBorder("──")}${FRAME_MARGIN}`;
+		return `${FRAME_MARGIN}${frameBorder("─".repeat(ruleWidth))}${FRAME_MARGIN}`;
 	}
 
 	private renderBottomHairline(
