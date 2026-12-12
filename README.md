@@ -66,7 +66,7 @@ Sent prompts preserve literal Markdown and inline `@file` references. Fullscreen
 
 `/hotkeys` lists active bindings. To add a second expansion key, merge `{"app.tools.expand": ["ctrl+o", "ctrl+shift+o"]}` into `~/.pi/agent/keybindings.json`. [Pi keybindings reference](https://docs.pi.dev/latest/keybindings)
 
-The Git bar shows the branch and net lines added or removed across staged and unstaged changes to tracked files, relative to `HEAD`. Tool rows show commands, diffs, errors, and nested calls. Title a shell command with a leading `# Summary: ...` or a Codemode script with `// Summary: ...` (after `// @options:` if present). Load `pi-grok-ui` before extensions whose tool renderers stop the resolver chain.
+The Git bar shows the branch and net lines added or removed across staged and unstaged changes to tracked files, relative to `HEAD`. Completed tool and Codemode calls fold to a single summary line (including edit diff counts and Codemode call counts) while live output and errors stay visible; press `Ctrl+O` or click a tool row to expand commands, diffs, nested calls, and full output. Title a shell command with a leading `# Summary: ...` or a Codemode script with `// Summary: ...` (after `// @options:` if present). Load `pi-grok-ui` before extensions whose tool renderers stop the resolver chain.
 
 ## Development
 

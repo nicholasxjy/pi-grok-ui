@@ -1179,7 +1179,33 @@ interface ToolActivity {
 	callPhase?: number;
 	requestFrame?: () => void;
 }
+interface ToolSummary {
+	editDiff?: { added: number; removed: number };
+	codemodeCalls?: number;
+	codemodeErrors?: number;
+	startedId?: string;
+	agentFailed?: boolean;
+	agentBadge?: { text: string; color: ThemeColor };
+}
+interface ToolExecutionMeta {
+	summary?: ToolSummary;
+	applySummary?: (summary: ToolSummary) => void;
+}
 const toolActivities = new WeakMap<object, ToolActivity>();
+const toolMeta = new WeakMap<object, ToolExecutionMeta>();
+
+function summaryEqual(a?: ToolSummary, b?: ToolSummary): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return a.editDiff?.added === b.editDiff?.added &&
+		a.editDiff?.removed === b.editDiff?.removed &&
+		a.codemodeCalls === b.codemodeCalls &&
+		a.codemodeErrors === b.codemodeErrors &&
+		a.startedId === b.startedId &&
+		a.agentFailed === b.agentFailed &&
+		a.agentBadge?.text === b.agentBadge?.text &&
+		a.agentBadge?.color === b.agentBadge?.color;
+}
 
 class ToolRows implements Component {
 	private activity?: ToolActivity;
@@ -1538,62 +1564,119 @@ function headline(name: string, args: Fields, cwd: string, runVerb = "Ran"): { t
 	return subject ? { text: `${label} · ${subject}`, verb: label } : { text: `Call ${label}`, verb: "Call" };
 }
 
-function buildCallHeader(name: string, args: Fields, theme: Theme, context: Context): HeaderSpan[] {
+function countDiffChanges(diff: string): { added: number; removed: number } {
+	let added = 0;
+	let removed = 0;
+	for (const line of diff.split(/\r?\n/)) {
+		const first = line[0];
+		if (first === "+" && !line.startsWith("+++")) added++;
+		else if (first === "-" && !line.startsWith("---")) removed++;
+	}
+	return { added, removed };
+}
+
+function summarizeCodemodeCalls(calls: unknown): { total: number; errors: number } | undefined {
+	if (!Array.isArray(calls)) return undefined;
+	let total = 0;
+	let errors = 0;
+	for (const rawCall of calls) {
+		if (!rawCall || typeof rawCall !== "object") continue;
+		const call = rawCall as Fields;
+		if (!singleLine(string(call.name))) continue;
+		total++;
+		if (string(call.status) === "error") errors++;
+	}
+	return { total, errors };
+}
+
+function countImages(content: AgentToolResult<unknown>["content"]): number {
+	let images = 0;
+	for (const item of content) {
+		if (item.type === "image") images++;
+	}
+	return images;
+}
+
+function buildCallHeader(
+	name: string,
+	args: Fields,
+	theme: Theme,
+	context: Context,
+	folded = false,
+	summary?: ToolSummary,
+): HeaderSpan[] {
 	const extra = grokExtra(theme);
 	const running = toolRunning(context);
 	const info = headline(name, args, context.cwd, running ? "Running" : context.isPartial ? "Run" : "Ran");
 	const glyph = context.isPartial && !running ? "◇ " : "◆ ";
 	const time = context.durationMs;
-	const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? `  ·  ${duration(time)}` : "";
+	const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? ` · ${duration(time)}` : "";
+	const effectiveError = context.isError || summary?.agentFailed === true;
 
 	const text = singleLine(info.text);
 	const verb = info.verb;
-	if (executionTools.has(name)) {
-		const diamondColor = running ? toolActivityColor(theme) : statusColor(context);
-		return [
-			{ text: glyph, color: diamondColor },
-			{ text: verb, color: "toolTitle", bold: true },
-			{ text: text.slice(verb.length) + suffix, color: "toolTitle" },
-		];
-	}
+	const rest = text.slice(verb.length);
 
-	const isCollapsedMuted = !context.expanded && !context.isPartial && !context.isError && (name === "read" || name === "write");
-
-	if (isCollapsedMuted) {
+	if (folded) {
 		const spans: HeaderSpan[] = [
 			{ text: glyph, color: "muted" },
 			{ text: verb, color: "muted", bold: true },
-			{ text: text.slice(verb.length) + suffix, color: "muted" },
 		];
+		if (rest) spans.push({ text: rest, color: "muted" });
 		if (name === "write") {
 			const content = string(args.content);
 			if (content) {
 				const count = content.replace(/\r?\n$/, "").split(/\r?\n/).length;
 				spans.push({ text: ` +${count}`, color: "success" });
 			}
+		} else if (name === "edit" && summary?.editDiff) {
+			const { added, removed } = summary.editDiff;
+			if (added > 0) spans.push({ text: ` +${added}`, color: "toolDiffAdded" });
+			if (removed > 0) spans.push({ text: ` -${removed}`, color: "toolDiffRemoved" });
+		} else if (name === "bg_run" && summary?.startedId) {
+			spans.push({ text: ` · ${summary.startedId}`, color: "muted" });
+		} else if (name === "codemode" && summary?.codemodeCalls) {
+			const calls = summary.codemodeCalls;
+			spans.push({ text: ` · ${calls} ${calls === 1 ? "call" : "calls"}`, color: "muted" });
+			if (summary.codemodeErrors) {
+				spans.push({ text: " · ", color: "muted" });
+				spans.push({ text: `${summary.codemodeErrors} failed`, color: "warning" });
+			}
+		} else if (name === "Agent" && summary?.agentBadge) {
+			spans.push({ text: " · ", color: "muted" });
+			spans.push({ text: summary.agentBadge.text, color: summary.agentBadge.color });
 		}
+		if (suffix) spans.push({ text: suffix, color: "muted" });
 		return spans;
 	}
 
-	const diamondSpan: HeaderSpan = context.isError
+	if (executionTools.has(name)) {
+		const diamondColor: ThemeColor = effectiveError ? "error" : running ? toolActivityColor(theme) : statusColor(context);
+		return [
+			{ text: glyph, color: diamondColor },
+			{ text: verb, color: "toolTitle", bold: true },
+			{ text: rest + suffix, color: "toolTitle" },
+		];
+	}
+
+	const diamondSpan: HeaderSpan = effectiveError
 		? { text: glyph, color: "error" }
 		: context.isPartial
 			? { text: glyph, color: running ? toolActivityColor(theme) : "accent" }
 			: { text: glyph, color: "muted", hex: extra?.accentTool };
 
-	const verbColor: ThemeColor = context.isError ? "error" : "toolTitle";
-	const rest = text.slice(verb.length);
+	const verbColor: ThemeColor = effectiveError ? "error" : "toolTitle";
 	const spans: HeaderSpan[] = [
 		diamondSpan,
 		{ text: verb, color: verbColor, bold: true },
 	];
 
-	if (info.path && !context.isError && rest.startsWith(` ${info.path}`)) {
+	if (info.path && !effectiveError && rest.startsWith(` ${info.path}`)) {
 		spans.push({ text: " ", color: "toolTitle" });
 		spans.push({ text: info.path, color: "toolTitle", hex: extra?.path });
 		const tail = rest.slice(1 + info.path.length) + suffix;
 		if (tail) spans.push({ text: tail, color: "muted" });
-	} else if ((name === "grep" || name === "search") && !context.isError) {
+	} else if ((name === "grep" || name === "search") && !effectiveError) {
 		const match = /^ ("(?:[^"\\]|\\.)*")(.*)$/.exec(rest);
 		if (match) {
 			spans.push({ text: " ", color: "toolTitle" });
@@ -1603,6 +1686,11 @@ function buildCallHeader(name: string, args: Fields, theme: Theme, context: Cont
 		} else if (rest + suffix) {
 			spans.push({ text: rest + suffix, color: verbColor });
 		}
+	} else if (name === "codemode" && !context.isPartial && summary?.codemodeCalls) {
+		const calls = summary.codemodeCalls;
+		const callLabel = ` · ${calls} ${calls === 1 ? "call" : "calls"}`;
+		const failLabel = summary.codemodeErrors && !effectiveError ? ` · ${summary.codemodeErrors} failed` : "";
+		spans.push({ text: rest + callLabel + failLabel + suffix, color: verbColor });
 	} else {
 		if (rest + suffix) spans.push({ text: rest + suffix, color: verbColor });
 	}
@@ -1822,6 +1910,17 @@ const agentStatuses = new Map<string, readonly [string, ThemeColor]>([
 	["aborted", ["Aborted at turn limit", "warning"]], ["stopped", ["Stopped", "muted"]], ["error", ["Failed", "error"]],
 ]);
 
+function agentCollapsedBadge(details: Fields): { text: string; color: ThemeColor } | undefined {
+	const status = string(details.status);
+	const outcome = agentStatuses.get(status);
+	if (!outcome || status === "completed" || status === "running" || status === "error") return undefined;
+	const parts = status === "background"
+		? [outcome[0], string(details.agentId), string(details.modelName)]
+		: [outcome[0], string(details.agentId)];
+	const text = parts.map(singleLine).filter(Boolean).join(" · ");
+	return text ? { text, color: status === "steered" || status === "aborted" ? "warning" : "muted" } : undefined;
+}
+
 function agentStatusBlock(details: Fields, expanded: boolean): Block | undefined {
 	const status = string(details.status);
 	const outcome = agentStatuses.get(status);
@@ -1991,41 +2090,90 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 		renderCall(value: unknown, theme, context: Context) {
 			const args = fields(value);
 			const body = nativeCall && renderNativeBody(context, ctx => nativeCall(value, theme, ctx));
-			// Custom call renderers control which arguments are safe to display.
+			const hasNativeUi = Boolean(body || (nativeResult && !agent));
 			const full = fullscreen();
-			const header = buildCallHeader(name, body ? {} : args, theme, context);
-			const blocks = [block(header.map((s) => s.text).join(""), "toolTitle", { header })];
-			if (body) {
-				blocks.push(block("", "toolOutput", { native: body, rail: "borderMuted" }));
-			} else if (shell && args.command) {
-				const command = string(args.command);
-				blocks.push(preview(context.expanded ? command : scriptHeader(command, false).rest, "mdCode", context.expanded ? undefined : 2, {
-					rail: statusColor(context), shell,
-				}));
-				if (name === "bg_run" && context.expanded) {
-					if (string(args.cwd)) blocks.push(preview(`Working directory · ${args.cwd}`, "muted"));
-					if (string(args.wake_on)) blocks.push(preview(`Wake on · ${args.wake_on}`, "muted"));
-				}
-			} else if (context.expanded && agentActions.has(name)) {
-				const { prompt, message, script, ...options } = args;
-				const body = string(prompt) || string(message) || string(script);
-				if (body) blocks.push(preview(body, script ? "mdCode" : "toolOutput"));
-				if (Object.keys(options).length) blocks.push(preview(JSON.stringify(options, null, 2), "muted"));
-			} else if (context.expanded) {
-				const code = name === "codemode" ? string(args.code) : string(args.content);
-				if ((name === "codemode" || name === "write") && code) {
-					blocks.push(preview(code, "mdCode"));
-				} else if (!fileActions.has(name) && Object.keys(args).length) {
-					blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
-				}
+			let meta = toolMeta.get(context.state);
+			if (!meta) {
+				meta = {};
+				toolMeta.set(context.state, meta);
 			}
-			return rows(theme, context, blocks, full, hasRail, { nativeBody: body, requestFrame });
+			const buildCall = (summary: ToolSummary | undefined, reuse?: Component) => {
+				const effectiveFailed = context.isError || summary?.agentFailed === true;
+				const folded = !context.expanded && !context.isPartial && !effectiveFailed && !hasNativeUi;
+				// Custom call renderers control which arguments are safe to display.
+				const header = buildCallHeader(name, body ? {} : args, theme, context, folded, summary);
+				const blocks = [block(header.map((s) => s.text).join(""), "toolTitle", { header })];
+				if (body) {
+					blocks.push(block("", "toolOutput", { native: body, rail: "borderMuted" }));
+				} else if (shell && args.command && !folded) {
+					const command = string(args.command);
+					blocks.push(preview(context.expanded ? command : scriptHeader(command, false).rest, "mdCode", context.expanded ? undefined : 2, {
+						rail: statusColor(context), shell,
+					}));
+					if (name === "bg_run" && context.expanded) {
+						if (string(args.cwd)) blocks.push(preview(`Working directory · ${args.cwd}`, "muted"));
+						if (string(args.wake_on)) blocks.push(preview(`Wake on · ${args.wake_on}`, "muted"));
+					}
+				} else if (context.expanded && agentActions.has(name)) {
+					const { prompt, message, script, ...options } = args;
+					const body = string(prompt) || string(message) || string(script);
+					if (body) blocks.push(preview(body, script ? "mdCode" : "toolOutput"));
+					if (Object.keys(options).length) blocks.push(preview(JSON.stringify(options, null, 2), "muted"));
+				} else if (context.expanded) {
+					const code = name === "codemode" ? string(args.code) : string(args.content);
+					if ((name === "codemode" || name === "write") && code) {
+						blocks.push(preview(code, "mdCode"));
+					} else if (!fileActions.has(name) && Object.keys(args).length) {
+						blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
+					}
+				}
+				const showRail = hasRail && !folded;
+				const frameColor: ThemeColor = effectiveFailed ? "error" : statusColor(context);
+				return rows(theme, reuse ? { ...context, lastComponent: reuse } : context, blocks, full, showRail, {
+					frameColor, nativeBody: body, requestFrame,
+				});
+			};
+			const component = buildCall(meta.summary);
+			meta.applySummary = (nextSummary) => {
+				if (summaryEqual(meta.summary, nextSummary)) return;
+				meta.summary = nextSummary;
+				buildCall(nextSummary, component);
+			};
+			return component;
 		},
 		renderResult(result, { expanded, isPartial }, theme, context: Context) {
 			const details = fields(result.details);
 			const framed = fullscreen();
 			const status = name === "Agent" ? string(details.status) : "";
 			const failed = context.isError || status === "error";
+			const diff = name === "edit" ? string(details.diff) : "";
+			const nextSummary: ToolSummary = {};
+			if (name === "edit" && !context.isError && diff) {
+				nextSummary.editDiff = countDiffChanges(diff);
+			}
+			if (name === "codemode" && !isPartial) {
+				const counts = summarizeCodemodeCalls(details.calls);
+				if (counts && counts.total > 0) {
+					nextSummary.codemodeCalls = counts.total;
+					if (counts.errors > 0) nextSummary.codemodeErrors = counts.errors;
+				}
+			}
+			if (name === "bg_run" && !isPartial && !context.isError) {
+				nextSummary.startedId = singleLine(string(details.id)) || undefined;
+			}
+			if (name === "Agent") {
+				if (status === "error") nextSummary.agentFailed = true;
+				else if (!isPartial) nextSummary.agentBadge = agentCollapsedBadge(details);
+			}
+			let meta = toolMeta.get(context.state);
+			if (!meta) {
+				meta = { summary: nextSummary };
+				toolMeta.set(context.state, meta);
+			} else if (meta.applySummary) {
+				meta.applySummary(nextSummary);
+			} else {
+				meta.summary = nextSummary;
+			}
 			const color: ThemeColor = failed ? "error" : shell ? "text" : "toolOutput";
 			const background = (framed || isPartial) && !(executionStyle && failed) ? "toolPendingBg" : undefined;
 			// Only the provider can draw its live workflow tree and foreground handoff hint.
@@ -2037,6 +2185,24 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 				const blocks = [block("", color, { native: body, rail: agent ? railColor : "borderMuted", background })];
 				return rows(theme, context, blocks, framed, hasRail, { separateResult: true, nativeBody: body, requestFrame });
 			}
+			const folded = !expanded && !isPartial && !failed;
+			if (folded) {
+				const blocks: Block[] = [];
+				const images = countImages(result.content);
+				if (images) blocks.push(block(`${images} ${images === 1 ? "image" : "images"}`, "dim"));
+				const unsupported = singleLine(string(details.imageUnsupportedByModel));
+				if (unsupported) blocks.push(preview(`${unsupported} received an image placeholder`, "warning"));
+				const full = string(details.fullOutputPath);
+				const saveError = string(details.fullOutputError);
+				if (full) blocks.push(preview(`Full output · ${full}`, "warning"));
+				if (saveError) blocks.push(preview(`Could not save full output · ${saveError}`, "error", 2));
+				if (fields(details.truncation).truncated) {
+					blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
+				}
+				return rows(theme, context, blocks, framed, false, {
+					separateResult: true, codemodeCache: undefined, requestFrame,
+				});
+			}
 			const prevCodemode = context.lastComponent instanceof ToolRows ? context.lastComponent.codemodeCache : undefined;
 			const codemode = name === "codemode" ? codemodeCalls(details, expanded, isPartial, context.cwd, background, prevCodemode) : undefined;
 			const blocks = codemode?.blocks ?? [];
@@ -2045,18 +2211,13 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 			if (summary) blocks.push(summary);
 			const hiddenRead = name === "read" && !context.isError && !expanded;
 			const emptyShell = framed && details.grokEmptyShellOutput === true && shell && hasEmptyShellPlaceholder(result.content);
-			const startedId = name === "bg_run" && !expanded && !isPartial && !context.isError ? string(details.id) : "";
-			const compactLaunch = status === "background" && string(details.agentId) && !expanded && !isPartial && !failed;
-			const hideOutput = compactLaunch || emptyShell || hiddenRead || (name === "codemode" && isPartial);
+			const hideOutput = emptyShell || hiddenRead || (name === "codemode" && isPartial);
 			const useHeadTail = executionStyle && !expanded && !failed;
 			const keepEnd = !expanded && !useHeadTail && (executionStyle || failed);
 			let maxChars = expanded ? Infinity : PREVIEW_CHARS;
 			if (hideOutput) maxChars = 0;
 			const output = getText(result.content, name, maxChars, keepEnd, useHeadTail);
-			const diff = name === "edit" ? string(details.diff) : "";
-			if (startedId) {
-				blocks.push(preview(`Started ${singleLine(startedId)}`, color, 1, { rail: statusColor(context), background }));
-			} else if (diff && !context.isError) {
+			if (diff && !context.isError) {
 				blocks.push(preview(diff, "toolDiffContext", expanded ? undefined : 7, { diff: true, background }));
 				if (expanded && output.text && output.text !== diff) blocks.push(preview(output.text, color, undefined, { background }));
 			} else if (name === "read" && expanded && !context.isError && !output.images && output.text) {

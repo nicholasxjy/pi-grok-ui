@@ -550,65 +550,65 @@ def verify(term):
     literal = next(index for index, row in enumerate(rows) if "Ran Print a literal placeholder" in row)
     bash = next(index for index, row in enumerate(rows) if "Ran Print the fixture output" in row)
     code = next(index for index, row in enumerate(rows) if "Code Mode · Read the nested fixture" in row)
-    rail = re.match(r"^( +┃)  ◆ Ran Run a silent command", rows[silent])
-    assert rail and read < silent < literal < bash < code, screen
-    assert rows[read].startswith("     ◆ Read sample.txt"), screen
-    gutter = rail[1] + "  "
+    assert read < silent < literal < bash < code, screen
+    assert rows[read].rstrip() == "     ◆ Read sample.txt", screen
+    assert rows[silent].rstrip() == "     ◆ Ran Run a silent command", screen
+    assert rows[literal].rstrip() == "     ◆ Ran Print a literal placeholder", screen
+    assert rows[bash].rstrip() == "     ◆ Ran Print the fixture output", screen
+    assert rows[code].startswith("     ◆ Code Mode · Read the nested fixture · 1 call"), screen
     assert silent == read + 2 and not rows[read + 1].strip(), screen
-    assert [row.rstrip() for row in rows[silent:literal]] == [
-        gutter + "◆ Ran Run a silent command", gutter + "$ true", "",
-    ], screen
-    assert [row.rstrip() for row in rows[literal:bash]] == [
-        gutter + "◆ Ran Print a literal placeholder",
-        gutter + r"$ printf '%s\n' '(no output)'",
-        rail[1],
-        gutter + "(no output)",
-        "",
-    ], screen
-    assert [row.rstrip() for row in rows[bash:bash + 4]] == [
-        gutter + "◆ Ran Print the fixture output",
-        gutter + r"$ printf '%s%s\n' 'pty-bash-' 'output'",
-        rail[1],
-        gutter + "pty-bash-output",
-    ], screen
-    assert code == bash + 5 and not rows[bash + 4].strip(), screen
-    assert rows[code].startswith(gutter + "◆ Code Mode · Read the nested fixture"), screen
-    code_preview = rows[code + 1:]
-    assert code_preview[0].rstrip() == rail[1], screen
-    assert re.match(re.escape(gutter) + r"✓\s+Read nested\.txt", code_preview[1]), screen
-    assert [row.rstrip() for row in code_preview[2:4]] == [rail[1], gutter + "pty-code-output"], screen
+    assert literal == silent + 2 and not rows[silent + 1].strip(), screen
+    assert bash == literal + 2 and not rows[literal + 1].strip(), screen
+    assert code == bash + 2 and not rows[bash + 1].strip(), screen
+    assert all(marker not in screen for marker in ("$ printf", "pty-bash-output", "pty-code-output", SCRIPT_DETAIL)), screen
     styled = term.screen(styled=True)
     canvas = theme_canvas_bg("night")
     assert_backgrounds(styled, {
-        gutter + "◆ Ran Print the fixture output": canvas,
-        gutter + "$ printf": canvas,
+        "     ◆ Ran Print the fixture output": canvas,
+        "     ◆ Code Mode · Read the nested fixture · 1 call": canvas,
     })
-    assert_tool_background(styled, gutter + "(no output)", "night", WIDE)
-    assert_tool_background(styled, "pty-bash-output", "night", WIDE)
-    assert_tool_background(styled, "pty-code-output", "night", WIDE)
-    assert SCRIPT_DETAIL not in screen, screen
-    expanded_height = HEIGHT + 12
+    expanded_height = HEIGHT + 18
     term.resize(WIDE, expanded_height)
     term.wait("taller viewport for expanded tool rows", lambda screen: len(screen.splitlines()) == expanded_height)
     term.key("C-o")
-    screen = term.wait("Ctrl+O exposes the code script and read content", lambda screen: (
+    screen = term.wait("Ctrl+O exposes the code script, bash output, and read content", lambda screen: (
         "Read sample.txt" in screen and SCRIPT_DETAIL in screen and "pty-read-output" in screen
+        and "pty-bash-output" in screen and "pty-code-output" in screen
     ))
     rows = screen.splitlines()
     read = next(index for index, row in enumerate(rows) if "Read sample.txt" in row)
+    bash = next(index for index, row in enumerate(rows) if "Ran Print the fixture output" in row)
+    code = next(index for index, row in enumerate(rows) if "Code Mode · Read the nested fixture" in row)
+    rail = re.match(r"^( +┃)  ◆ Ran Print the fixture output", rows[bash])
+    assert rail, screen
+    gutter = rail[1] + "  "
     assert [row.rstrip() for row in rows[read + 1:read + 3]] == ["", "     1  pty-read-output"], screen
-    assert_tool_background(term.screen(styled=True), "pty-read-output", "night", WIDE, railed=False)
+    assert [row.rstrip() for row in rows[bash:bash + 5]] == [
+        gutter + "◆ Ran Print the fixture output",
+        gutter + "$ # Summary: Print the fixture output",
+        gutter + r"printf '%s%s\n' 'pty-bash-' 'output'",
+        rail[1],
+        gutter + "pty-bash-output",
+    ], screen
+    code_body = "\n".join(row.rstrip() for row in rows[code + 1:])
+    assert re.search(rf"(?m)^{re.escape(gutter)}✓\s+Read nested\.txt", code_body), screen
+    assert f"\n{rail[1]}\n{gutter}pty-code-output\n" in code_body, screen
+    expanded_styled = term.screen(styled=True)
+    assert_tool_background(expanded_styled, "pty-read-output", "night", WIDE, railed=False)
+    assert_tool_background(expanded_styled, "pty-bash-output", "night", WIDE)
+    assert_tool_background(expanded_styled, f"{gutter}pty-code-output", "night", WIDE)
     term.key("C-o")
-    term.wait("Ctrl+O hides the script again", lambda screen: (
-        "Code Mode" in screen and SCRIPT_DETAIL not in screen and FINISHED in screen
+    term.wait("Ctrl+O folds the tool outputs again", lambda screen: (
+        "Code Mode" in screen and SCRIPT_DETAIL not in screen
+        and "pty-bash-output" not in screen and "pty-code-output" not in screen and FINISHED in screen
     ))
     term.resize(NARROW)
     term.wait("38-column transcript and prompt frame", lambda screen: (
-        composer(screen, NARROW) and "✓ Read" in screen and FINISHED in screen
+        composer(screen, NARROW) and "Code Mode" in screen and FINISHED in screen
     ))
     term.resize(WIDE)
     term.wait("100-column transcript and prompt frame", lambda screen: (
-        composer(screen, WIDE) and "pty-bash-output" in screen and FINISHED in screen
+        composer(screen, WIDE) and "Code Mode · Read the nested fixture · 1 call" in screen and FINISHED in screen
     ))
     print("PASS rendered read, bash and nested codemode status with Ctrl+O")
 
@@ -628,11 +628,11 @@ def verify(term):
     term.key("Enter")
     term.wait("/resume shows the saved session", lambda screen: "Resume Session" in screen and SESSION_NAME in screen)
     term.key("Enter")
-    term.wait("resuming restores the rendered transcript", lambda screen: (
+    screen = term.wait("resuming restores the rendered transcript", lambda screen: (
         composer(screen, WIDE) and FINISHED in screen and "Resumed session" in screen
-        and "Ran Print the fixture output" in screen and "Code Mode · Read the nested fixture" in screen
-        and "✓ Read nested.txt" in screen
+        and "Ran Print the fixture output" in screen and "Code Mode · Read the nested fixture · 1 call" in screen
     ))
+    assert "pty-bash-output" not in screen and "pty-code-output" not in screen, screen
     screen = term.wait("restored turn duration", lambda screen: "Worked for" in screen)
     assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
     assert_footer_shortcuts(screen, WIDE, SHORTCUTS[2:])
@@ -941,10 +941,8 @@ def assert_reasoning_backgrounds(styled, palette):
         "reasoning-begin": canvas,
         ANSWER_START + " bold " + ANSWER_TAIL: canvas,
         "Ran Print reasoning fixture output": canvas,
-        "┃  $ printf": canvas,
         "Worked for": canvas,
     })
-    assert_tool_background(styled, REASONING_TOOL_OUTPUT, palette, WIDE)
 
 
 def new_then_resume(term, *, finished=ANSWER_FINISHED, before_resume=None):
@@ -1218,7 +1216,7 @@ def verify_reasoning(term):
     first_label = start_reasoning_answer(term)
     (term.workspace / "finish-answer").touch()
     screen = term.wait("both completed thoughts and intervening tool output", lambda screen: (
-        ANSWER_FINISHED in screen and REASONING_TOOL_OUTPUT in screen and "Worked for" in screen
+        ANSWER_FINISHED in screen and "Ran Print reasoning fixture output" in screen and "Worked for" in screen
         and len(THOUGHT_DURATION.findall(screen)) == 2 and empty_composer(screen, WIDE)
     ))
     labels = THOUGHT_DURATION.findall(screen)
@@ -1264,6 +1262,11 @@ def verify_reasoning(term):
         empty_composer(screen, WIDE) and day in term.screen(styled=True)
     ))
     assert_reasoning_backgrounds(term.screen(styled=True), "day")
+    term.key("C-o")
+    term.wait("Ctrl+O expands reasoning tool output in day palette", lambda s: REASONING_TOOL_OUTPUT in s)
+    assert_tool_background(term.screen(styled=True), REASONING_TOOL_OUTPUT, "day", WIDE)
+    term.key("C-o")
+    term.wait("Ctrl+O folds reasoning tool output back", lambda s: REASONING_TOOL_OUTPUT not in s)
     print("PASS only tool output has a panel background in both palettes", flush=True)
 
     term.type("/reload")
@@ -1446,18 +1449,29 @@ def verify_regular(term):
     term.type(PROMPT)
     term.wait("regular-mode prompt retains the CJK draft", lambda screen: minimal_prompt(screen, PROMPT))
     term.key("Enter")
-    screen = term.wait("regular-mode tool output and updated context usage in the footer", lambda screen: (
+    screen = term.wait("regular-mode folded tool headers and updated context usage in the footer", lambda screen: (
         FINISHED in screen and minimal_prompt(screen, usage="2 / 16.4k")
-        and "Code Mode" in screen and "pty-bash-output" in screen
+        and "Code Mode · Read the nested fixture · 1 call" in screen
+        and "Ran Print the fixture output" in screen
     ))
     assert "sample.txt" in screen and not composer(screen, WIDE), screen
+    assert "pty-bash-output" not in screen and "pty-code-output" not in screen, screen
+    term.key("C-o")
+    screen = term.wait("regular-mode Ctrl+O expands bash and codemode output", lambda screen: (
+        "pty-bash-output" in screen and "pty-code-output" in screen and "✓ Read nested.txt" in screen
+    ))
     lines = screen.splitlines()
     title = next(index for index, row in enumerate(lines) if "Ran Print the fixture output" in row)
-    assert [row.strip() for row in lines[title:title + 3]] == [
-        "◆ Ran Print the fixture output", r"│ $ printf '%s%s\n' 'pty-bash-' 'output'", "│ pty-bash-output",
+    assert [row.strip() for row in lines[title:title + 4]] == [
+        "◆ Ran Print the fixture output",
+        "│ $ # Summary: Print the fixture output",
+        r"│ printf '%s%s\n' 'pty-bash-' 'output'",
+        "│ pty-bash-output",
     ], screen
     assert_backgrounds(term.screen(styled=True), {"│ pty-bash-output": None})
     assert sum(row.strip() == "│ (no output)" for row in lines) == 2, screen
+    term.key("C-o")
+    term.wait("regular-mode Ctrl+O folds tool output again", lambda screen: "pty-bash-output" not in screen)
     print("PASS installed package discovery, minimal prompt and regular-mode tool output with context usage")
 
 
@@ -1496,17 +1510,18 @@ def plugin_transcript_columns(term):
         for kind in ("tool", "message", "entry")
         for variant in ("padded", "plain")
     ]
-    screen = term.wait("plugin transcript outputs", lambda screen: all(f"{label}-end" in screen for label in labels))
+    screen = term.wait("plugin transcript outputs", lambda screen: (
+        "Ran Print the transcript reference" in screen and all(f"{label}-end" in screen for label in labels)
+    ))
+    assert "pty-transcript-reference" not in screen, screen
     lines = screen.splitlines()
     styled = term.screen(styled=True).splitlines()
 
-    def locate(marker):
-        matches = [(row, line.index(marker) + 1) for row, line in enumerate(lines, 1) if marker in line]
-        assert len(matches) == 1, screen
+    def locate(marker, from_lines=lines):
+        matches = [(row, line.index(marker) + 1) for row, line in enumerate(from_lines, 1) if marker in line]
+        assert len(matches) == 1, "\n".join(from_lines)
         return matches[0]
 
-    reference_row, reference = locate("pty-transcript-reference")
-    assert lines[reference_row - 1][:reference - 1].strip() in ("┃", "│"), screen
     columns = {notice: locate(notice)[1] for notice in (
         "pty-plugin-info", "Warning: pty-plugin-warning", "Error: pty-plugin-error",
     )}
@@ -1521,6 +1536,15 @@ def plugin_transcript_columns(term):
         prefix = styled[row - 1].split(f"{label}-start", 1)[0]
         assert re.search(r"\x1b\[[\d;]*\b1(?:;\d+)*m", prefix), styled[row - 1]
         columns[label] = start
+
+    term.key("C-o")
+    expanded_screen = term.wait("expanded built-in tool body column", lambda s: "pty-transcript-reference" in s)
+    expanded_lines = expanded_screen.splitlines()
+    reference_row, reference = locate("pty-transcript-reference", expanded_lines)
+    assert expanded_lines[reference_row - 1][:reference - 1].strip() in ("┃", "│"), expanded_screen
+    term.key("C-o")
+    screen = term.wait("collapsed built-in tool hides output again", lambda s: "pty-transcript-reference" not in s)
+    lines = screen.splitlines()
     print(f"{term.mode} first visible columns (1-based), built-in tool body={reference}: {columns}", flush=True)
 
     if term.mode == "fullscreen":
@@ -1708,13 +1732,19 @@ def render_hooks_scenario(term, checks, *, probe):
     frame("resume picker", lambda s: "Resume Session" in s and SESSION_NAME in s)
     term.key("Enter")
     screen, _ = frame("resumed", lambda s: FINISHED in s and "Resumed session" in s)
-    record("resume uses saved raw results without the fixture", all(
-        marker in screen for marker in ("pty-raw-dial-success", "pty-raw-dial-error", "pty-raw-stamp", "pty-raw-plain")
-    ) and all(marker not in screen for marker in ("pty-dial-success", "pty-dial-failure", "pty-stamp-custom")), screen)
+    record("resume keeps error output visible and folds succeeded raw results without the fixture", (
+        "pty-raw-dial-error" in screen
+        and all(marker not in screen for marker in (
+            "pty-raw-dial-success", "pty-raw-stamp", "pty-raw-plain",
+            "pty-dial-success", "pty-dial-failure", "pty-stamp-custom",
+        ))
+    ), screen)
     record("resumed raw result starts collapsed", raw_tail not in screen, screen)
     term.key("C-o")
     screen, _ = frame("resumed expanded", lambda s: raw_tail in s)
-    record("Ctrl+O expands raw saved history", raw_tail in screen, screen)
+    record("Ctrl+O expands raw saved history", all(
+        marker in screen for marker in (raw_tail, "pty-raw-dial-success", "pty-raw-stamp", "pty-raw-plain")
+    ), screen)
 
 
 def git(term, *args):
