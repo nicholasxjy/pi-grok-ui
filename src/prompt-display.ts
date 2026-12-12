@@ -2,8 +2,8 @@ import type { ImageContent, UserMessage } from "@earendil-works/pi-ai";
 import { parseSkillBlock, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { startupFilePrompt } from "./prompt-attachments.ts";
 
-const TEMPLATE_ENTRY = "pi-grok-ui:prompt-template";
-const FILE_ENTRY = "pi-grok-ui:prompt-file";
+const TEMPLATE_ENTRY = "pi-slate-ui:prompt-template";
+const FILE_ENTRY = "pi-slate-ui:prompt-file";
 const COMMAND_NAME = /^\/([^\s]+)/;
 
 type Alias = { kind: "template"; text: string } | { kind: "file"; text: string; image: boolean };

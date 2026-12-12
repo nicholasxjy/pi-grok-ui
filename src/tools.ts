@@ -13,7 +13,6 @@ import type {
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Component, TerminalColorMode, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { activityPhase, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
-import { fgSlot, grokExtra } from "./palette.ts";
 import { highlightCommand } from "./shell-highlight.ts";
 import { isInlineImageRow, NativeToolBody } from "./tool-body.ts";
 
@@ -655,7 +654,6 @@ type Context = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
 type HeaderSpan = {
 	text: string;
 	color?: ThemeColor;
-	hex?: string;
 	bold?: boolean;
 	shell?: "bash" | "powershell";
 };
@@ -1069,7 +1067,6 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 			const span = row.header[i];
 			if (i === 0 && animateDiamond) rendered += span.text;
 			else if (span.shell) rendered += highlightCommand(span.text, span.shell, theme);
-			else if (span.hex) rendered += fgSlot(theme, span.hex, span.color ?? "toolTitle", span.text, { bold: span.bold });
 			else rendered += theme.style(span.text, { fg: span.color ?? "toolTitle", bold: span.bold });
 		}
 		return [rail + truncateToWidth(rendered, room)];
@@ -1162,13 +1159,13 @@ function drawBlock(row: Block, theme: Theme, width: number, rail: string, hint: 
 }
 
 export function toolRowLayout(width: number, fullscreen: boolean, pad: number, frame: string) {
-	const desiredPad = fullscreen ? (frame ? 2 : 5) : pad;
+	const desiredPad = fullscreen ? 2 : pad;
 	const padding = " ".repeat(Math.min(desiredPad, Math.max(0, width - 4)));
 	const innerWidth = width - padding.length;
 	const bar = innerWidth >= 4 ? frame : "";
-	const gutter = bar ? bar + (fullscreen ? "  " : " ") : "";
+	const gutter = bar ? `${bar} ` : "";
 	const afterGutter = innerWidth - visibleWidth(gutter);
-	const desiredRight = fullscreen ? 4 : 0;
+	const desiredRight = fullscreen ? 2 : 0;
 	const bodyWidth = afterGutter - Math.min(desiredRight, Math.max(0, afterGutter - 1));
 	return { prefix: padding + gutter, separator: bar ? padding + bar : "", bodyWidth, railColumn: bar ? padding.length : -1 };
 }
@@ -1346,7 +1343,7 @@ class ToolRows implements Component {
 			if (updatedBody === this.nativeLines) return this.rendered;
 		}
 		const rendered: string[] = [];
-		const frame = this.animation ? (this.fullscreen ? "┃" : "│") : this.frame ? theme.fg(this.frame, "┃") : "";
+		const frame = this.animation ? "│" : this.frame ? theme.fg(this.frame, this.frame === "error" ? "┃" : "│") : "";
 		const { prefix, separator, bodyWidth, railColumn } = toolRowLayout(width, this.fullscreen, this.pad, frame);
 		this.railColumn = railColumn;
 		if (this.fullscreen && this.separateResult && this.blocks.length) {
@@ -1399,7 +1396,7 @@ function headerEqual(a?: readonly HeaderSpan[], b?: readonly HeaderSpan[]): bool
 	if (a === b) return true;
 	if (!a || !b || a.length !== b.length) return false;
 	return a.every((s, i) =>
-		s.text === b[i].text && s.color === b[i].color && s.hex === b[i].hex && s.bold === b[i].bold && s.shell === b[i].shell,
+		s.text === b[i].text && s.color === b[i].color && s.bold === b[i].bold && s.shell === b[i].shell,
 	);
 }
 
@@ -1438,7 +1435,7 @@ function renderNativeBody(context: Context, render: (context: Context) => Compon
 		const component = render({ ...context, lastComponent: previous?.component });
 		return previous?.component === component ? previous : new NativeToolBody(component);
 	} catch {
-		// Match Pi's native renderer fallback, using the Grok layout for the raw arguments or result.
+		// Match Pi's native renderer fallback, using the Slate layout for the raw arguments or result.
 		return undefined;
 	}
 }
@@ -1467,7 +1464,7 @@ function hasEmptyShellPlaceholder(content: AgentToolResult<unknown>["content"]):
 export function markEmptyShellOutput(event: ToolResultEvent) {
 	if (event.parentToolCallId || event.isError || (event.toolName !== "bash" && event.toolName !== "powershell")) return;
 	if (fields(event.structuredContent).output === "" && hasEmptyShellPlaceholder(event.content)) {
-		return { details: { ...fields(event.details), grokEmptyShellOutput: true } };
+		return { details: { ...fields(event.details), slateEmptyShellOutput: true } };
 	}
 }
 
@@ -1605,75 +1602,75 @@ function buildCallHeader(
 	folded = false,
 	summary?: ToolSummary,
 ): HeaderSpan[] {
-	const extra = grokExtra(theme);
 	const running = toolRunning(context);
 	const info = headline(name, args, context.cwd, running ? "Running" : context.isPartial ? "Run" : "Ran");
-	const glyph = context.isPartial && !running ? "◇ " : "◆ ";
 	const time = context.durationMs;
 	const suffix = time !== undefined && (time >= 1000 || name === "codemode") ? ` · ${duration(time)}` : "";
 	const effectiveError = context.isError || summary?.agentFailed === true;
+	const glyph = effectiveError ? "✗ " : running ? "▸ " : context.isPartial ? "◇ " : "✓ ";
 
 	const text = singleLine(info.text);
 	const verb = info.verb;
 	const rest = text.slice(verb.length);
 
 	if (folded) {
+		const checkColor: ThemeColor = name === "edit" || name === "write" ? "success" : "dim";
 		const spans: HeaderSpan[] = [
-			{ text: glyph, color: "muted" },
-			{ text: verb, color: "muted", bold: true },
+			{ text: glyph, color: checkColor },
+			{ text: verb, color: "muted" },
 		];
 		if (rest) spans.push({ text: rest, color: "muted" });
 		if (name === "write") {
 			const content = string(args.content);
 			if (content) {
 				const count = content.replace(/\r?\n$/, "").split(/\r?\n/).length;
-				spans.push({ text: ` +${count}`, color: "success" });
+				spans.push({ text: ` +${count}`, color: "toolDiffAdded" });
 			}
 		} else if (name === "edit" && summary?.editDiff) {
 			const { added, removed } = summary.editDiff;
 			if (added > 0) spans.push({ text: ` +${added}`, color: "toolDiffAdded" });
 			if (removed > 0) spans.push({ text: ` -${removed}`, color: "toolDiffRemoved" });
 		} else if (name === "bg_run" && summary?.startedId) {
-			spans.push({ text: ` · ${summary.startedId}`, color: "muted" });
+			spans.push({ text: ` · ${summary.startedId}`, color: "dim" });
 		} else if (name === "codemode" && summary?.codemodeCalls) {
 			const calls = summary.codemodeCalls;
-			spans.push({ text: ` · ${calls} ${calls === 1 ? "call" : "calls"}`, color: "muted" });
+			spans.push({ text: ` · ${calls} ${calls === 1 ? "call" : "calls"}`, color: "dim" });
 			if (summary.codemodeErrors) {
-				spans.push({ text: " · ", color: "muted" });
+				spans.push({ text: " · ", color: "dim" });
 				spans.push({ text: `${summary.codemodeErrors} failed`, color: "warning" });
 			}
 		} else if (name === "Agent" && summary?.agentBadge) {
-			spans.push({ text: " · ", color: "muted" });
+			spans.push({ text: " · ", color: "dim" });
 			spans.push({ text: summary.agentBadge.text, color: summary.agentBadge.color });
 		}
-		if (suffix) spans.push({ text: suffix, color: "muted" });
+		if (suffix) spans.push({ text: suffix, color: "dim" });
 		return spans;
 	}
 
 	if (executionTools.has(name)) {
-		const diamondColor: ThemeColor = effectiveError ? "error" : running ? toolActivityColor(theme) : statusColor(context);
+		const indicatorColor: ThemeColor = effectiveError ? "error" : running ? toolActivityColor(theme) : "accent";
 		return [
-			{ text: glyph, color: diamondColor },
-			{ text: verb, color: "toolTitle", bold: true },
+			{ text: glyph, color: indicatorColor },
+			{ text: verb, color: effectiveError ? "error" : "toolTitle", bold: true },
 			{ text: rest + suffix, color: "toolTitle" },
 		];
 	}
 
-	const diamondSpan: HeaderSpan = effectiveError
+	const indicatorSpan: HeaderSpan = effectiveError
 		? { text: glyph, color: "error" }
 		: context.isPartial
 			? { text: glyph, color: running ? toolActivityColor(theme) : "accent" }
-			: { text: glyph, color: "muted", hex: extra?.accentTool };
+			: { text: glyph, color: "accent" };
 
 	const verbColor: ThemeColor = effectiveError ? "error" : "toolTitle";
 	const spans: HeaderSpan[] = [
-		diamondSpan,
+		indicatorSpan,
 		{ text: verb, color: verbColor, bold: true },
 	];
 
 	if (info.path && !effectiveError && rest.startsWith(` ${info.path}`)) {
 		spans.push({ text: " ", color: "toolTitle" });
-		spans.push({ text: info.path, color: "toolTitle", hex: extra?.path });
+		spans.push({ text: info.path, color: "mdCode" });
 		const tail = rest.slice(1 + info.path.length) + suffix;
 		if (tail) spans.push({ text: tail, color: "muted" });
 	} else if ((name === "grep" || name === "search") && !effectiveError) {
@@ -2082,7 +2079,6 @@ function splitShellErrorStatus(text: string): { body: string; status?: string } 
 function renderers(name: string, fullscreen: () => boolean, requestFrame?: () => void, native?: ToolRenderers): ToolRenderers {
 	const shell = commandShells.get(name);
 	const executionStyle = executionTools.has(name);
-	const hasRail = executionStyle || name === "codemode";
 	const agent = name === "Agent" || name === "SubagentWorkflow";
 	const { renderCall: nativeCall, renderResult: nativeResult } = native ?? {};
 	return {
@@ -2108,7 +2104,7 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 				} else if (shell && args.command && !folded) {
 					const command = string(args.command);
 					blocks.push(preview(context.expanded ? command : scriptHeader(command, false).rest, "mdCode", context.expanded ? undefined : 2, {
-						rail: statusColor(context), shell,
+						rail: context.isError ? "error" : context.isPartial ? "accent" : "borderMuted", shell,
 					}));
 					if (name === "bg_run" && context.expanded) {
 						if (string(args.cwd)) blocks.push(preview(`Working directory · ${args.cwd}`, "muted"));
@@ -2127,9 +2123,8 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 						blocks.push(preview(JSON.stringify(args, null, 2), "muted"));
 					}
 				}
-				const showRail = hasRail && !folded;
-				const frameColor: ThemeColor = effectiveFailed ? "error" : statusColor(context);
-				return rows(theme, reuse ? { ...context, lastComponent: reuse } : context, blocks, full, showRail, {
+				const frameColor: ThemeColor = effectiveFailed ? "error" : context.isPartial ? "accent" : "borderMuted";
+				return rows(theme, reuse ? { ...context, lastComponent: reuse } : context, blocks, full, true, {
 					frameColor, nativeBody: body, requestFrame,
 				});
 			};
@@ -2181,9 +2176,9 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 			const body = nativeResult && (!agent || liveAgent) &&
 				renderNativeBody(context, ctx => nativeResult(result, { expanded, isPartial }, theme, ctx));
 			if (body) {
-				const railColor = statusColor(context);
+				const railColor: ThemeColor = failed ? "error" : isPartial ? "accent" : "borderMuted";
 				const blocks = [block("", color, { native: body, rail: agent ? railColor : "borderMuted", background })];
-				return rows(theme, context, blocks, framed, hasRail, { separateResult: true, nativeBody: body, requestFrame });
+				return rows(theme, context, blocks, framed, true, { separateResult: true, frameColor: railColor, nativeBody: body, requestFrame });
 			}
 			const folded = !expanded && !isPartial && !failed;
 			if (folded) {
@@ -2199,8 +2194,8 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 				if (fields(details.truncation).truncated) {
 					blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 				}
-				return rows(theme, context, blocks, framed, false, {
-					separateResult: true, codemodeCache: undefined, requestFrame,
+				return rows(theme, context, blocks, framed, true, {
+					separateResult: true, frameColor: "borderMuted", codemodeCache: undefined, requestFrame,
 				});
 			}
 			const prevCodemode = context.lastComponent instanceof ToolRows ? context.lastComponent.codemodeCache : undefined;
@@ -2210,7 +2205,7 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 			const summary = name === "Agent" && !context.isError ? agentStatusBlock(details, expanded) : undefined;
 			if (summary) blocks.push(summary);
 			const hiddenRead = name === "read" && !context.isError && !expanded;
-			const emptyShell = framed && details.grokEmptyShellOutput === true && shell && hasEmptyShellPlaceholder(result.content);
+			const emptyShell = framed && details.slateEmptyShellOutput === true && shell && hasEmptyShellPlaceholder(result.content);
 			const hideOutput = emptyShell || hiddenRead || (name === "codemode" && isPartial);
 			const useHeadTail = executionStyle && !expanded && !failed;
 			const keepEnd = !expanded && !useHeadTail && (executionStyle || failed);
@@ -2225,7 +2220,7 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 			} else if (output.text.trimEnd()) {
 				const lines = failed ? 4 : 5;
 				const style: Pick<Block, "rail" | "background" | "headLines" | "tailLines"> = { background };
-				if (executionStyle) style.rail = failed ? "error" : statusColor(context);
+				if (executionStyle) style.rail = failed ? "error" : isPartial ? "accent" : "borderMuted";
 				if (useHeadTail) {
 					style.headLines = 2;
 					style.tailLines = 3;
@@ -2286,8 +2281,11 @@ function renderers(name: string, fullscreen: () => boolean, requestFrame?: () =>
 			if (fields(details.truncation).truncated) {
 				blocks.push(block("Output truncated by tool", "warning", { rail: "borderMuted" }));
 			}
-			return rows(theme, context, blocks, framed, hasRail, {
-				separateResult: true, frameColor: summary?.color, codemodeCache: codemode?.cache, requestFrame,
+			return rows(theme, context, blocks, framed, true, {
+				separateResult: true,
+				frameColor: summary?.color ?? (failed ? "error" : isPartial ? "accent" : "borderMuted"),
+				codemodeCache: codemode?.cache,
+				requestFrame,
 			});
 		},
 	};

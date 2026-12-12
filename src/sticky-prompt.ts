@@ -10,17 +10,16 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { Component, ScrollView, TerminalColorMode, TUI } from "@earendil-works/pi-tui";
-import { grokExtra } from "./palette.ts";
 
 const MAX_STICKY_CONTENT_LINES = 2;
 const MIN_VIEWPORT_HEIGHT = 5;
 const FULL_STICKY_MIN_VIEWPORT_HEIGHT = 8;
 const USER_MARGIN_X = 2;
-const USER_PAD_X = 3;
+const USER_GUTTER_X = 2;
 const OSC133_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 const KITTY_IMAGE_PREFIX = "\x1b_G";
 const ITERM2_IMAGE_PREFIX = "\x1b]1337;File=";
-const STICKY_HOOK = Symbol("pi-grok-ui:sticky-prompt");
+const STICKY_HOOK = Symbol("pi-slate-ui:sticky-prompt");
 
 function isImageLine(line: string): boolean {
 	return line.includes(KITTY_IMAGE_PREFIX) || line.includes(ITERM2_IMAGE_PREFIX);
@@ -164,17 +163,18 @@ export function formatStickyPromptLines(
 	if (contentLines.length === 0) return [];
 
 	const margin = width >= 12 ? USER_MARGIN_X : 0;
-	const padX = width >= 12 ? USER_PAD_X : 1;
 	const bandWidth = Math.max(1, width - margin * 2);
-	const textWidth = Math.max(1, bandWidth - padX * 2);
+	const markerWidth = bandWidth >= 6 ? USER_GUTTER_X : 0;
+	const rightPad = margin ? 1 : 0;
+	const textWidth = Math.max(1, bandWidth - markerWidth - rightPad);
 	const rawBg = theme.getBgAnsi("userMessageBg");
 	const bgAnsi = rawBg !== "\x1b[49m" ? rawBg : "";
 	const fgAnsi = theme.getFgAnsi("userMessageText");
 	const marginStr = " ".repeat(margin);
-	const leftPadStr = " ".repeat(padX);
+	const barStr = markerWidth ? `${theme.fg("accent", "▎ ")}${fgAnsi}` : "";
 
 	function extractBandContent(line: string): string {
-		const slice = sliceByColumn(line, margin + padX, textWidth, true);
+		const slice = sliceByColumn(line, margin + markerWidth, textWidth, true);
 		const stripped = slice.includes("\x1b") ? stripTerminalSequences(slice) : slice;
 		const trimmed = stripped.trimEnd();
 		if (!trimmed) return "";
@@ -205,7 +205,7 @@ export function formatStickyPromptLines(
 			fitted = truncateToWidth(fitted, textWidth, "…");
 		}
 
-		const rawBody = `${fitted}${appliedSuffix}`;
+		const rawBody = `${barStr}${fitted}${appliedSuffix}`;
 		let body = rawBody;
 		if (bgAnsi && rawBody.includes("\x1b")) {
 			if (body.includes("\x1b[49m")) body = body.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
@@ -213,10 +213,10 @@ export function formatStickyPromptLines(
 			if (body.includes("\x1b[m")) body = body.replaceAll("\x1b[m", `\x1b[m${bgAnsi}${fgAnsi}`);
 		}
 		const usedWidth = visibleWidth(body);
-		const rightPad = Math.max(0, bandWidth - padX - usedWidth);
-		const band = `${bgAnsi}${fgAnsi}${leftPadStr}${body}${" ".repeat(rightPad)}\x1b[0m`;
+		const rightFill = bgAnsi ? " ".repeat(Math.max(0, bandWidth - usedWidth)) : "";
+		const band = `${bgAnsi}${fgAnsi}${body}${rightFill}\x1b[0m`;
 		const full = `${marginStr}${band}${marginStr}`;
-		return usedWidth <= textWidth ? full : clampWidth(full, width);
+		return usedWidth <= bandWidth ? full : clampWidth(full, width);
 	}
 
 	let effectiveContent: string[];
@@ -228,11 +228,8 @@ export function formatStickyPromptLines(
 	) {
 		collapsed = true;
 		const bodyLines = contentLines.slice(2);
-		const chevron = `${theme.fg("accent", "❯")}${fgAnsi} `;
 		const firstBody = extractBandContent(bodyLines[0]);
-		const avail = Math.max(0, textWidth - 2);
-		const trimmedFirst = visibleWidth(firstBody) > avail ? truncateToWidth(firstBody, avail, "…") : firstBody;
-		const mergedFirst = rebuildBandLine(`${chevron}${trimmedFirst}`);
+		const mergedFirst = rebuildBandLine(firstBody);
 		effectiveContent = [mergedFirst, ...bodyLines.slice(1)];
 	} else {
 		effectiveContent = contentLines;
@@ -446,7 +443,7 @@ export function installStickyPrompt(tui: TUI, getTheme: () => Theme): StickyProm
 			}
 
 			let arrowX: number | undefined;
-			if (sticky.showArrow && grokExtra(theme)) {
+			if (sticky.showArrow) {
 				const arrowRow = topRow + sticky.lines.length;
 				if (arrowRow < maxRow - 1 && !isImageLine(out[arrowRow] ?? "")) {
 					const arrowCol = Math.min(compositeWidth - 1, Math.max(0, Math.floor(width / 2) - startCol));

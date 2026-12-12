@@ -148,7 +148,7 @@ test("registers /skills directly and refreshes loaded skills on every TUI open",
 });
 
 test("browses details without a skill command hook and keeps paths relative to the project scope and cwd", async () => {
-	const local = skill("local-probe", "project", "/project/.grok/skills/local-probe/SKILL.md", "Local fixture description for picker measurement.");
+	const local = skill("local-probe", "project", "/project/.pi/skills/local-probe/SKILL.md", "Local fixture description for picker measurement.");
 	const external = skill("review", "project", "/project-other/installed/review/README.md", "Review pending changes");
 	external.sourceInfo = { ...external.sourceInfo, origin: "package", source: "npm:review-tools" };
 	const picker = harness([
@@ -173,7 +173,7 @@ test("browses details without a skill command hook and keeps paths relative to t
 	let rendered = text(picker.render());
 	assert.match(rendered, /⌄ local-probe[^\n]*\(local\)/);
 	assert.match(rendered, /Local fixture description for picker measurement\./);
-	assert.match(rendered, /path {9}\.\/\.grok\/skills\/local-probe\/SKILL\.md/);
+	assert.match(rendered, /path {9}\.\/\.pi\/skills\/local-probe\/SKILL\.md/);
 	assert.doesNotMatch(rendered, /\/skill:local-probe/);
 
 	picker.press(keys.left);
@@ -198,7 +198,7 @@ test("browses details without a skill command hook and keeps paths relative to t
 
 test("prefills /skills arguments and opens matching groups and details without focusing the search", async () => {
 	const picker = harness([
-		skill("LOCAL-PROBE", "project", "/project/.grok/skills/local-probe/SKILL.md", "Local fixture description for picker measurement."),
+		skill("LOCAL-PROBE", "project", "/project/.pi/skills/local-probe/SKILL.md", "Local fixture description for picker measurement."),
 		skill("notes", "user", "/user/notes/SKILL.md", "Keep a Local-Probe diary"),
 		skill("archive", "temporary", "/tmp/archive/SKILL.md"),
 	]);
@@ -208,7 +208,7 @@ test("prefills /skills arguments and opens matching groups and details without f
 	const rendered = text(lines);
 	assert.match(rendered, /│ {3}search: lOcAl-PrObE/);
 	assert.match(rendered, /⌄ Project \(1 skill\)[\s\S]*⌄ LOCAL-PROBE[\s\S]*Local fixture description for picker measurement\./);
-	assert.match(rendered, /path {2,}\.\/\.grok\/skills\/local-probe\/SKILL\.md/);
+	assert.match(rendered, /path {2,}\.\/\.pi\/skills\/local-probe\/SKILL\.md/);
 	assert.match(rendered, /⌄ User \(1 skill\)[\s\S]*notes/);
 	assert.doesNotMatch(rendered, /Temporary|archive|\/skill:LOCAL-PROBE/);
 

@@ -1,33 +1,78 @@
-# Grok Build 风格的 Pi 界面
+# pi-slate-ui 设计规范与架构
 
-需求中「Pi 中有的功能如 codemode」指向 **展示层扩展**。用户仍在 Pi 里输入提示词、运行工具和恢复历史，区别体现在终端呈现。单做 **主题** 也能解决颜色问题，验证信号是更换 JSON 即可，但它无法挪动输入框内的模型标签或折叠 Codemode 的子调用。若在 Grok 自己的 Dashboard 里调度 Pi，问题会变成 **客户端适配**，信号是操作者始终留在 Grok 进程里。这里采用展示层扩展，并以真实 Grok Build 1.0.106 的欢迎页、`/` 与 `@` 补全面板、`!` Shell 模式、Markdown（含首行时间戳与 `◇ lang` 代码块）、读文件、Edit 差异轨、Bash 报错面板、Thinking 与底部动态快捷键为参考。 [Pi 扩展](https://docs.pi.dev/latest/extensions) · [Grok Build](https://github.com/xai-org/grok-build)
+`pi-slate-ui` 是面向 [Pi](https://docs.pi.dev/latest/extensions) 的编辑式排版（Editorial Typography）展示层扩展。它不修改宿主的模型调度、工具执行、按键系统或会话持久化，而是从信息架构、视觉层级、色彩校准与状态栏密度控制出发，重塑 Pi 在全屏（fullscreen）与常规滚动（regular）模式下的阅读秩序与交互效率。
 
-## 按实现影响排序的术语
+---
 
-| 顺位 | 术语 | 含义及它命名的需求 | 可以直接交给 agent 的任务 | 采用这个术语的系统 |
-| --- | --- | --- | --- | --- |
-| 1 | 展示层扩展 | 通过宿主的公开接口替换交互组件与输出呈现。它命名了「给 Pi 做一套 Grok 界面」。 | 用 Pi 扩展接口改造编辑器、页首、页脚和工具记录，并沿用宿主操作。 | [Pi Extensions](https://docs.pi.dev/latest/extensions) |
-| 2 | 工具渲染器解析器（tool renderer resolver） | 它根据工具名决定谁渲染调用和结果。它命名了内置工具、历史 MCP 工具和第三方工具如何共用布局。 | 通过 `registerToolRenderer` 统一工具记录的标题、状态和输出布局，在公共布局内组合插件组件，并为无渲染器的历史调用呈现保存的参数和结果。 | [Pi `registerToolRenderer`](https://docs.pi.dev/latest/extensions#piregistertoolrendererresolver) |
-| 3 | 逐步披露（progressive disclosure） | 默认给最重要的信息，用户主动展开时提供细节。它命名了「像 Grok 那样显示工具输出」。 | 默认压缩读取和长结果，保留展开键、错误与截断提示。 | [Nielsen Norman Group](https://www.nngroup.com/articles/progressive-disclosure/) |
-| 4 | 父子 Span | 每个 Span 是一次带时间和状态的操作，子 Span 让读者看出它归属于哪个操作。它命名了 Codemode 脚本与嵌套调用的关系。 | 在脚本下呈现子调用、状态、耗时、错误和输出，并在恢复会话时重建。 | [OpenTelemetry Traces](https://opentelemetry.io/docs/concepts/signals/traces/) |
-| 5 | 状态栏（status line） | 在固定位置显示当前会话信息。它命名了路径、分支、上下文使用和模型标签。 | 输入框下边框显示模型、provider 与思考级别，全屏顶部在空一行的边距下固定显示目录、分支、净增删行数与统一主色上下文用量，下方再留一行呼吸空行；顶部消息固定时居中显示 `▲` 收起提示。 | [Grok Build Status Line](https://raw.githubusercontent.com/xai-org/grok-build/main/crates/codegen/xai-grok-pager/docs/user-guide/25-status-line.md) |
-| 6 | 主题令牌（theme tokens） | 按语义角色分配颜色，让同一种状态在不同组件中用同一颜色。它命名了「沿用 Grok 的设计规范」中的配色规则。 | 用 `toolDiffAdded` 等 Pi 令牌定义深浅两套主题，并一起验证菜单、Markdown、差异和提示。 | [Pi Themes](https://docs.pi.dev/latest/themes) |
-| 7 | 局部结果（partial results） | 工具结束前提供仍会更新的结果。它命名了运行中的 Shell 输出和 Codemode 状态。 | 用同一个结果组件处理连续更新，再替换成最终结果，并对流式预览设上限。 | [Pi Terminal UI](https://docs.pi.dev/latest/tui) |
-| 8 | 差分渲染（differential rendering） | 比较前后画面，只把改变的终端单元写回屏幕。它命名了「性能极致」里避免无效重绘的部分。 | 复用 Pi 的渲染器，对插件的行布局按内容和宽度缓存，分开测缓存命中和真实更新。 | [Ratatui Buffer](https://docs.rs/ratatui/latest/ratatui/buffer/struct.Buffer.html#method.diff) |
-| 9 | 显示列宽（display width） | 用终端占用的列数计算中日韩字符、组合字符和 emoji 的宽度。它命名了窄窗下的边框、对齐、换行和光标。 | 用终端列宽工具换行和截断，并用中文、emoji 和调整窗口宽度测试。 | [wcwidth](https://wcwidth.readthedocs.io/en/stable/intro.html) |
-| 10 | 伪终端端到端测试（PTY end-to-end testing） | 通过真实伪终端启动应用并对解析后的终端画面断言。它命名了「自己测试，再逐个对齐」的可复验做法。 | 用隔离的 Pi 会话和可重复的模型回复驱动按键、工具和窗口缩放，并断言画面。 | [tuiwright](https://pandelisz.github.io/tuiwright/) |
+## 设计原则
 
-## 相邻领域
+### 1. 三级注意力层级（Attention Hierarchy）
 
-- **网页无障碍**采用 Disclosure 模式，明确折叠与展开状态，并提供键盘操作。它的键盘可达性适用于 Pi 工具行。网页可通过 `aria-expanded` 传达状态，终端输出没有对应的 DOM，状态需要通过文字、符号和宿主快捷键传达。带回 **逐步披露** 和 **键盘可达性**。 [W3C Disclosure Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/)
-- **分布式可观测性**使用父子 Span 串起跨服务的操作。Codemode 同样需要从脚本钻取子调用的状态、时长和错误。Pi 已提供本地调用数据，展示层可以直接使用它，分布式跟踪的跨服务传播和采样没有对应要求。带回 **父子 Span** 和 **按调用钻取**。 [OpenTelemetry Traces](https://opentelemetry.io/docs/concepts/signals/traces/)
+终端里信息过载的根因是「所有状态争夺同一种亮度与版式空间」。`pi-slate-ui` 严格划分三级层级：
 
-## 原描述里缺少的验收条件
+- **Tier 1 · 首要内容（Foreground）**
+  - 用户输入与命令：全屏采用统一 2 列对齐的左置强调条 `  ▎ ` 与微弱 `userMessageBg` 背景带（右侧仅在首行放置轻量时间戳，不添加上下空行带宽），长提示超过 3 行自动折叠并支持点击或 `←`/`→` 展开；常规模式保持加粗提示符与完整滚动历史。
+  - 模型正文与代码：完整保留终端自然留白（2 列统一左衬距），使用独立 `mdHeading`、`mdCode`、`mdLink` 与语义列表符号 `•`，移除多余装饰脚注。
+  - 运行态与报错工具：运行中工具使用强调色 `▸` 脉冲与浅面板背景；失败工具以加粗 `┃` 轨与 `error` 语义色 `✗` 默认保持展开，错误退出状态直接可读。
+- **Tier 2 · 结构与导航（Structural & Interactive）**
+  - **开边细线编辑器（`SlateEditor`）**：采用上下双水平细线（`  ───...`）构建轻盈边界，取消封闭盒框，降低视觉束缚感；聚焦行使用 `❯`（Shell `!` / `!!` 模式切换为 `▎` 与底部 `shell` 标签），失焦空状态显示 `Ask anything…`；思考进行中把实时计时嵌入上细线右侧；`/`、`/skill`、`@file` 补全菜单以 `▸ ` 标示选中项并附带对齐描述列与滚动指示条。
+  - **编辑式欢迎页（`SessionHeader`）**：全屏首次启动展示居中 `▎ Pi` 版本头、当前工作区/Git 状态、分割线、`▸ ` 交互操作列表（Resume session / Select model / Changelog / Quit）及发行说明或快捷键提示；常规输入任意首字符即瞬时退场，退场后不再占据任何顶部高度。
+  - **轻量 Sticky Prompt**：当长回复滚出视口时，顶部固定显示所属用户提示（超过 2 行时配合居中 `▲` 收起/跳转指示），点击即可回溯起点；无常驻顶部状态栏。
+  - **思考块（Thinking）**：流式输出时在 `│` 细轨内实时预览最新 3 行（前附 `…`），结束后自动折叠为单行 `◇ Thought · X.Xs`，可通过 `Ctrl+E`、点击或 `←`/`→`（空输入选中时）独立展开完整 Markdown。
+- **Tier 3 · 外围辅助（Chrome）**
+  - 已完成工具调用自动折叠为单行安静摘要（`  │ ✓ Read path`、`  │ ✓ Edit file +N -M`、`  │ ✓ Code Mode · summary · N calls`），次要详情通过 `Ctrl+O` 或点击渐进披露（Progressive Disclosure）。
+  - 全部辅助符号（如 `◇`、`✓`、`│`、`·`）与分割线刻意压缩对比度，避免抢占代码与回答的视线焦点。
 
-- **交互边界**。验证原生模型选择、输入法光标、编辑历史、斜杠补全、会话恢复和快捷键重映射。全屏与普通模式由 Pi 和终端分别处理滚动。
-- **工具异常和旧会话**。覆盖工具出错、取消、结果截断、没有耗时的新旧记录、图像回退和 MCP 服务暂未连接。
-- **性能口径**。分别测量同宽缓存命中和长输出流式更新。真实终端交互另做 PTY 测试，端到端响应时间还包含 Pi、模型、工具和终端耗时。
+---
 
-## 改写后的需求
+## `agy` 风格底部状态栏（Adaptive Statusline）
 
-实现并打包一个 Pi 交互终端的展示层扩展，以实测 Grok Build 1.0.106 的全屏与常规模式交互为逐格（cell-by-cell）视觉参照。使用 Pi 的主题令牌、编辑器、顶部固定栏、Sticky Prompt（含 `▲` 指示）和状态栏接口对齐欢迎区（含 Changelog 与窄高叠放布局）、圆角输入框、`/` 与 `@` 补全面板、`!` Shell 模式、模型状态、Markdown（含非粗体首行时间戳、段落链接配色、均匀 `dim` 的 `◇ lang` / `◇ quote` / `◇ table` 落款与表格边框着墨）以及工具记录（无左轨 `Edit` 差异、统一 `width - 4` 输出面板、`! (user)` 直接执行、`Write` 行数增量、`Search` 高亮、Shell 重定向着色与 `bash` 主色输出）。通过工具渲染器解析器，把文件、搜索、差异和 Shell 结果做成可展开的记录，并用同一套逐步披露规则呈现 Codemode 的脚本、父子调用、运行状态、耗时和输出。沿用 Pi 的快捷键、会话恢复、模型选择和第三方交互组件，并保持非 Grok 主题完整回退到宿主令牌。用显示列宽处理窄窗和中文，复用宿主的差分渲染，为同宽重绘和流式预览设置可测的工作范围。用真实伪终端与双终端逐格比对验证全屏、常规模式、主题切换、工具完成及会话恢复。
+为消除无谓的顶部常驻 chrome 并最大化垂直阅读空间，`pi-slate-ui` 将全部会话遥测与上下文快捷键整合至编辑器下方的自适应两行状态栏（无 topbar）：
+
+- **第一行（Telemetry）**：纯 Unicode 字符与双栏分割线（` │ `），左对齐呈现会话核心坐标，右对齐在有空间时呈现扩展状态或启动版本号：
+  - `目录路径 │ Git 分支 +新增 −删除 │ 模型 · Provider (思考等级) │ 上下文仪表盘 (pct% ▓▓░░░░ used/win)`
+- **确定性缩退顺序（Deterministic Shrink）**：当终端变窄时，按信息保留价值由低到高依次降级或折叠：`dir`（全路径 → 目录名 → 隐藏） → `git`（分支+净增删 → `分支*` → 隐藏） → `ctx`（完整 `pct% ▓▓▓▓▓▓ used/win` → 紧凑 `pct% ▓▓▓` → 最小 `pct%`） → `model`（完整含 provider 与思考级别 → 仅模型名）。
+- **上下文色温告警**：上下文用量 `< 75%` 保持静默 `muted`；`75%–89%` 切换 `warning`；`≥ 90%` 切换 `error`。
+- **第二行（Contextual Hints）**：根据当前状态动态显示精简按键提示（以 ` · ` 分隔）：
+  - 运行中：`Esc cancel · Ctrl+O tools · Ctrl+T think`
+  - 有草稿：`Enter send · Shift+Enter newline · Ctrl+O tools · Ctrl+T think`
+  - 空闲：`Ctrl+O tools · Ctrl+T think · /skills skills · /ui-theme theme · /hotkeys keys`
+- **高度响应式**：当终端高度 `< 18` 行时自动折叠第二行提示，将固定底部预算压缩至最少行。
+
+---
+
+## OKLCH 色彩体系与原生背景继承
+
+### 原生画布继承（Native Canvas Inheritance）
+
+`pi-slate-ui` **默认继承用户终端模拟器的原生背景与透明度**，不再通过私密 ANSI 序列劫持或全屏铺底色块覆盖桌面背景；仅用户消息窄带、选中高亮与运行态/展开态工具输出面板使用克制的半透明感层次色，与任意终端配色自然融合。
+
+### 双主题对比度与色觉工程（`slate-dark` / `slate-light`）
+
+`themes/slate-dark.json` 与 `themes/slate-light.json` 在 OKLCH 感知均匀色彩空间中独立校准（浅色主题并非深色数值的简单反转）：
+
+1. **APCA 感知对比度分级**：
+   - 正文与标题（Tier 1 `text` / `userMessageText` / `mdHeading`）：`Lc ≥ 75`
+   - 次级元信息与路径（Tier 2 `muted` / `toolTitle`）：`Lc ∈ [49, 72]`
+   - 折叠/静默辅助内容（Tier 3 `dim`）：`Lc ∈ [30, 51]`
+   - 结构分割线与边框（Chrome `borderMuted`）：`Lc < 31`，保证分隔清晰但不喧宾夺主
+2. **256 色终端安全回退**：真彩 token 在 256 色映射下仍严格保持 `text > muted > dim` 的单调亮度序。
+3. **色觉障碍（CVD）可区分度**：Diff 增删色（`toolDiffAdded` / `toolDiffRemoved`）以及运行/警告/报错语义色在红绿色盲（Deuteranopia / Protanopia）模拟矩阵下仍具备明确色距分离（`Δ >= 100`）。
+
+---
+
+## 统一布局网格与扩展边界
+
+- **2 列左轨系统**：全屏正文、用户 `▎ ` 提示、思考 `│` 预览、工具 `│`/`┃` 轨以及第三方扩展记录（`PluginOutput` / `alignNotice` / `alignPluginRecord`）统一收敛到一致的水平基线，避免多层嵌套产生视觉锯齿。
+- **第三方工具与历史会话**：所有工具经过 `resolveToolRenderer` 封装统一标题与状态轨，同时透传插件原生交互组件（鼠标点击/焦点/键盘输入）；断开原插件恢复旧会话时，仍可展示保存的原始参数与文本结果，没有耗时字段的旧思考记录也能正常折叠与展开。
+- **渲染缓存与宽字符安全**：全部截取、换行、对齐均通过 `@earendil-works/pi-tui` 的终端显示列宽（display width）完成，确保 CJK、组合字符、emoji 在极窄窗口下的光标定位与缓存重绘零错位。
+
+---
+
+## 验证体系
+
+- `npm run check`：TypeScript 类型检查。
+- `npm test`：组件状态、布局对齐、编辑器、思考、工具与别名行为单元测试。
+- `npm run test:design`：静态 OKLCH / APCA / 256-color / 色觉障碍不变式检查 + 真实 Pi 1.8.0 PTY 下断点缩放（`120×40`、`80×40`、`60×24`、`38×24`、`38×14`）、原生背景继承、Chrome 行数预算（≤ 5 行）、深浅切换、错误 `┃` 轨自动验证。
+- `npm run test:pty`：完整 `tmux` + 离线 fixture provider 端到端交互套件，覆盖欢迎页、键盘重映射、Slash/Skill 补全与内联着色、思考流与历史恢复、Git 净增删与离屏节流、插件工具交互及常规滚动模式。
+- `npm run bench`：分别统计同宽缓存重绘、窄窗流式更新与展开 Codemode 渲染耗时，防性能回退。

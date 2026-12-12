@@ -12,11 +12,15 @@ import tempfile
 import time
 from pathlib import Path
 
-from test_grok_parity import GROK_REF, MiniTerm, assert_cells
+from miniterm import MiniTerm, assert_cells
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
-EXTENSION = Path(os.environ.get("GROK_EXTENSION", PROJECT / "src" / "index.ts")).resolve()
+EXTENSION = Path(os.environ.get("SLATE_EXTENSION", PROJECT / "src" / "index.ts")).resolve()
+SLATE_THEMES = {
+    palette: json.loads((PROJECT / "themes" / f"slate-{palette}.json").read_text(encoding="utf-8"))["colors"]
+    for palette in ("dark", "light")
+}
 WIDE = 100
 NARROW = 38
 HEIGHT = 40
@@ -24,17 +28,17 @@ MODEL = "PTY Model · pty-fixture"
 REASONING_MODEL = "PTY Reasoning · pty-fixture (xhigh)"
 MODEL_OPTION = "pty-model [pty-fixture]"
 WELCOME_OPTIONS = ("Resume session", "Select model", "Changelog", "Quit")
-SHORTCUTS = ("Enter:send", "Shift+Enter:newline", "Ctrl+O:tools", "/hotkeys:shortcuts")
-HINT_SEPARATOR = "  │  "
-BRAILLE = re.compile(r"[\u2801-\u28ff]")
-COMMAND_ROW = re.compile(r"^\s*(?:(❯)\s+)?(/[\w-]+)(?:\s{2,}|$)")
+SHORTCUTS_DRAFT = ("Enter send", "Shift+Enter newline", "Ctrl+O tools", "Ctrl+T think")
+SHORTCUTS_IDLE = ("Ctrl+O tools", "Ctrl+T think", "/skills skills", "/ui-theme theme", "/hotkeys keys")
+HINT_SEPARATOR = "  ·  "
+COMMAND_ROW = re.compile(r"^\s*(?:(▸)\s+)?(/[\w-]+)(?:\s{2,}|$)")
 PROMPT = "PTY exercise 界中語"
 FINISHED = "PTY fixture finished"
 SESSION_NAME = "PTY saved session"
 SCRIPT_DETAIL = "pty-script-detail"
 REASONING_PROMPT = "PTY exercise reasoning"
-LIVE_THOUGHT = "◆ Thinking…"
-THOUGHT_DURATION = re.compile(r"◆ Thought for \d+\.\ds")
+LIVE_THOUGHT = "◇ Thinking…"
+THOUGHT_DURATION = re.compile(r"◇ Thought · \d+\.\ds")
 ANSWER_START = "reasoning-answer-start"
 ANSWER_TAIL = "reasoning-answer-tail"
 ANSWER_FINISHED = "reasoning-answer-finished"
@@ -188,7 +192,7 @@ class PiTerminal:
 
 @contextlib.contextmanager
 def terminal(pi, tmux, extension, *, prepare=None, **options):
-    with tempfile.TemporaryDirectory(prefix="grok-pty-", dir=Path("/tmp").resolve()) as tmp:
+    with tempfile.TemporaryDirectory(prefix="slate-pty-", dir=Path("/tmp").resolve()) as tmp:
         term = PiTerminal(Path(tmp), pi, tmux, extension, **options)
         if prepare:
             prepare(term)
@@ -199,32 +203,52 @@ def terminal(pi, tmux, extension, *, prepare=None, **options):
             term.close()
 
 
-def composer(screen, width):
+def is_hairline_rule(line, width):
+    # Match SlateEditor horizontal hairline (`  ───...`), excluding command-menu count rules (`─12─`).
+    # Rendered hairlines always have 2-cell left/right margins (`len(rstrip) == width - 2`), distinguishing
+    # them from wider rules cropped at `width` during tmux resize before Pi redraws.
+    stripped = line.rstrip()
+    if width < 14 or not stripped.startswith("  ─") or re.search(r"─\d+─\s*$", stripped):
+        return False
+    return "────" in stripped and len(stripped) == width - 2
+
+
+def composer_bounds(screen, width):
     lines = screen.splitlines()
-    for index, line in enumerate(lines):
-        top = re.search(r"╭─+╮", line)
-        if top and width - 3 <= top.end() <= width and top.start() <= 2:
-            for bottom in range(index + 2, len(lines)):
-                if "╰" in lines[bottom] and "╯" in lines[bottom]:
-                    body = lines[index + 1:bottom]
-                    if any(re.search(r"^\s*│?\s*❯", row) for row in body):
-                        return body, lines[bottom]
+    for bottom in range(len(lines) - 1, 1, -1):
+        if not is_hairline_rule(lines[bottom], width):
+            continue
+        for top in range(bottom - 2, -1, -1):
+            if not is_hairline_rule(lines[top], width):
+                continue
+            body = lines[top + 1:bottom]
+            if any(re.search(r"^  [❯▎](?: |$)", row) for row in body) and not any(
+                is_hairline_rule(row, width) for row in body
+            ):
+                return body, lines[bottom], top, bottom
+            break
     return None
+
+
+def composer(screen, width):
+    bounds = composer_bounds(screen, width)
+    return (bounds[0], bounds[1]) if bounds else None
 
 
 def has_prompt(screen, width, text):
     frame = composer(screen, width)
-    return frame and any(re.search(rf"❯\s+{re.escape(text)}", row) for row in frame[0])
+    return bool(frame and any(re.search(rf"^  [❯▎]\s+{re.escape(text)}", row) for row in frame[0]))
 
 
 def welcome_rows(screen):
-    return [
-        index for index, line in enumerate(screen.splitlines())
-        if any(
-            re.match(rf"^\s*(?:│\s*[\u2800-\u28ff ]+\s+)?{re.escape(label)}\s{{2,}}[^\s│]", line)
-            for label in WELCOME_OPTIONS
-        )
-    ]
+    lines = screen.splitlines()
+    for i in range(len(lines) - len(WELCOME_OPTIONS) + 1):
+        if all(
+            re.match(rf"^\s*(?:▸\s+)?{re.escape(label)}(?:\s{{2,}}\S|\s*$)", lines[i + k])
+            for k, label in enumerate(WELCOME_OPTIONS)
+        ):
+            return list(range(i, i + len(WELCOME_OPTIONS)))
+    return []
 
 
 def welcome_menu(screen):
@@ -236,19 +260,14 @@ def welcome_menu(screen):
 
 
 def theme_color(palette, color, *, background=False):
-    path = PROJECT / "themes" / f"grok-ui-{palette}.json"
-    value = json.loads(path.read_text(encoding="utf-8"))["colors"][color]
+    value = SLATE_THEMES[palette][color]
     red, green, blue = bytes.fromhex(value.removeprefix("#"))
     return f"{48 if background else 38};2;{red};{green};{blue}m"
 
 
-def theme_canvas_bg(palette):
-    return "48;2;238;238;238m" if palette == "day" else "48;2;20;20;20m"
-
-
 def empty_composer(screen, width):
     frame = composer(screen, width)
-    return frame and any(re.fullmatch(r"\s*│\s*❯\s*│\s*", row) for row in frame[0])
+    return bool(frame and any(re.fullmatch(r"  ❯\s*", row) for row in frame[0]))
 
 
 def wait_for_welcome(term, width=WIDE):
@@ -257,36 +276,34 @@ def wait_for_welcome(term, width=WIDE):
     ))
 
 
-def assert_topbar(term, screen, *, shortened=False):
-    workspace = term.workspace.name
-    tmp_prefix = "/p/t" if Path("/tmp").resolve() == Path("/private/tmp") else "/t"
-    path = f"…/{workspace}" if shortened else f"{tmp_prefix}/{term.root.name}/{workspace}"
+def assert_statusline(term, screen, width=WIDE, *, expect_dir=True, expect_branch=None, expect_welcome=False):
+    bounds = composer_bounds(screen, width)
+    assert bounds, screen
     lines = screen.splitlines()
-    assert lines[0].strip() == "", screen
-    row1 = lines[1].strip()
-    assert row1.startswith(path) or (shortened and row1.startswith(workspace)), screen
-    assert sum(workspace in row for row in lines) == 1, screen
+    bottom_idx = bounds[3]
+    assert bottom_idx + 1 < len(lines), screen
+    telemetry = lines[bottom_idx + 1].strip()
+    assert "PTY Model" in telemetry or "PTY Reasoning" in telemetry or "pty-model" in telemetry, (telemetry, screen)
+    if expect_dir:
+        workspace = term.workspace.name
+        assert workspace in telemetry, (workspace, telemetry, screen)
+    if expect_branch:
+        assert expect_branch in telemetry, (expect_branch, telemetry, screen)
+    if expect_welcome:
+        assert "Pi " in telemetry, (telemetry, screen)
 
 
 def verify_welcome(term):
     screen = wait_for_welcome(term)
-    assert_topbar(term, screen)
+    assert_statusline(term, screen, expect_welcome=True)
     lines = screen.splitlines()
     menu = welcome_rows(screen)
-    top = next((index for index in range(menu[0] - 1, -1, -1) if "╭" in lines[index]), None)
-    bottom = next((index for index in range(menu[-1] + 1, len(lines)) if "╰" in lines[index]), None)
-    assert top is not None and bottom is not None, screen
-    border = re.fullmatch(r"( +)╭(─{88,})╮", lines[top])
-    assert border and abs(len(border[1]) * 2 + len(border[2]) + 2 - WIDE) <= 1, screen
-    assert lines[bottom] == border[1] + "╰" + border[2] + "╯", screen
-    frame = composer(screen, WIDE)
-    assert frame and MODEL in frame[1], screen
-    composer_top = lines.index(frame[0][0]) - 1
-    assert abs((top + bottom) / 2 - (1 + composer_top) / 2) <= 6, screen
-    logo = [index for index in range(top + 1, bottom) if BRAILLE.search(lines[index])]
-    assert len(logo) == 7 and logo == list(range(logo[0], logo[0] + 7)), screen
     assert menu == list(range(menu[0], menu[0] + len(WELCOME_OPTIONS))), screen
-    assert all(lines[index].strip().startswith("│") and lines[index].strip().endswith("│") for index in menu), screen
+    assert any("▎ Pi" in line for line in lines[:menu[0]]), screen
+    rule_idx = next((idx for idx in range(menu[0] - 1, -1, -1) if re.fullmatch(r"\s*─{16,}\s*", lines[idx])), None)
+    assert rule_idx is not None, screen
+    assert any("Changelog" in line or "Shortcuts" in line for line in lines[menu[-1] + 1:]), screen
+    assert composer_bounds(screen, WIDE) is not None, screen
 
     term.key("Down", "Down", "Up", "Enter")
     term.wait("Up returns to the Resume session action", lambda screen: "Resume Session" in screen)
@@ -305,40 +322,37 @@ def verify_welcome(term):
 
     for width, height in ((NARROW, HEIGHT), (WIDE, 20), (NARROW, 20)):
         term.resize(width, height)
-        screen = term.wait(f"stacked welcome at {width}x{height}", lambda screen: (
-            len(screen.splitlines()) == height and welcome_menu(screen) and composer(screen, width)
-            and not re.search(r"(?m)^\s*│\s*Resume session\b", screen)
+        screen = term.wait(f"responsive welcome at {width}x{height}", lambda screen, w=width, h=height: (
+            len(screen.splitlines()) == h and welcome_menu(screen) and composer(screen, w)
         ))
         lines = screen.splitlines()
         menu = welcome_rows(screen)
         assert menu == list(range(menu[0], menu[0] + len(WELCOME_OPTIONS))), screen
-        assert all(not re.search(r"[╭╮╰╯│]", lines[index]) for index in menu), screen
-        fragments = [line for line in lines if re.fullmatch(r"\s*╭─+╮\s*|\s*╰.*╯\s*", line)]
-        assert len(fragments) == 2, screen
 
     term.resize(NARROW, 8)
-    term.wait("overly short welcome leaves the input available", lambda screen: (
+    short_screen = term.wait("overly short welcome leaves the input available and collapses hints", lambda screen: (
         len(screen.splitlines()) == 8 and empty_composer(screen, NARROW)
-        and not welcome_rows(screen) and not BRAILLE.search(screen) and "Shortcuts" not in screen
+        and not welcome_rows(screen) and "Shortcuts" not in screen
     ))
+    assert "Ctrl+O tools" not in short_screen.splitlines()[-1], short_screen
     term.resize(WIDE)
     wait_for_welcome(term)
     term.type("x")
     screen = term.wait("first draft character immediately switches to the session", lambda screen: (
-        has_prompt(screen, WIDE, "x") and not welcome_rows(screen) and not BRAILLE.search(screen)
+        has_prompt(screen, WIDE, "x") and not welcome_rows(screen)
     ))
-    assert_topbar(term, screen)
-    assert_footer_shortcuts(screen, WIDE, SHORTCUTS)
+    assert_statusline(term, screen, WIDE)
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS_DRAFT)
     term.key("C-u")
     screen = term.wait("clearing the draft stays in the session", lambda screen: empty_composer(screen, WIDE))
-    assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
-    assert_footer_shortcuts(screen, WIDE, SHORTCUTS[2:])
+    assert not welcome_rows(screen), screen
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS_IDLE)
     term.resize(60)
     screen = term.wait("60-column session composer", lambda screen: empty_composer(screen, 60))
-    assert_footer_shortcuts(screen, 60, SHORTCUTS[2:])
+    assert_footer_shortcuts(screen, 60, SHORTCUTS_IDLE[:3])
     term.type("a")
     screen = term.wait("60-column draft restores send shortcut", lambda screen: has_prompt(screen, 60, "a"))
-    assert_footer_shortcuts(screen, 60, SHORTCUTS[:3])
+    assert_footer_shortcuts(screen, 60, SHORTCUTS_DRAFT[:3])
     term.key("C-u")
     term.resize(WIDE)
     term.wait("wide session composer after shortcut clipping", lambda screen: empty_composer(screen, WIDE))
@@ -368,11 +382,11 @@ def verify_welcome_remaps(term):
     ))
     term.key("Down")
     term.wait("welcome selection hides the hardware cursor", lambda s: (
-        has_prompt(s, WIDE, "Type a message…") and not cursor_visible()
+        has_prompt(s, WIDE, "Ask anything…") and not cursor_visible()
     ))
-    term.resize(18)
-    term.wait("unframed welcome selection also hides the hardware cursor", lambda s: (
-        "Resume session" in s and re.search(r"(?m)^\s*❯\s*$", s) and not cursor_visible()
+    term.resize(24)
+    term.wait("narrow welcome selection also hides the hardware cursor", lambda s: (
+        "Resume session" in s and has_prompt(s, 24, "Ask anything…") and not cursor_visible()
     ))
     term.key("Escape")
     term.resize(WIDE)
@@ -403,79 +417,78 @@ def verify_welcome_remaps(term):
 
 
 def is_sent_prompt(row, text):
-    return re.fullmatch(rf"\s*❯ {re.escape(text)}\s+\d{{1,2}}:\d{{2}} [AP]M[│┃ ]*", row) is not None
+    return re.fullmatch(rf"^  ▎ {re.escape(text)}\s+\d{{1,2}}:\d{{2}} [AP]M[│┃ ]*$", row) is not None
 
 
-def verify_fixed_topbar(term):
+def verify_sticky_and_statusline(term):
     stream_prompt = "PTY sticky topbar"
     first, partial, last = (f"sticky-topbar-line-{number:02d}" for number in (1, 45, 55))
     latest = "Jump to latest message"
 
     def assert_sticky(screen):
         lines = screen.splitlines()
-        assert not lines[2].rstrip("│┃ "), screen
-        assert not lines[3].rstrip("│┃ "), screen
-        assert is_sent_prompt(lines[4], stream_prompt), screen
-        assert screen.count(f"❯ {stream_prompt}") == 1, screen
+        assert is_sent_prompt(lines[0], stream_prompt), screen
+        assert lines[1].rstrip("│┃ ").strip() == "▲", screen
+        assert screen.count(f"▎ {stream_prompt}") == 1, screen
 
     def jump_to_bottom(screen):
         row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if latest in line)
         term.click(line.index(latest) + 1, row)
         return term.wait("restored the end of the transcript", lambda s: last in s and latest not in s)
 
-    assert_topbar(term, wait_for_welcome(term))
+    assert_statusline(term, wait_for_welcome(term), expect_welcome=True)
     term.type(stream_prompt)
     screen = term.wait("first input switches to the session", lambda s: (
         has_prompt(s, WIDE, stream_prompt) and not welcome_rows(s)
     ))
-    assert_topbar(term, screen)
+    assert_statusline(term, screen)
     term.key("Enter")
     screen = term.wait("long partial response is still streaming", lambda s: partial in s)
     assert last not in screen and "Worked for" not in screen, screen
-    assert_topbar(term, screen)
+    assert_statusline(term, screen)
     assert_sticky(screen)
 
     (term.workspace / "finish-topbar-stream").touch()
     screen = term.wait("long response finished at the bottom", lambda s: last in s and "Worked for" in s)
-    assert_topbar(term, screen)
+    assert_statusline(term, screen)
     assert_sticky(screen)
 
     term.type("\x1b[<64;10;10M" * 6)
     screen = term.wait("wheel scrolling reveals earlier output", lambda s: latest in s and last not in s)
-    assert_topbar(term, screen)
+    assert_statusline(term, screen)
     screen = jump_to_bottom(screen)
-    assert_topbar(term, screen)
+    assert_statusline(term, screen)
     assert_sticky(screen)
 
     term.resize(NARROW)
     screen = term.wait("narrow transcript still follows the end", lambda s: last in s and composer(s, NARROW))
-    assert_topbar(term, screen, shortened=True)
+    assert_statusline(term, screen, NARROW, expect_dir=False)
     assert_sticky(screen)
-    term.click(10, 5)
+    term.click(10, 1)
     screen = term.wait("clicking the shifted sticky prompt reveals the start of the turn", lambda s: (
         first in s and last not in s
     ))
-    assert_topbar(term, screen, shortened=True)
-    assert screen.count(f"❯ {stream_prompt}") == 1, screen
+    assert_statusline(term, screen, NARROW, expect_dir=False)
+    assert screen.count(f"▎ {stream_prompt}") == 1, screen
 
     term.resize(WIDE)
     screen = term.wait("wide composer and jump control", lambda s: latest in s and composer(s, WIDE))
-    assert_topbar(term, jump_to_bottom(screen))
+    assert_statusline(term, jump_to_bottom(screen), WIDE)
     term.type("/new")
     term.key("Enter")
     screen = wait_for_welcome(term)
-    assert_topbar(term, screen)
+    assert_statusline(term, screen, expect_welcome=True)
     assert stream_prompt not in screen and last not in screen, screen
-    print("PASS fixed topbar through streaming, wheel scrolling, narrow resize, sticky click and /new", flush=True)
+    print("PASS sticky prompt and adaptive statusline through streaming, wheel scrolling, narrow resize, sticky click and /new", flush=True)
 
 
 def assert_footer_shortcuts(screen, width, shortcuts):
     lines = screen.splitlines()
-    frame = composer(screen, width)
-    assert frame, screen
-    after_frame = lines[lines.index(frame[1]) + 1:]
+    bounds = composer_bounds(screen, width)
+    assert bounds, screen
+    after_frame = lines[bounds[3] + 1:]
     content = [line.strip() for line in after_frame if line.strip()]
-    assert content == [HINT_SEPARATOR.join(shortcuts)], screen
+    assert len(content) >= 2 and content[1] == HINT_SEPARATOR.join(shortcuts), (content, screen)
 
 
 def selected_command(screen, command):
@@ -497,7 +510,7 @@ def verify(term):
     assert top_rule and int(top_rule[1]) > len(candidates), screen
     assert lines[candidates[0] - 1].rstrip().rindex(top_rule[1]) >= WIDE - 6, screen
     assert re.fullmatch(r"\s*─+\s*", lines[candidates[-1] + 1]), screen
-    assert re.match(r"\s*╭", lines[candidates[-1] + 2]), screen
+    assert is_hairline_rule(lines[candidates[-1] + 2], WIDE), screen
 
     term.type("re")
     screen = term.wait("/resume selected and /tree unselected in the filtered commands", lambda screen: (
@@ -531,7 +544,7 @@ def verify(term):
 
     term.resize(NARROW)
     screen = term.wait("38-column prompt frame", lambda screen: composer(screen, NARROW))
-    assert_footer_shortcuts(screen, NARROW, SHORTCUTS[2:])
+    assert_footer_shortcuts(screen, NARROW, SHORTCUTS_IDLE[:2])
     term.type("PTY exercise 界語")
     term.wait("CJK input at 38 columns", lambda screen: has_prompt(screen, NARROW, "PTY exercise 界語"))
     term.key("Left")
@@ -551,21 +564,20 @@ def verify(term):
     bash = next(index for index, row in enumerate(rows) if "Ran Print the fixture output" in row)
     code = next(index for index, row in enumerate(rows) if "Code Mode · Read the nested fixture" in row)
     assert read < silent < literal < bash < code, screen
-    assert rows[read].rstrip() == "     ◆ Read sample.txt", screen
-    assert rows[silent].rstrip() == "     ◆ Ran Run a silent command", screen
-    assert rows[literal].rstrip() == "     ◆ Ran Print a literal placeholder", screen
-    assert rows[bash].rstrip() == "     ◆ Ran Print the fixture output", screen
-    assert rows[code].startswith("     ◆ Code Mode · Read the nested fixture · 1 call"), screen
+    assert rows[read].rstrip() == "  │ ✓ Read sample.txt", screen
+    assert rows[silent].rstrip() == "  │ ✓ Ran Run a silent command", screen
+    assert rows[literal].rstrip() == "  │ ✓ Ran Print a literal placeholder", screen
+    assert rows[bash].rstrip() == "  │ ✓ Ran Print the fixture output", screen
+    assert rows[code].startswith("  │ ✓ Code Mode · Read the nested fixture · 1 call"), screen
     assert silent == read + 2 and not rows[read + 1].strip(), screen
     assert literal == silent + 2 and not rows[silent + 1].strip(), screen
     assert bash == literal + 2 and not rows[literal + 1].strip(), screen
     assert code == bash + 2 and not rows[bash + 1].strip(), screen
     assert all(marker not in screen for marker in ("$ printf", "pty-bash-output", "pty-code-output", SCRIPT_DETAIL)), screen
     styled = term.screen(styled=True)
-    canvas = theme_canvas_bg("night")
     assert_backgrounds(styled, {
-        "     ◆ Ran Print the fixture output": canvas,
-        "     ◆ Code Mode · Read the nested fixture · 1 call": canvas,
+        "  │ ✓ Ran Print the fixture output": None,
+        "  │ ✓ Code Mode · Read the nested fixture · 1 call": None,
     })
     expanded_height = HEIGHT + 18
     term.resize(WIDE, expanded_height)
@@ -579,12 +591,12 @@ def verify(term):
     read = next(index for index, row in enumerate(rows) if "Read sample.txt" in row)
     bash = next(index for index, row in enumerate(rows) if "Ran Print the fixture output" in row)
     code = next(index for index, row in enumerate(rows) if "Code Mode · Read the nested fixture" in row)
-    rail = re.match(r"^( +┃)  ◆ Ran Print the fixture output", rows[bash])
+    rail = re.match(r"^( +│) ✓ Ran Print the fixture output", rows[bash])
     assert rail, screen
-    gutter = rail[1] + "  "
-    assert [row.rstrip() for row in rows[read + 1:read + 3]] == ["", "     1  pty-read-output"], screen
+    gutter = rail[1] + " "
+    assert [row.rstrip() for row in rows[read + 1:read + 3]] == [rail[1], gutter + "1  pty-read-output"], screen
     assert [row.rstrip() for row in rows[bash:bash + 5]] == [
-        gutter + "◆ Ran Print the fixture output",
+        gutter + "✓ Ran Print the fixture output",
         gutter + "$ # Summary: Print the fixture output",
         gutter + r"printf '%s%s\n' 'pty-bash-' 'output'",
         rail[1],
@@ -594,9 +606,9 @@ def verify(term):
     assert re.search(rf"(?m)^{re.escape(gutter)}✓\s+Read nested\.txt", code_body), screen
     assert f"\n{rail[1]}\n{gutter}pty-code-output\n" in code_body, screen
     expanded_styled = term.screen(styled=True)
-    assert_tool_background(expanded_styled, "pty-read-output", "night", WIDE, railed=False)
-    assert_tool_background(expanded_styled, "pty-bash-output", "night", WIDE)
-    assert_tool_background(expanded_styled, f"{gutter}pty-code-output", "night", WIDE)
+    assert_tool_background(expanded_styled, "pty-read-output", "dark", WIDE)
+    assert_tool_background(expanded_styled, "pty-bash-output", "dark", WIDE)
+    assert_tool_background(expanded_styled, f"{gutter}pty-code-output", "dark", WIDE)
     term.key("C-o")
     term.wait("Ctrl+O folds the tool outputs again", lambda screen: (
         "Code Mode" in screen and SCRIPT_DETAIL not in screen
@@ -615,7 +627,7 @@ def verify(term):
     term.type("/new")
     term.key("Enter")
     screen = wait_for_welcome(term)
-    assert_topbar(term, screen)
+    assert_statusline(term, screen, expect_welcome=True)
     assert FINISHED not in screen, screen
     term.key("Tab")
     term.wait("Tab opens file completion over the welcome menu", lambda s: "sample.txt" in s and "nested.txt" in s)
@@ -634,8 +646,8 @@ def verify(term):
     ))
     assert "pty-bash-output" not in screen and "pty-code-output" not in screen, screen
     screen = term.wait("restored turn duration", lambda screen: "Worked for" in screen)
-    assert not welcome_rows(screen) and not BRAILLE.search(screen), screen
-    assert_footer_shortcuts(screen, WIDE, SHORTCUTS[2:])
+    assert not welcome_rows(screen), screen
+    assert_footer_shortcuts(screen, WIDE, SHORTCUTS_IDLE)
     print("PASS /new restores welcome and /resume restores the transcript")
 
 
@@ -657,7 +669,7 @@ def verify_clipped_editor(term):
     row, line, command = next((item for item in visible if item[2] == "/tree"), visible[-1])
     term.click(line.index(command) + 1, row)
     term.wait("mouse inserts the visible command into the clipped composer", lambda screen: (
-        re.search(rf"(?m)^\s*│\s*❯\s+{re.escape(command)}\s*│", screen)
+        re.search(rf"(?m)^  ❯\s+{re.escape(command)}\s*$", screen)
     ))
     term.resize(WIDE)
     term.wait("wide composer after clipped completion", lambda screen: has_prompt(screen, WIDE, command))
@@ -717,26 +729,26 @@ def verify_nine_column_draft(term):
 
 
 def verify_palette(term):
-    night = theme_color("night", "muted")
-    day = theme_color("day", "muted")
-    assert night != day, "Day and night theme JSON files must have distinct muted colors"
-    term.wait("default night palette", lambda _screen: night in term.screen(styled=True))
+    dark = theme_color("dark", "muted")
+    light = theme_color("light", "muted")
+    assert dark != light, "Light and dark theme JSON files must have distinct muted colors"
+    term.wait("default dark palette", lambda _screen: dark in term.screen(styled=True))
     (term.root / "agent" / "keybindings.json").write_text(
         json.dumps({"app.tools.expand": ["ctrl+e"]}), encoding="utf-8",
     )
     term.type("/reload")
     term.key("Enter")
-    screen = term.wait("reload completed with night palette and updated shortcut hint", lambda screen: (
-        "Reloaded keybindings" in screen and "Ctrl+E:tools" in screen and night in term.screen(styled=True)
+    screen = term.wait("reload completed with dark palette and updated shortcut hint", lambda screen: (
+        "Reloaded keybindings" in screen and "Ctrl+E tools" in screen and dark in term.screen(styled=True)
     ))
-    assert_footer_shortcuts(screen, WIDE, ("Ctrl+E:tools", SHORTCUTS[3]))
+    assert_footer_shortcuts(screen, WIDE, ("Ctrl+E tools", "Ctrl+T think", "/skills skills", "/ui-theme theme", "/hotkeys keys"))
     term.key("C-e")
     screen = term.wait("Ctrl+E expands the restored tools", lambda screen: (
-        SCRIPT_DETAIL in screen and f"❯ {PROMPT}" in screen
+        SCRIPT_DETAIL in screen and f"▎ {PROMPT}" in screen
     ))
     if "pty-read-output" not in screen:
-        assert is_sent_prompt(screen.splitlines()[4], PROMPT), screen
-        term.click(10, 5)
+        assert is_sent_prompt(screen.splitlines()[0], PROMPT), screen
+        term.click(10, 1)
         term.wait("clicking sticky prompt reveals expanded read output", lambda screen: (
             "pty-read-output" in screen and SCRIPT_DETAIL in screen
         ))
@@ -744,27 +756,27 @@ def verify_palette(term):
     term.wait("Ctrl+E collapses the restored tools", lambda screen: (
         "Code Mode" in screen and SCRIPT_DETAIL not in screen
     ))
-    def has_day_palette(_screen):
+    def has_light_palette(_screen):
         styled = term.screen(styled=True)
-        return day in styled and night not in styled and theme_canvas_bg("day") in styled
+        return light in styled and dark not in styled
 
-    term.type("/grok-theme grokday")
+    term.type("/ui-theme light")
     term.key("Enter")
-    term.wait("day palette replaces night palette via grokday alias", has_day_palette)
+    term.wait("light palette replaces dark palette", has_light_palette)
     term.type("/new")
     term.key("Enter")
-    term.wait("new session retains day palette", lambda screen: (
+    term.wait("new session retains light palette", lambda screen: (
         welcome_menu(screen) and "Reloaded keybindings" not in screen
-        and composer(screen, WIDE) and has_day_palette(screen)
+        and composer(screen, WIDE) and has_light_palette(screen)
     ))
 
     def has_system_palette(_screen):
         styled = term.screen(styled=True)
-        return theme_canvas_bg("day") not in styled and theme_canvas_bg("night") not in styled
+        return light not in styled and dark not in styled
 
-    term.type("/grok-theme auto")
+    term.type("/ui-theme auto")
     term.key("Enter")
-    term.wait("auto mode switches to system theme without Grok canvas fill", has_system_palette)
+    term.wait("auto mode switches to system theme without Slate colors", has_system_palette)
     saved_settings = json.loads((term.root / "agent" / "settings.json").read_text(encoding="utf-8"))
     assert saved_settings.get("theme") == "system", saved_settings
     term.type("/reload")
@@ -777,14 +789,12 @@ def verify_palette(term):
 
 def live_thought_body(screen, width, mode):
     fullscreen = mode == "fullscreen"
-    rail = "  ┃  " if fullscreen else "┃ "
+    rail = "  │ " if fullscreen else "│ "
     rows = screen.splitlines()
     header = next((index for index, line in enumerate(rows) if LIVE_THOUGHT in line), None)
     assert header is not None, screen
     assert rows[header].rstrip() == (rail if fullscreen else "") + LIVE_THOUGHT, screen
     start = header + 1
-    if fullscreen and start < len(rows) and rows[start].rstrip() == rail.rstrip():
-        start += 1
     body = []
     for row in rows[start:]:
         if row.rstrip() == rail.rstrip():
@@ -792,7 +802,7 @@ def live_thought_body(screen, width, mode):
             continue
         if not row.startswith(rail):
             break
-        assert len(row.rstrip()) <= width - (4 if fullscreen else 0), screen
+        assert len(row.rstrip()) <= width - (2 if fullscreen else 0), screen
         body.append(row[len(rail):].rstrip())
     assert ANSWER_START not in screen, screen
     return body
@@ -811,7 +821,8 @@ def stream_thinking_preview(term):
     term.key("Enter")
     screen = term.wait("thinking header before the first text delta", lambda s: LIVE_THOUGHT in s)
     assert not live_thought_body(screen, WIDE, term.mode), screen
-    assert any(re.search(r"Thinking… \d+(?:\.\d+)?s", row) for row in screen.splitlines()), screen
+    if term.mode == "fullscreen":
+        assert any(re.search(r"─.*Thinking… \d+(?:\.\d+)?s", row) for row in screen.splitlines()), screen
 
     (term.workspace / "start-preview").touch()
     screen = term.wait("first thinking delta", lambda s: LIVE_THOUGHT in s and "reasoning-begin" in s)
@@ -831,14 +842,12 @@ def stream_thinking_preview(term):
 
 
 def verify_live_preview_resize(term, wide_preview, height):
-    narrow_preview = [
-        "reasoning-44 reasoning-45", "reasoning-46 reasoning-47", "reasoning-48 reasoning-tail",
-    ]
     term.resize(NARROW, 70)
     screen = term.wait("live preview rewraps at narrow width", lambda s: (
-        LIVE_THOUGHT in s and narrow_preview[-1] in s
+        LIVE_THOUGHT in s and "reasoning-tail" in s
     ))
-    assert live_preview(screen, NARROW, term.mode) == narrow_preview, screen
+    narrow_body = live_preview(screen, NARROW, term.mode)
+    assert len(narrow_body) == 3 and narrow_body[-1].endswith("reasoning-tail"), screen
     term.resize(WIDE, height)
     screen = term.wait("live preview returns to wide wrapping", lambda s: (
         LIVE_THOUGHT in s and wide_preview[-2] in s
@@ -872,7 +881,7 @@ def verify_live_thought_toggle(term, wide_preview):
 
 
 def assert_collapsed_thoughts(screen, *labels):
-    assert [line.strip() for line in screen.splitlines() if "◆ Thought" in line] == list(labels), screen
+    assert [line.strip() for line in screen.splitlines() if "◇ Thought" in line] == list(labels), screen
     assert LIVE_THOUGHT not in screen and "Thought heading" not in screen, screen
     assert not re.search(r"reasoning-(?:begin|mid|tail|second|\d+)", screen), screen
 
@@ -925,23 +934,21 @@ def assert_tool_background(styled, marker, palette, width, *, railed=True):
     row_start = text.rfind("\n", 0, start) + 1
     row_end = text.index("\n", start)
     row = text[row_start:row_end]
-    prefix = re.match(r"^ *┃  " if railed else r"^     ", row)
-    end_margin = 4
+    prefix = re.match(r"^  [│┃] " if railed else r"^  ", row)
+    end_margin = 2
     assert prefix and len(row) == width, (marker, row, styled)
     fill = theme_color(palette, "toolPendingBg", background=True)
-    canvas = theme_canvas_bg(palette)
-    expected = [canvas] * prefix.end() + [fill] * (width - prefix.end() - end_margin) + [canvas] * end_margin
+    expected = [None] * prefix.end() + [fill] * (width - prefix.end() - end_margin) + [None] * end_margin
     assert backgrounds[row_start:row_end] == expected, (marker, row, styled)
 
 
 def assert_reasoning_backgrounds(styled, palette):
-    canvas = theme_canvas_bg(palette)
     assert_backgrounds(styled, {
-        "◆ Thought for": canvas,
-        "reasoning-begin": canvas,
-        ANSWER_START + " bold " + ANSWER_TAIL: canvas,
-        "Ran Print reasoning fixture output": canvas,
-        "Worked for": canvas,
+        "◇ Thought ·": None,
+        "reasoning-begin": None,
+        ANSWER_START + " bold " + ANSWER_TAIL: None,
+        "Ran Print reasoning fixture output": None,
+        "Worked for": None,
     })
 
 
@@ -951,7 +958,7 @@ def new_then_resume(term, *, finished=ANSWER_FINISHED, before_resume=None):
     if term.mode == "fullscreen":
         wait_for_welcome(term)
     else:
-        term.wait("new regular session", lambda screen: "Grok UI" in screen and finished not in screen)
+        term.wait("new regular session", lambda screen: "/ui-theme · /skills · /hotkeys" in screen and finished not in screen)
     if before_resume:
         before_resume()
     term.type("/resume")
@@ -1008,7 +1015,7 @@ def verify_skill(term):
         return [json.loads(line) for line in inputs.read_text(encoding="utf-8").splitlines()] if inputs.exists() else []
 
     def wait_for_selection():
-        term.wait("partial skill name suggests the Grok alias", lambda screen: (
+        term.wait("partial skill name suggests the Slate alias", lambda screen: (
             selected_command(screen, SKILL_COMMAND) and SKILL_DESCRIPTION in screen
         ))
 
@@ -1030,53 +1037,52 @@ def verify_skill(term):
         grid.feed("\r\n".join(styled).encode())
         return grid
 
-    def assert_inline_colors():
+    def assert_inline_colors(palette="dark"):
         grid = terminal_grid()
         _, col, cells = grid.find_span(SKILL_INLINE)
-        blue = GROK_REF["day"]["command"]
+        skill_fg = SLATE_THEMES[palette]["customMessageLabel"]
         for token in (SKILL_COMMAND, f"({SKILL_COMMAND})", f"{SKILL_COMMAND},"):
             start = SKILL_INLINE.index(f" {token} ") + 1
             token_cells = cells[start:start + len(token)]
             if token == SKILL_COMMAND:
-                assert_cells(token_cells, fg=blue, label="inline skill command")
+                assert_cells(token_cells, fg=skill_fg, label="inline skill command")
             else:
-                assert all(cell[1] != blue for cell in token_cells), (col + start, token_cells)
+                assert all(cell[1] != skill_fg for cell in token_cells), (col + start, token_cells)
 
-    def assert_prompt_band(screen, text, *, width=WIDE, palette="night"):
+    def assert_prompt_band(screen, text, *, width=WIDE, palette="dark"):
         grid = terminal_grid(width)
         rows = [row for row, line in enumerate(grid.lines()) if is_sent_prompt(line, text)]
         assert len(rows) == 1, screen
         row, = rows
         line = grid.line_text(row)
         clock = re.search(r"\d{1,2}:\d{2} [AP]M$", line.rstrip())
-        assert line.startswith(f"     ❯ {text}") and clock and clock.end() == width - 4, screen
-        ref = GROK_REF[palette]
-        for band_row in grid.grid[row - 1:row + 2]:
-            margins = band_row[:2] + band_row[-2:]
-            assert all(cell[0] == " " and cell[2] == (ref["bg_base"] if fullscreen else None) for cell in margins), screen
-            assert_cells(band_row[2:-2], bg=ref["bg_light"], label="skill prompt band")
-        assert grid.line_text(row - 1).strip() == grid.line_text(row + 1).strip() == "", screen
-        assert_cells(grid.grid[row][clock.start():clock.end()], fg=ref["muted"], bold=False, label="skill timestamp")
+        assert line.startswith(f"  ▎ {text}") and clock and clock.end() == width - 3, (line, width, screen)
+        ref = SLATE_THEMES[palette]
+        band_row = grid.grid[row]
+        margins = band_row[:2] + band_row[-2:]
+        assert all(cell[0] == " " and cell[2] is None for cell in margins), screen
+        assert_cells(band_row[2:-2], bg=ref["userMessageBg"], label="skill prompt band")
+        assert_cells(grid.grid[row][clock.start():clock.end()], fg=ref["dim"], bold=False, label="skill timestamp")
         return row, grid.grid[row]
 
-    def assert_prompt(screen, arguments="", *, width=WIDE, palette="night", click=False):
+    def assert_prompt(screen, arguments="", *, width=WIDE, palette="dark", click=False):
         expected = f"{SKILL_COMMAND} {arguments}".rstrip()
         row, cells = assert_prompt_band(screen, expected, width=width, palette=palette)
-        assert_cells(cells[7:7 + len(SKILL_COMMAND)], fg=GROK_REF[palette]["command"], label="skill command")
+        assert_cells(cells[4:4 + len(SKILL_COMMAND)], fg=SLATE_THEMES[palette]["customMessageLabel"], label="skill command")
         assert not any(marker in screen for marker in (
             SKILL_NATIVE_COMMAND, "<skill", "skill-source-marker", "skill-transformed", SKILL_TAIL, "SKILL.md",
         )), screen
         if arguments:
             assert all(line.strip() != f"❯ {arguments}" for line in screen.splitlines()), screen
         if click:
-            term.click(8, row + 1)
+            term.click(6, row + 1)
 
-    def assert_after_key_or_click(arguments):
+    def assert_after_key_or_click(arguments, *, palette="dark"):
         # A rendered draft confirms that Pi has processed the preceding Ctrl+O or click.
         probe = "pty draft after skill interaction"
         term.type(probe)
         screen = term.wait("composer responds after skill interaction", lambda screen: draft(screen, WIDE, probe))
-        assert_prompt(screen, arguments)
+        assert_prompt(screen, arguments, palette=palette)
         term.key("C-u")
         term.wait("skill interaction draft cleared", lambda screen: draft(screen, WIDE))
 
@@ -1128,11 +1134,11 @@ def verify_skill(term):
     assert_after_key_or_click(SKILL_REQUEST)
     assert_prompt(term.screen(), SKILL_REQUEST, click=True)
     assert_after_key_or_click(SKILL_REQUEST)
-    term.type("/grok-theme day")
+    term.type("/ui-theme light")
     term.key("Enter")
-    day = theme_color("day", "userMessageBg", background=True)
-    term.wait("replayed skill prompt uses the day palette", lambda _screen: day in term.screen(styled=True))
-    assert_prompt(wait_for_turn(SKILL_FINISHED), SKILL_REQUEST, palette="day")
+    light = theme_color("light", "userMessageBg", background=True)
+    term.wait("replayed skill prompt uses the light palette", lambda _screen: light in term.screen(styled=True))
+    assert_prompt(wait_for_turn(SKILL_FINISHED), SKILL_REQUEST, palette="light")
 
     term.type("/new")
     term.key("Enter")
@@ -1151,10 +1157,10 @@ def verify_skill(term):
     expected_inputs.append([skill_block()])
     screen = wait_for_turn(f"{SKILL_FINISHED} without arguments")
     assert model_inputs() == expected_inputs
-    assert_prompt(screen, palette="day")
+    assert_prompt(screen, palette="light")
     assert skill_block() in saved_user_texts()
     term.resize(NARROW)
-    assert_prompt(wait_for_turn(SKILL_FINISHED, width=NARROW), width=NARROW, palette="day")
+    assert_prompt(wait_for_turn(SKILL_FINISHED, width=NARROW), width=NARROW, palette="light")
     term.resize(WIDE)
     term.wait("wide composer restored", lambda screen: (
         draft(screen, WIDE) and (fullscreen or any(MODEL in row and "ctrl+o tools" in row for row in screen.splitlines()))
@@ -1166,7 +1172,7 @@ def verify_skill(term):
     expected_inputs.append([skill_block(native_args)])
     screen = wait_for_turn(f"{SKILL_FINISHED} native")
     assert model_inputs() == expected_inputs
-    assert_prompt(screen, native_args, palette="day")
+    assert_prompt(screen, native_args, palette="light")
 
     term.type(f"{SKILL_INLINE_PREFIX}/pty-sk")
     wait_for_selection()
@@ -1177,14 +1183,14 @@ def verify_skill(term):
     assert model_inputs() == expected_inputs
     term.type(SKILL_INLINE_SUFFIX)
     term.wait("literal skill mention in the editor", lambda screen: draft(screen, WIDE, SKILL_INLINE))
-    assert_inline_colors()
+    assert_inline_colors(palette="light")
     term.key("Enter")
     screen = wait_for_turn("PTY inline skill finished")
     expected_inputs.append([SKILL_INLINE])
     assert model_inputs() == expected_inputs
-    assert_prompt_band(screen, SKILL_INLINE, palette="day")
-    assert_inline_colors()
-    assert len([row for row in screen.splitlines() if re.search(r"◆ Skill pty-skill\s*$", row)]) == 1, screen
+    assert_prompt_band(screen, SKILL_INLINE, palette="light")
+    assert_inline_colors(palette="light")
+    assert len([row for row in screen.splitlines() if re.search(r"✓ Skill pty-skill\s*$", row)]) == 1, screen
     assert saved_user_texts().count(SKILL_INLINE) == 1
     if not fullscreen:
         term.type(SKILL_SLASH_PROSE)
@@ -1200,14 +1206,14 @@ def verify_reasoning(term):
     height = 52
     term.resize(WIDE, height)
     screen = wait_for_welcome(term)
-    assert any("╰" in row and REASONING_MODEL in row for row in screen.splitlines()), screen
+    bounds = composer_bounds(screen, WIDE)
+    assert bounds and REASONING_MODEL in screen.splitlines()[bounds[3] + 1], screen
     wide_preview = stream_thinking_preview(term)
 
-    canvas_night = theme_canvas_bg("night")
-    assert_backgrounds(term.screen(styled=True), {LIVE_THOUGHT: canvas_night, "reasoning-tail": canvas_night})
+    assert_backgrounds(term.screen(styled=True), {LIVE_THOUGHT: None, "reasoning-tail": None})
 
     def animated_header():
-        return next(row for row in term.screen(styled=True).splitlines() if "◆" in row and "Thinking…" in row)
+        return next(row for row in term.screen(styled=True).splitlines() if "◇" in row and "Thinking…" in row)
 
     first_frame = animated_header()
     term.wait("animated rail changes color while the model is paused", lambda _screen: animated_header() != first_frame)
@@ -1232,7 +1238,7 @@ def verify_reasoning(term):
 
     def click_first_thought(screen):
         row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if first_label in line)
-        term.click(line.index("◆") + 1, row)
+        term.click(line.index("◇") + 1, row)
 
     click_first_thought(screen)
     screen = term.wait("mouse expands the first thought", lambda screen: "reasoning-begin" in screen)
@@ -1254,17 +1260,17 @@ def verify_reasoning(term):
     assert "reasoning-tail" in screen and "reasoning-second" not in screen, screen
     print("PASS resume restores exact thought labels and expansion", flush=True)
 
-    assert_reasoning_backgrounds(term.screen(styled=True), "night")
-    term.type("/grok-theme day")
+    assert_reasoning_backgrounds(term.screen(styled=True), "dark")
+    term.type("/ui-theme light")
     term.key("Enter")
-    day = theme_color("day", "muted")
-    term.wait("day palette on the reasoning transcript", lambda screen: (
-        empty_composer(screen, WIDE) and day in term.screen(styled=True)
+    light = theme_color("light", "muted")
+    term.wait("light palette on the reasoning transcript", lambda screen: (
+        empty_composer(screen, WIDE) and light in term.screen(styled=True)
     ))
-    assert_reasoning_backgrounds(term.screen(styled=True), "day")
+    assert_reasoning_backgrounds(term.screen(styled=True), "light")
     term.key("C-o")
-    term.wait("Ctrl+O expands reasoning tool output in day palette", lambda s: REASONING_TOOL_OUTPUT in s)
-    assert_tool_background(term.screen(styled=True), REASONING_TOOL_OUTPUT, "day", WIDE)
+    term.wait("Ctrl+O expands reasoning tool output in light palette", lambda s: REASONING_TOOL_OUTPUT in s)
+    assert_tool_background(term.screen(styled=True), REASONING_TOOL_OUTPUT, "light", WIDE)
     term.key("C-o")
     term.wait("Ctrl+O folds reasoning tool output back", lambda s: REASONING_TOOL_OUTPUT not in s)
     print("PASS only tool output has a panel background in both palettes", flush=True)
@@ -1285,7 +1291,7 @@ def verify_reasoning(term):
 
     def set_fixture_durations():
         entries = [json.loads(line) for line in original_entries]
-        timings = [entry["data"] for entry in entries if entry.get("customType") == "pi-grok-ui:thinking-duration"]
+        timings = [entry["data"] for entry in entries if entry.get("customType") == "pi-slate-ui:thinking-duration"]
         for timing, ms in zip(timings, [100, 61234], strict=True):
             timing["ms"]["0"] = ms
         # Pi omits the native thinking region when a provider returned only a signature.
@@ -1294,14 +1300,14 @@ def verify_reasoning(term):
         saved_session.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
 
     screen = new_then_resume(term, before_resume=set_fixture_durations)
-    assert THOUGHT_DURATION.findall(screen) == ["◆ Thought for 0.1s", "◆ Thought for 61.2s"], screen
-    assert screen.index("Thought for 0.1s") < screen.index(ANSWER_START), screen
+    assert THOUGHT_DURATION.findall(screen) == ["◇ Thought · 0.1s", "◇ Thought · 61.2s"], screen
+    assert screen.index("Thought · 0.1s") < screen.index(ANSWER_START), screen
 
     def remove_thought_timing():
         entries = [json.loads(line) for line in original_entries]
         timing_parents = {
             entry["id"]: entry["parentId"] for entry in entries
-            if entry.get("customType") == "pi-grok-ui:thinking-duration"
+            if entry.get("customType") == "pi-slate-ui:thinking-duration"
         }
         assert len(timing_parents) == 2, entries
         legacy = []
@@ -1315,7 +1321,7 @@ def verify_reasoning(term):
         saved_session.write_text("".join(legacy), encoding="utf-8")
 
     screen = new_then_resume(term, before_resume=remove_thought_timing)
-    assert len(re.findall(r"(?m)^\s*◆ Thought *$", screen)) == 2, screen
+    assert len(re.findall(r"(?m)^\s*◇ Thought *$", screen)) == 2, screen
     assert "reasoning-second" not in screen, screen
     term.key("C-e")
     term.wait("Ctrl+E expands the legacy thought without a saved duration", lambda screen: "reasoning-second" in screen)
@@ -1427,7 +1433,7 @@ def verify_regular_reasoning(term):
 
 
 def verify_regular(term):
-    def minimal_prompt(screen, text="", usage="0 / 16.4k"):
+    def minimal_prompt(screen, text="", usage="0% ░░░"):
         lines = [line.strip() for line in screen.splitlines() if line.strip()]
         return (
             len(lines) >= 2 and lines[-2] == f"❯ {text}".rstrip()
@@ -1435,14 +1441,14 @@ def verify_regular(term):
         )
 
     screen = term.wait("installed extension with regular-mode prompt and footer", lambda screen: (
-        "Grok UI" in screen and minimal_prompt(screen)
+        "/ui-theme · /skills · /hotkeys" in screen and minimal_prompt(screen)
     ))
     assert not composer(screen, WIDE), screen
     term.type("/mod")
     screen = term.wait("inline command hint below the regular prompt", lambda s: (
-        "↑/↓ navigate · enter confirm · esc cancel" in s and re.search(r"(?m)^❯ /model\s+", s)
+        "↑/↓ navigate · enter confirm · esc cancel" in s and re.search(r"(?m)^▸ /model\s+", s)
     ))
-    assert "Grok UI" in screen and f"{MODEL} · 0 / 16.4k" not in screen, screen
+    assert "/ui-theme · /skills · /hotkeys" in screen and f"{MODEL} · 0% ░░░" not in screen, screen
     term.key("Escape")
     term.wait("Escape restores just the typed prefix", lambda s: minimal_prompt(s, "/mod"))
     term.key("C-u")
@@ -1450,7 +1456,7 @@ def verify_regular(term):
     term.wait("regular-mode prompt retains the CJK draft", lambda screen: minimal_prompt(screen, PROMPT))
     term.key("Enter")
     screen = term.wait("regular-mode folded tool headers and updated context usage in the footer", lambda screen: (
-        FINISHED in screen and minimal_prompt(screen, usage="2 / 16.4k")
+        FINISHED in screen and minimal_prompt(screen, usage="0% ░░░")
         and "Code Mode · Read the nested fixture · 1 call" in screen
         and "Ran Print the fixture output" in screen
     ))
@@ -1463,7 +1469,7 @@ def verify_regular(term):
     lines = screen.splitlines()
     title = next(index for index, row in enumerate(lines) if "Ran Print the fixture output" in row)
     assert [row.strip() for row in lines[title:title + 4]] == [
-        "◆ Ran Print the fixture output",
+        "✓ Ran Print the fixture output",
         "│ $ # Summary: Print the fixture output",
         r"│ printf '%s%s\n' 'pty-bash-' 'output'",
         "│ pty-bash-output",
@@ -1529,7 +1535,7 @@ def plugin_transcript_columns(term):
         row, start = locate(f"{label}-start")
         indent_row, indent = locate(f"{label}-indent")
         end_row, end = locate(f"{label}-end")
-        blank = "│" if term.mode == "regular" and label.startswith("pty-tool-") else ""
+        blank = "│" if label.startswith("pty-tool-") else ""
         assert indent_row == row + 2 and end_row == row + 3 and lines[row].strip() == blank, screen
         assert indent == start + 4 and end == start, screen
         # Capture the bold styling on the first body line.
@@ -1567,7 +1573,7 @@ def verify_plugin_transcript(pi, tmux):
     assert regular_reference == 4 and all(
         column == regular_reference for column in regular_columns.values()
     ), (regular_reference, regular_columns)
-    assert fullscreen_reference == 6 and all(
+    assert fullscreen_reference == 5 and all(
         column == fullscreen_reference for column in fullscreen_columns.values()
     ), (fullscreen_reference, fullscreen_columns)
     print("PASS plugin bodies align with built-in tool output in fullscreen and regular modes", flush=True)
@@ -1637,7 +1643,7 @@ def render_hooks_scenario(term, checks, *, probe):
     partial = "pty-dial-partial"
     screen, styled = frame("partial", lambda s: partial in s or "pty-raw-dial-partial" in s)
     record("partial update uses the custom body", partial in screen and "pty-raw-dial-partial" not in screen, screen)
-    record("running common title", f"◆ {title}" in screen, screen)
+    record("running common title", f"▸ {title}" in screen, screen)
     if partial in screen:
         row = next(line for line in styled.splitlines() if partial in line)
         record("initial custom body keeps bold ANSI", bool(re.search(
@@ -1645,10 +1651,10 @@ def render_hooks_scenario(term, checks, *, probe):
         )), row)
     if fullscreen:
         record("common title and body share the fullscreen main column", bool(re.search(
-            rf"(?m)^  ┃  ◆ {title}.*\n(?:^  ┃ *\n)?^  ┃  {partial}", screen,
+            rf"(?m)^  │ ▸ {title}.*\n(?:^  │ *\n)?^  │ {partial}", screen,
         )), screen)
         try:
-            assert_tool_background(styled, partial, "night", WIDE)
+            assert_tool_background(styled, partial, "dark", WIDE)
         except (AssertionError, ValueError):
             record("custom body uses the fullscreen tool panel background", False, styled)
         else:
@@ -1680,14 +1686,14 @@ def render_hooks_scenario(term, checks, *, probe):
     record("success keeps the custom body and expanded state", all(
         marker in screen for marker in ("pty-dial-success", target)
     ) and "pty-raw-dial-success" not in screen, screen)
-    record("success common title", f"◆ {title}" in screen, screen)
+    record("success common title", f"✓ {title}" in screen, screen)
     if fullscreen:
         record("component state survives partial-to-success redraw", mouse_state and bool(re.search(
             rf"{mouse_state} focus=[01] keys=1", screen,
         )), screen)
         # Return focus to the editor before sending the next fixture prompt.
         editor = next(((i, line) for i, line in reversed(list(enumerate(screen.splitlines(), 1)))
-                       if re.match(r"^\s*│\s*❯", line)), None)
+                       if re.match(r"^  ❯", line)), None)
         if editor:
             row, line = editor
             term.click(line.index("❯") + 3, row)
@@ -1700,18 +1706,18 @@ def render_hooks_scenario(term, checks, *, probe):
     failure_style = styled.partition("PTY exercise render failure")[2]
     record("failure uses the custom body", "pty-dial-failure" in failure_screen and
            "pty-raw-dial-error" not in failure_screen, screen)
-    error_color = theme_color("night", "error")
+    error_color = theme_color("dark", "error")
     record("failed common title uses the error color", any(
-        f"◆ {title}" in re.sub(r"\x1b\[[\d;]*m", "", line) and error_color in line
+        f"✗ {title}" in re.sub(r"\x1b\[[\d;]*m", "", line) and error_color in line
         for line in failure_style.splitlines()
     ), styled)
     record("call-only tool keeps its custom call and raw result", all(
         marker in failure_screen for marker in ("pty-stamp-custom", "pty-raw-stamp")
     ), screen)
-    stamp = failure_screen.partition("◆ Call spindle_stamp")[2].partition("◆ Call spindle_plain")[0]
+    stamp = failure_screen.partition("✓ Call spindle_stamp")[2].partition("✓ Call spindle_plain")[0]
     stamp_body = stamp.partition("pty-stamp-custom")[2]
     record("expanded custom call sits between the common title and generic result", "pty-raw-stamp" in stamp_body, screen)
-    plain = failure_screen.partition("◆ Call spindle_plain")[2]
+    plain = failure_screen.partition("✓ Call spindle_plain")[2]
     record("hook-free tool uses the common title and raw result", "pty-raw-plain" in plain, screen)
 
     messages = [entry["message"] for path in (term.root / "sessions").glob("*.jsonl")
@@ -1766,30 +1772,38 @@ def verify_git_header(pi, tmux):
 
     workspace_name = "项目工作区"
     with terminal(pi, tmux, EXTENSION, prepare=prepare, workspace_name=workspace_name) as term:
-        def location(screen):
-            return screen.splitlines()[1].strip()
+        def location(screen, width=WIDE):
+            bounds = composer_bounds(screen, width)
+            if not bounds:
+                return ""
+            lines = screen.splitlines()
+            return lines[bounds[3] + 1].strip() if bounds[3] + 1 < len(lines) else ""
 
-        def has_location(suffix):
-            return lambda screen: location(screen).split("  ")[0].endswith(f"/{workspace_name} · {suffix}")
+        def has_location(suffix, width=WIDE):
+            return lambda screen: f"{workspace_name} │ {suffix} │" in location(screen, width)
 
         screen = term.wait("current directory before Git branch", has_location("main"))
-        assert sum(workspace_name in row for row in screen.splitlines()) == 1, screen
+        assert sum(workspace_name in row for row in screen.splitlines()) == 2, screen
         sample = term.workspace / "sample.txt"
         sample.write_text("stage 1\nstage 2\nstage 3\n", encoding="utf-8")
         git(term, "add", "sample.txt")
-        term.wait("staged-only diff in the welcome header", has_location("main +3 −1"))
+        term.wait("staged-only diff in the statusline", has_location("main +3 −1"))
 
         term.type("PTY draft")
-        term.wait("active draft", lambda s: has_prompt(s, WIDE, "PTY draft"))
+        draft_screen = term.wait("active draft", lambda s: has_prompt(s, WIDE, "PTY draft"))
+        assert sum(workspace_name in row for row in draft_screen.splitlines()) == 1, draft_screen
         (term.workspace / "untracked.txt").write_text("not staged\n" * 19, encoding="utf-8")
         (term.workspace / "nested.txt").write_text("", encoding="utf-8")
         sample.write_text("worktree 1\nworktree 2\n", encoding="utf-8")
         term.wait("external edit shows the net diff without untracked lines or double counting", has_location("main +2 −2"))
         git(term, "switch", "--quiet", "-c", "测试")
         term.wait("external branch switch with diff", has_location("测试 +2 −2"))
+        term.resize(70)
+        term.wait("CJK workspace and branch compact cleanly at 70 cols",
+                  lambda s: f"{workspace_name} │ 测试* │" in location(s, 70))
         term.resize(NARROW)
-        term.wait("CJK workspace and branch survive a narrow viewport",
-                  lambda s: location(s).split("  ")[0] == f"…/{workspace_name} · 测试 +2 −2")
+        term.wait("narrow statusline stays within bounds and keeps model",
+                  lambda s: "PTY Model" in location(s, NARROW) and all(len(l) <= NARROW for l in s.splitlines()))
         term.resize(WIDE)
         git(term, "switch", "--quiet", "--detach")
         term.wait("detached HEAD with diff", has_location("detached +2 −2"))
@@ -1832,13 +1846,13 @@ def executable(name):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Set GROK_EXTENSION to test another extension entrypoint.")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Set SLATE_EXTENSION to test another extension entrypoint.")
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--plugin-transcript", action="store_true", help="Run only the plugin transcript scenario")
     options.add_argument("--render-hooks", action="store_true", help="Run only the interactive tool render scenario")
     options.add_argument("--probe-hooks", action="store_true", help="Print render-hook checks and raw ANSI rows without failing on visual mismatches")
     options.add_argument("--git-header", action="store_true", help="Run only the Git header scenario")
-    options.add_argument("--fixed-topbar", action="store_true", help="Run only the fixed topbar scenario")
+    options.add_argument("--sticky-statusline", action="store_true", help="Run only the sticky prompt and statusline scenario")
     options.add_argument("--ui-audit", action="store_true", help="Run only the welcome and editor audit scenarios")
     options.add_argument("--scenario", choices=("skill",), help="Run only the selected scenario")
     args = parser.parse_args()
@@ -1855,9 +1869,9 @@ def main():
     if args.git_header:
         verify_git_header(pi, tmux)
         return
-    if args.fixed_topbar:
-        with terminal(pi, tmux, EXTENSION, workspace_name="workspace-topbar-fixture") as term:
-            verify_fixed_topbar(term)
+    if args.sticky_statusline:
+        with terminal(pi, tmux, EXTENSION, workspace_name="workspace-sticky-fixture") as term:
+            verify_sticky_and_statusline(term)
         return
     if args.scenario == "skill":
         with terminal(pi, tmux, None, mode="regular", package=PROJECT, skill=True) as term:
@@ -1879,8 +1893,8 @@ def main():
         return
     verify_render_hooks(pi, tmux)
     verify_git_header(pi, tmux)
-    with terminal(pi, tmux, EXTENSION, workspace_name="workspace-topbar-fixture") as term:
-        verify_fixed_topbar(term)
+    with terminal(pi, tmux, EXTENSION, workspace_name="workspace-sticky-fixture") as term:
+        verify_sticky_and_statusline(term)
     with terminal(pi, tmux, EXTENSION) as term:
         verify_welcome(term)
         verify(term)

@@ -4,13 +4,13 @@ import { Theme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import type { ToolDefinition, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { Box, Container, getCapabilities, Image, setCapabilities, stripTerminalSequences, type TUI, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
-import { grokTheme } from "../src/appearance.ts";
+import { slateTheme } from "../src/appearance.ts";
 import { resolveToolRenderer, terminalText } from "../src/tools.ts";
-import night from "../themes/grok-ui-night.json" with { type: "json" };
+import dark from "../themes/slate-dark.json" with { type: "json" };
 import { context, testTheme } from "./fixtures.ts";
 
-const toolBackgroundTheme = new Theme(night.colors, {
-	...night.colors,
+const toolBackgroundTheme = new Theme(dark.colors, {
+	...dark.colors,
 	toolErrorBg: "#331122",
 	toolSuccessBg: "#112233",
 	toolPendingBg: "#221133",
@@ -21,9 +21,11 @@ const text = (value: string) => ({ type: "text" as const, text: value });
 const plain = (lines: readonly string[]) => lines.map((line) =>
 	stripTerminalSequences(line.replace(/ +(?=\x1b\[49m$)/, ""))).join("\n");
 
-const gutter = "  ┃  ";
-const gap = "  ┃";
-const indent = "     ";
+const gutter = "  │ ";
+const errGutter = "  ┃ ";
+const gap = "  │";
+const errGap = "  ┃";
+const indent = "  │ ";
 const visible = (lines: readonly string[]) => lines.map((line) => stripTerminalSequences(line).trimEnd());
 
 function styledRuns(line: string) {
@@ -73,14 +75,15 @@ function assertPanel(
 	label = "tool panel",
 	fullscreen = true,
 	hasRail = true,
+	railChar: "│" | "┃" = "│",
 ) {
 	assert.ok(lines.length > 0, label);
-	const desiredPad = fullscreen ? (hasRail ? 2 : 5) : 2;
+	const desiredPad = 2;
 	const outer = Math.min(desiredPad, Math.max(0, width - 4));
 	const innerWidth = width - outer;
-	const prefixWidth = fullscreen && hasRail && innerWidth >= 4 ? 3 : 0;
+	const prefixWidth = fullscreen && hasRail && innerWidth >= 4 ? 2 : 0;
 	const afterGutter = innerWidth - prefixWidth;
-	const desiredRight = fullscreen ? 4 : 0;
+	const desiredRight = fullscreen ? 2 : 0;
 	const endMargin = fullscreen ? Math.min(desiredRight, Math.max(0, afterGutter - 1)) : 0;
 	const start = outer + (fullscreen ? prefixWidth : 0);
 	const end = width - (fullscreen ? endMargin : 0);
@@ -93,7 +96,7 @@ function assertPanel(
 			column = next;
 		}
 		assert.ok(column >= end && column <= width, label);
-		if (fullscreen && prefixWidth) assert.ok(stripTerminalSequences(line).startsWith(" ".repeat(outer) + "┃  "), label);
+		if (fullscreen && prefixWidth) assert.ok(stripTerminalSequences(line).startsWith(" ".repeat(outer) + `${railChar} `), label);
 	}
 }
 
@@ -103,47 +106,47 @@ function renderer(tool: string, fullscreen?: () => boolean) {
 	return { call: found.renderCall, result: found.renderResult };
 }
 
-test("only tool output rows fill a panel in both Grok themes", () => {
+test("only tool output rows fill a panel in both Slate themes", () => {
 	const cases = [
-		{ name: "read", args: { path: "sample.txt" }, railed: false },
-		{ name: "grep", args: { pattern: "needle" }, railed: false },
-		{ name: "search", args: { query: "needle" }, railed: false },
-		{ name: "find", args: { pattern: "*.ts" }, railed: false },
-		{ name: "ls", args: { path: "." }, railed: false },
-		{ name: "write", args: { path: "sample.txt", content: "file contents" }, railed: false },
-		{ name: "bash", args: { command: "printf output" }, railed: true },
-		{ name: "Agent", args: { subagent_type: "tester", description: "Verify output" }, railed: true },
-		{ name: "SubagentWorkflow", args: { name: "verify" }, railed: true },
-		{ name: "get_subagent_result", args: { agent_id: "tester" }, railed: true },
-		{ name: "steer_subagent", args: { agent_id: "tester", message: "Check the logs" }, railed: true },
-		{ name: "bg_run", args: { command: "npm test" }, railed: true },
-		{ name: "bg_status", args: { id: "bg1", lines: 3 }, railed: true },
-		{ name: "bg_kill", args: { id: "bg1" }, railed: true },
-		{ name: "powershell", args: { command: "Write-Output output" }, railed: true },
-		{ name: "codemode", args: { code: 'await tools.read({ path: "sample.txt" })' }, railed: true },
-		{ name: "web_search", args: { queries: ["needle"] }, railed: false },
-		{ name: "mcp__demo__lookup", args: { query: "needle" }, railed: false },
+		{ name: "read", args: { path: "sample.txt" } },
+		{ name: "grep", args: { pattern: "needle" } },
+		{ name: "search", args: { query: "needle" } },
+		{ name: "find", args: { pattern: "*.ts" } },
+		{ name: "ls", args: { path: "." } },
+		{ name: "write", args: { path: "sample.txt", content: "file contents" } },
+		{ name: "bash", args: { command: "printf output" } },
+		{ name: "Agent", args: { subagent_type: "tester", description: "Verify output" } },
+		{ name: "SubagentWorkflow", args: { name: "verify" } },
+		{ name: "get_subagent_result", args: { agent_id: "tester" } },
+		{ name: "steer_subagent", args: { agent_id: "tester", message: "Check the logs" } },
+		{ name: "bg_run", args: { command: "npm test" } },
+		{ name: "bg_status", args: { id: "bg1", lines: 3 } },
+		{ name: "bg_kill", args: { id: "bg1" } },
+		{ name: "powershell", args: { command: "Write-Output output" } },
+		{ name: "codemode", args: { code: 'await tools.read({ path: "sample.txt" })' } },
+		{ name: "web_search", args: { queries: ["needle"] } },
+		{ name: "mcp__demo__lookup", args: { query: "needle" } },
 	];
 	const width = 64;
-	for (const [appearance, background] of [["dark", "\x1b[48;2;28;28;28m"], ["light", "\x1b[48;2;228;228;228m"]] as const) {
-		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
-		assert.equal(theme.getBgAnsi("toolPendingBg"), background);
-		for (const { name, args, railed } of cases) {
+	for (const appearance of ["dark", "light"] as const) {
+		const theme = slateTheme({ appearance, getColorMode: () => "truecolor" });
+		const background = theme.getBgAnsi("toolPendingBg");
+		for (const { name, args } of cases) {
 			const view = renderer(name);
 			const ctx = context({ args, expanded: true });
 			const call = view.call(args, theme, ctx).render(width);
 			const result = view.result({ content: [text("output\n\nsecond line")], details: {} },
 				{ expanded: true, isPartial: false }, theme, ctx).render(width);
 			assertDefaultBackground(call, `${appearance} ${name} call`);
-			assert.ok(visible(call).every((line) => line.startsWith(railed ? gutter : indent)), `${appearance} ${name} call prefix`);
-			assert.equal(visible(result)[0], railed ? gap : "", `${appearance} ${name} result gap`);
+			assert.ok(visible(call).every((line) => line.startsWith(gutter)), `${appearance} ${name} call prefix`);
+			assert.equal(visible(result)[0], gap, `${appearance} ${name} result gap`);
 			assertDefaultBackground(result.slice(0, 1));
-			assertPanel(result.slice(1), width, background, `${appearance} ${name} result`, true, railed);
+			assertPanel(result.slice(1), width, background, `${appearance} ${name} result`, true, true, "│");
 		}
 		const readError = renderer("read").result({ content: [text("Permission denied")], details: {} },
 			{ expanded: false, isPartial: false }, theme, context({ isError: true })).render(width);
-		assert.equal(visible(readError)[0], "");
-		assertPanel(readError.slice(1), width, background, `${appearance} read error`, true, false);
+		assert.equal(visible(readError)[0], errGap);
+		assertPanel(readError.slice(1), width, background, `${appearance} read error`, true, true, "┃");
 	}
 });
 
@@ -159,14 +162,14 @@ test("tool loading follows the rendered rows across call and result, then stops 
 	const output = { content: [text("one\ntwo")], details: {} };
 	const result = bash.result(output, ctx, testTheme, ctx);
 	const live = [...call.render(80), ...result.render(80)];
-	assert.deepEqual(visible(live), [gutter + "◆ Running echo ready", gutter + "$ echo ready", gap, gutter + "one", gutter + "two"]);
-	assertStyle(live[0], "◆", { fg: "\x1b[38;2;187;154;247m" });
-	assertStyle(live[0], "┃", { fg: "\x1b[38;2;187;154;247m", bg: "" });
-	for (const row of live) assert.equal(stylesAt(row, "┃")[0].bg, "");
+	assert.deepEqual(visible(live), [gutter + "▸ Running echo ready", gutter + "$ echo ready", gap, gutter + "one", gutter + "two"]);
+	assertStyle(live[0], "▸", { fg: testTheme.getFgAnsi("accent") });
+	assertStyle(live[0], "│", { fg: testTheme.getFgAnsi("accent"), bg: "" });
+	for (const row of live) assert.equal(stylesAt(row, "│")[0].bg, "");
 	// At the next row's peak the entire pattern has moved up one row.
 	now = 2 * 23;
 	const next = [...call.render(80), ...result.render(80)];
-	for (let i = 0; i < live.length - 1; i++) assertStyle(next[i], "┃", { fg: stylesAt(live[i + 1], "┃")[0].fg });
+	for (let i = 0; i < live.length - 1; i++) assertStyle(next[i], "│", { fg: stylesAt(live[i + 1], "│")[0].fg });
 	assert.deepEqual(visible(next), visible(live));
 	for (const width of [1, 3, 4, 11, 40]) {
 		assert.ok([...call.render(width), ...result.render(width)].every(row => visibleWidth(row) <= width));
@@ -179,7 +182,7 @@ test("tool loading follows the rendered rows across call and result, then stops 
 	const rows = settledExpanded.render(80);
 	now += 16 * 23;
 	assert.strictEqual(settledExpanded.render(80), rows);
-	assertStyle(rows[1], "┃", { fg: testTheme.getFgAnsi("success") });
+	assertStyle(rows[1], "│", { fg: testTheme.getFgAnsi("borderMuted") });
 });
 
 test("pending and executing file calls show a loading rail and panel in both modes", (t) => {
@@ -188,26 +191,26 @@ test("pending and executing file calls show a loading rail and panel in both mod
 	for (const fullscreen of [true, false]) {
 		const args = { path: "sample.txt" };
 		const view = renderer("read", () => fullscreen);
-		const rail = fullscreen ? "┃" : "│";
+		const rail = "│";
 		const prefix = fullscreen ? gutter : "    │ ";
 		const ctx = context({ isPartial: true, outputPad: 4 });
 		for (const executionStarted of [false, true]) {
 			const component = view.call(args, testTheme, { ...ctx, executionStarted });
-			const glyph = executionStarted ? "◆" : "◇";
+			const glyph = executionStarted ? "▸" : "◇";
 			now = 0;
 			const first = component.render(60)[0];
 			now = 16 * 23;
 			const second = component.render(60)[0];
 			assert.equal(visible([first])[0], `${prefix}${glyph} Read sample.txt`);
 			assert.deepEqual(visible([first]), visible([second]));
-			assertStyle(first, glyph, { fg: testTheme.getFgAnsi("syntaxKeyword"), bg: testTheme.getBgAnsi("toolPendingBg") });
+			assertStyle(first, glyph, { fg: testTheme.getFgAnsi("accent"), bg: testTheme.getBgAnsi("toolPendingBg") });
 			assertStyle(second, "Read", { bg: testTheme.getBgAnsi("toolPendingBg") });
 			assert.equal(stylesAt(first, rail)[0].bg, "");
 			assert.equal(stylesAt(second, rail)[0].bg, "");
 			assert.notEqual(stylesAt(first, rail)[0].fg, stylesAt(second, rail)[0].fg);
 			const settled = view.call(args, testTheme, { ...ctx, isPartial: false, lastComponent: component });
 			assertDefaultBackground(settled.render(60));
-			assert.ok(!plain(settled.render(60)).includes(rail));
+			if (!fullscreen) assert.ok(!plain(settled.render(60)).includes(rail));
 		}
 	}
 });
@@ -236,7 +239,7 @@ test("fullscreen suppresses only the tagged native Bash empty-result placeholder
 		for (const state of [{ expanded: true, isPartial: false }, { expanded: false, isPartial: true }] as const) {
 			const ctx = context(state);
 			for (const [value, tagged] of [["(no output)", false], ["(no output)", true], ["(no output)\nactual output", true]] as const) {
-				const rendered = bash.result({ content: [text(value)], details: { grokEmptyShellOutput: tagged } },
+				const rendered = bash.result({ content: [text(value)], details: { slateEmptyShellOutput: tagged } },
 					state, testTheme, ctx).render(80);
 				if (fullscreen && tagged && value === "(no output)") {
 					assert.deepEqual(rendered, []);
@@ -249,7 +252,7 @@ test("fullscreen suppresses only the tagged native Bash empty-result placeholder
 			}
 		}
 		assert.deepEqual(
-			bash.result({ content: [text("(no output)")], details: { grokEmptyShellOutput: false } },
+			bash.result({ content: [text("(no output)")], details: { slateEmptyShellOutput: false } },
 				{ expanded: false, isPartial: false }, testTheme, context()).render(80),
 			[],
 		);
@@ -270,7 +273,7 @@ test("cached frames reuse rows and refresh for width, fullscreen mode, theme and
 			assert.equal(lines.length, 7, `width=${width}`);
 			const [spacing, head1, head2, hint, tail1, tail2, tail3] = lines;
 			assertDefaultBackground([spacing, hint]);
-			assert.equal(visible([spacing])[0], `${" ".repeat(Math.min(2, width - 4))}┃`);
+			assert.equal(visible([spacing])[0], `${" ".repeat(Math.min(2, width - 4))}│`);
 			assert.ok(visibleWidth(hint) <= width);
 			assertPanel([head1, head2, tail1, tail2, tail3], width, testTheme.getBgAnsi("toolPendingBg"), `width=${width}`);
 		}
@@ -308,37 +311,37 @@ test("cached frames reuse rows and refresh for width, fullscreen mode, theme and
 test("read is compact, muted when collapsed, highlights path when expanded and numbers lines", () => {
 	const read = renderer("read");
 	const collapsedCall = read.call({ path: "/workspace/src/main.ts", offset: 2, limit: 3 }, testTheme, context()).render(100);
-	assert.deepEqual(visible(collapsedCall), [`${indent}◆ Read src/main.ts · lines 2–4`]);
-	assertStyle(collapsedCall[0], "◆ Read src/main.ts", { fg: testTheme.getFgAnsi("muted") });
+	assert.deepEqual(visible(collapsedCall), [`${indent}✓ Read src/main.ts · lines 2–4`]);
+	assertStyle(collapsedCall[0], "Read src/main.ts", { fg: testTheme.getFgAnsi("muted") });
 
 	const expandedCall = read.call({ path: "/workspace/src/main.ts" }, testTheme, context({ expanded: true })).render(100);
-	assertStyle(expandedCall[0], "◆", { fg: "\x1b[38;2;120;120;120m" });
+	assertStyle(expandedCall[0], "✓", { fg: testTheme.getFgAnsi("accent") });
 	assertStyle(expandedCall[0], "Read", { fg: testTheme.getFgAnsi("toolTitle"), bold: true });
-	assertStyle(expandedCall[0], "src/main.ts", { fg: "\x1b[38;2;255;158;100m" });
+	assertStyle(expandedCall[0], "src/main.ts", { fg: testTheme.getFgAnsi("mdCode") });
 
 	const outside = read.call({ path: "/workspace-other/src/main.ts" }, testTheme, context());
-	assert.deepEqual(visible(outside.render(100)), [`${indent}◆ Read /workspace-other/src/main.ts`]);
+	assert.deepEqual(visible(outside.render(100)), [`${indent}✓ Read /workspace-other/src/main.ts`]);
 	const value = { content: [text("file contents")], details: { truncation: { truncated: true } } };
 	const collapsed = read.result(value, { expanded: false, isPartial: false }, testTheme, context());
-	assert.deepEqual(visible(collapsed.render(80)), ["", `${indent}Output truncated by tool`]);
+	assert.deepEqual(visible(collapsed.render(80)), [gap, `${indent}Output truncated by tool`]);
 	assertDefaultBackground(collapsed.render(80));
 	const expanded = read.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
 	const [spacing, outputLine, truncation] = expanded.render(80);
-	assert.deepEqual(visible([spacing, outputLine, truncation]), ["", `${indent}1  file contents`, `${indent}Output truncated by tool`]);
+	assert.deepEqual(visible([spacing, outputLine, truncation]), [gap, `${indent}1  file contents`, `${indent}Output truncated by tool`]);
 	assertStyle(outputLine, "1  ", { fg: testTheme.getFgAnsi("dim"), bg: testTheme.getBgAnsi("toolPendingBg") });
 	assertStyle(outputLine, "file contents", { fg: testTheme.getFgAnsi("toolOutput"), bg: testTheme.getBgAnsi("toolPendingBg") });
-	assertPanel([outputLine], 80, testTheme.getBgAnsi("toolPendingBg"), "read expanded", true, false);
+	assertPanel([outputLine], 80, testTheme.getBgAnsi("toolPendingBg"), "read expanded", true, true);
 	assertDefaultBackground([spacing, truncation]);
 });
 
 test("reading a skill definition identifies the skill in tool and Codemode records", () => {
 	const args = { path: "/workspace/.agents/skills/review/SKILL.md" };
 	const read = renderer("read");
-	assert.deepEqual(visible(read.call(args, testTheme, context()).render(80)), [indent + "◆ Skill review"]);
+	assert.deepEqual(visible(read.call(args, testTheme, context()).render(80)), [indent + "✓ Skill review"]);
 	const expanded = read.call(args, testTheme, context({ expanded: true })).render(80)[0];
-	assertStyle(expanded, "review", { fg: "\x1b[38;2;255;158;100m" });
+	assertStyle(expanded, "review", { fg: testTheme.getFgAnsi("mdCode") });
 	for (const path of ["SKILL.md", "review/notes.md", "review/skill.md"]) {
-		assert.deepEqual(visible(read.call({ path }, testTheme, context()).render(80)), [indent + `◆ Read ${path}`]);
+		assert.deepEqual(visible(read.call({ path }, testTheme, context()).render(80)), [indent + `✓ Read ${path}`]);
 	}
 	const result = { content: [], details: { calls: [{ name: "read", args, status: "ok" }] } };
 	const nested = renderer("codemode").result(result, { expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
@@ -382,25 +385,25 @@ test("expanded reads leave Pi pagination and truncation notices unnumbered", () 
 		const value = { content: [text(`first\nsecond\n\n${notice}`)], details: { truncation } };
 		const expanded = read(value, { expanded: true, isPartial: false }, testTheme,
 			context({ args: { path: "sample.txt", offset: 9, limit }, expanded: true }));
-		const lines = ["", `${indent} 9  first`, `${indent}10  second`, "", `${indent}${notice}`];
+		const lines = [gap, `${indent} 9  first`, `${indent}10  second`, gap, `${indent}${notice}`];
 		if (truncation) lines.push(`${indent}Output truncated by tool`);
 		const rows = expanded.render(100);
 		assert.deepEqual(visible(rows), lines);
-		assertPanel(rows.slice(1, 3), 100, testTheme.getBgAnsi("toolPendingBg"), "read page", true, false);
+		assertPanel(rows.slice(1, 3), 100, testTheme.getBgAnsi("toolPendingBg"), "read page", true, true);
 		assertDefaultBackground([rows[0], ...rows.slice(3)]);
 	}
 	const zero = read({ content: [text("\n\n[9 more lines in file. Use offset=9 to continue.]")], details: {} },
 		{ expanded: true, isPartial: false }, testTheme, context({ args: { offset: 9, limit: 0 }, expanded: true }));
-	assert.deepEqual(visible(zero.render(100)), ["", `${indent}[9 more lines in file. Use offset=9 to continue.]`]);
+	assert.deepEqual(visible(zero.render(100)), [gap, `${indent}[9 more lines in file. Use offset=9 to continue.]`]);
 	assertDefaultBackground(zero.render(100));
 	const carriageReturn = read({ content: [text(`first\rreturned\r\nsecond\n\n${pageNotice}`)], details: {} },
 		{ expanded: true, isPartial: false }, testTheme, context({ args: { offset: 9, limit: 2 }, expanded: true }));
-	assert.deepEqual(visible(carriageReturn.render(100)), ["", `${indent} 9  first`, `${indent}returned`, `${indent}10  second`, "", `${indent}${pageNotice}`]);
+	assert.deepEqual(visible(carriageReturn.render(100)), [gap, `${indent} 9  first`, `${indent}returned`, `${indent}10  second`, gap, `${indent}${pageNotice}`]);
 	const file = { content: [text(`first\nsecond\n\n${pageNotice}`)], details: {} };
 	const expanded = read(file, { expanded: true, isPartial: false }, testTheme,
 		context({ args: { path: "sample.txt", offset: 9 }, expanded: true }));
-	assert.match(visible(expanded.render(100)).join("\n"), / {5}12  \[7 more lines in file/);
-	assertPanel(expanded.render(100).slice(1), 100, testTheme.getBgAnsi("toolPendingBg"), "read unpaginated", true, false);
+	assert.match(visible(expanded.render(100)).join("\n"), /│ 12  \[7 more lines in file/);
+	assertPanel(expanded.render(100).slice(1), 100, testTheme.getBgAnsi("toolPendingBg"), "read unpaginated", true, true);
 });
 
 test("local search quotes patterns and shows the glob and directory", () => {
@@ -408,26 +411,26 @@ test("local search quotes patterns and shows the glob and directory", () => {
 		const search = renderer(name).call;
 		const args = { pattern: 'one "two"', glob: "*.ts" };
 		const scoped = search({ ...args, path: "/workspace/src" }, testTheme, context());
-		assert.deepEqual(visible(scoped.render(100)), [`${indent}◆ Search "one \\"two\\"" in src (*.ts)`]);
+		assert.deepEqual(visible(scoped.render(100)), [`${indent}✓ Search "one \\"two\\"" in src (*.ts)`]);
 		assertStyle(scoped.render(100)[0], 'Search "one \\"two\\""', { fg: testTheme.getFgAnsi("muted") });
 		const workspace = search({ ...args, path: "." }, testTheme, context());
-		assert.deepEqual(visible(workspace.render(100)), [`${indent}◆ Search "one \\"two\\"" in *.ts`]);
+		assert.deepEqual(visible(workspace.render(100)), [`${indent}✓ Search "one \\"two\\"" in *.ts`]);
 		const unfiltered = search({ pattern: "one", path: "." }, testTheme, context({ expanded: true }));
 		const [searchLine] = unfiltered.render(100);
-		assert.deepEqual(visible([searchLine]), [`${indent}◆ Search "one" in .`]);
+		assert.deepEqual(visible([searchLine]), [`${indent}✓ Search "one" in .`]);
 		assertStyle(searchLine, '"one"', { fg: testTheme.getFgAnsi("success") });
 		assertStyle(searchLine, "in .", { fg: testTheme.getFgAnsi("toolTitle") });
 	}
 	const writeCollapsed = renderer("write").call({ path: "created.txt", content: "one\ntwo\n" }, testTheme, context()).render(100);
-	assert.deepEqual(visible(writeCollapsed), [`${indent}◆ Write created.txt +2`]);
+	assert.deepEqual(visible(writeCollapsed), [`${indent}✓ Write created.txt +2`]);
 	assertStyle(writeCollapsed[0], "Write created.txt", { fg: testTheme.getFgAnsi("muted") });
-	assertStyle(writeCollapsed[0], "+2", { fg: testTheme.getFgAnsi("success") });
+	assertStyle(writeCollapsed[0], "+2", { fg: testTheme.getFgAnsi("toolDiffAdded") });
 });
 
-test("diff additions and removals match Grok 1.0.106 line numbers, code colors, and backgrounds without a left rail", () => {
+test("diff additions and removals preserve line numbers, code colors, and backgrounds on unified left rail", () => {
 	const diff = " 1 before\n-2 removed\n+2 added";
 	for (const appearance of ["dark", "light"] as const) {
-		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
+		const theme = slateTheme({ appearance, getColorMode: () => "truecolor" });
 		assert.deepEqual(
 			renderer("edit", () => true).result(
 				{ content: [text("Applied")], details: { diff } }, { expanded: false, isPartial: false }, theme, context(),
@@ -437,23 +440,23 @@ test("diff additions and removals match Grok 1.0.106 line numbers, code colors, 
 		const rowsFull = renderer("edit", () => true).result(
 			{ content: [text("Applied")], details: { diff } }, { expanded: true, isPartial: false }, theme, context({ expanded: true }),
 		).render(70);
-		assert.equal(visible(rowsFull)[0], "");
+		assert.equal(visible(rowsFull)[0], gap);
 		const [, before, removed, added] = rowsFull;
 		assertDefaultBackground([before]);
-		assert.ok(!stripTerminalSequences(before).includes("┃"));
+		assert.ok(stripTerminalSequences(before).startsWith("  │ "));
 		assertStyle(before, "1", { fg: theme.getFgAnsi("muted"), bg: "" });
 		assertStyle(before, "before", { fg: theme.getFgAnsi("toolOutput"), bg: "" });
 		assertStyle(removed, "2", { fg: theme.getFgAnsi("toolDiffRemoved"), bg: "" });
 		assertStyle(removed, "removed", { fg: theme.getFgAnsi("toolOutput"), bg: theme.getBgAnsi("toolErrorBg") });
 		assertStyle(added, "2", { fg: theme.getFgAnsi("toolDiffAdded"), bg: "" });
 		assertStyle(added, "added", { fg: theme.getFgAnsi("toolOutput"), bg: theme.getBgAnsi("toolSuccessBg") });
-		assert.equal(visibleWidth(stripTerminalSequences(added).replace(/ +$/, "")), 15);
-		// Diff background ends at width - 4 (column 66 on width 70)
-		assert.equal(visibleWidth(added), 66);
+		assert.equal(visibleWidth(stripTerminalSequences(added).replace(/ +$/, "")), 14);
+		// Diff background ends at width - 2 (column 68 on width 70)
+		assert.equal(visibleWidth(added), 68);
 		assert.deepEqual(visible([before, removed, added]), [
-			"       1  before",
-			"       2  removed",
-			"       2  added",
+			"  │   1  before",
+			"  │   2  removed",
+			"  │   2  added",
 		]);
 
 		const rowsReg = renderer("edit", () => false).result(
@@ -468,7 +471,7 @@ test("diff additions and removals match Grok 1.0.106 line numbers, code colors, 
 });
 
 test("diff additions and removals retain signs and foreground with empty background tokens", () => {
-	const theme = new Theme(night.colors, { ...night.colors, toolErrorBg: "", toolSuccessBg: "" }, "truecolor");
+	const theme = new Theme(dark.colors, { ...dark.colors, toolErrorBg: "", toolSuccessBg: "" }, "truecolor");
 	const diff = "-2 removed\n+2 added";
 	for (const fullscreen of [true, false]) {
 		const rendered = renderer("edit", () => fullscreen).result({ content: [], details: { diff } },
@@ -546,9 +549,9 @@ test("Codemode surfaces live child states and keeps error details and script out
 	assertDefaultBackground(partialRows);
 	const final = code.result(value, { expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true, lastComponent: partial }));
 	const output = final.render(80).filter((line) => /child failed|script output/.test(plain([line])));
-	assert.deepEqual(visible(output), [`${gutter}child failed`, `${gutter}script output`]);
-	assert.equal(visible(final.render(80))[0], gap);
-	assertPanel(output, 80, testTheme.getBgAnsi("toolPendingBg"));
+	assert.deepEqual(visible(output), [`${errGutter}child failed`, `${errGutter}script output`]);
+	assert.equal(visible(final.render(80))[0], errGap);
+	assertPanel(output, 80, testTheme.getBgAnsi("toolPendingBg"), "codemode err", true, true, "┃");
 	assertDefaultBackground(final.render(80).filter((line) => !output.includes(line)));
 	assert.match(plain(final.render(80)), /Full output · \/tmp\/codemode\.log/);
 	assert.match(plain(final.render(80)), /Could not save full output · disk full/);
@@ -561,8 +564,8 @@ test("tool errors remain visible and terminal controls do not enter the transcri
 		{ expanded: false, isPartial: false }, testTheme, context({ isError: true }));
 	const shown = plain(result.render(50));
 	const [spacing, ...output] = result.render(50);
-	assertPanel(output, 50, testTheme.getBgAnsi("toolPendingBg"), "read error panel", true, false);
-	assert.equal(visible([spacing])[0], "");
+	assertPanel(output, 50, testTheme.getBgAnsi("toolPendingBg"), "read error panel", true, true, "┃");
+	assert.equal(visible([spacing])[0], errGap);
 	assert.ok(shown.includes("failed") && shown.includes("中文"));
 	assert.doesNotMatch(shown, /52;c|example/);
 	// CSI b (repeat preceding character) is a complete control in either encoding.
@@ -571,10 +574,10 @@ test("tool errors remain visible and terminal controls do not enter the transcri
 	assert.equal(terminalText("a\u009b\u0000bc"), "abc");
 	const expanded = read.result({ content: [text("failed\npermission denied")], details: {} },
 		{ expanded: true, isPartial: false }, testTheme, context({ expanded: true, isError: true }));
-	assert.deepEqual(visible(expanded.render(50)), ["", `${indent}failed`, `${indent}permission denied`]);
+	assert.deepEqual(visible(expanded.render(50)), [errGap, `${errGutter}failed`, `${errGutter}permission denied`]);
 });
 
-test("custom tool hooks share the Grok shell and unregistered MCP calls still have UI", () => {
+test("custom tool hooks share the Slate shell and unregistered MCP calls still have UI", () => {
 	const customCall = { render: () => ["plugin call detail"], invalidate() {} };
 	const customResult = { render: () => ["\x1b[1mcustom body\x1b[0m plain tail"], invalidate() {} };
 	for (const fullscreen of [true, false]) {
@@ -592,7 +595,7 @@ test("custom tool hooks share the Grok shell and unregistered MCP calls still ha
 		const args = { query: "redacted-query", token: "redacted-token" };
 		const collapsed = call(args, testTheme, context({ isPartial: true }));
 		assert.deepEqual(visible(collapsed.render(60)), [
-			`${fullscreen ? gutter : "  │ "}◆ Call new_plugin_tool`,
+			`${fullscreen ? gutter : "  │ "}▸ Call new_plugin_tool`,
 			`${fullscreen ? gutter : "  │ "}plugin call detail`,
 		]);
 		const expanded = call(args, testTheme, context({ expanded: true, lastComponent: collapsed }));
@@ -610,7 +613,7 @@ test("custom tool hooks share the Grok shell and unregistered MCP calls still ha
 	}
 	const mcp = renderer("mcp__demo__lookup");
 	const args = { query: "example" };
-	assert.equal(visible(mcp.call(args, testTheme, context()).render(60))[0], `${indent}◆ MCP · demo / lookup · example`);
+	assert.equal(visible(mcp.call(args, testTheme, context()).render(60))[0], `${indent}✓ MCP · demo / lookup · example`);
 	const expanded = mcp.call(args, testTheme, context({ expanded: true })).render(60);
 	assert.match(plain(expanded), /"query": "example"/);
 	assertDefaultBackground(expanded);
@@ -668,13 +671,13 @@ test("native iTerm2 image rows keep their cursor-up prefix while ordinary cursor
 	}
 });
 
-test("a failing plugin renderer falls back to Grok arguments and raw results", () => {
+test("a failing plugin renderer falls back to Slate arguments and raw results", () => {
 	const broken = () => { throw new Error("broken plugin renderer"); };
 	const resolved = resolveToolRenderer("plugin_failure", () => ({ renderCall: broken, renderResult: broken }));
 	const args = { name: "name from caller" };
 	const ctx = context({ expanded: true, args });
 	const call = resolved.renderCall!(args, testTheme, ctx).render(60);
-	assert.match(plain(call), /◆ plugin_failure · name from caller/);
+	assert.match(plain(call), /✓ plugin_failure · name from caller/);
 	assert.match(plain(call), /"name": "name from caller"/);
 	const result = resolved.renderResult!({ content: [text("raw result")], details: {} }, { expanded: true, isPartial: false }, testTheme, ctx);
 	assert.match(plain(result.render(60)), /raw result/);
@@ -696,8 +699,8 @@ test("agent calls identify the task and target, and expand the original multilin
 		for (const [name, input, title] of cases) {
 			const { call } = renderer(name, () => fullscreen);
 			const row = call(input, testTheme, context({ isPartial: true })).render(100);
-			assert.deepEqual(visible(row), [`${fullscreen ? gutter : "  │ "}◆ ${title}`]);
-			assertStyle(row[0], "◆", { fg: stylesAt(row[0], fullscreen ? "┃" : "│")[0].fg });
+			assert.deepEqual(visible(row), [`${fullscreen ? gutter : "  │ "}▸ ${title}`]);
+			assertStyle(row[0], "▸", { fg: stylesAt(row[0], "│")[0].fg });
 		}
 		const expanded = renderer("Agent", () => fullscreen).call(args, testTheme, context({ expanded: true })).render(80);
 		const bodyPrefix = fullscreen ? gutter : "  │ ";
@@ -724,7 +727,7 @@ test("stored agent results fold completion, show failure, and reveal raw text on
 	const error = render({ status: "error", error: "Timeout" }, "Partial answer");
 	assert.match(plain(error), /Failed · Timeout\n.*Partial answer/);
 	assertStyle(error[1], "┃", { fg: testTheme.getFgAnsi("error") });
-	assert.deepEqual(visible(render({}, "Validation failed", false, true)), [gap, `${gutter}Validation failed`]);
+	assert.deepEqual(visible(render({}, "Validation failed", false, true)), [errGap, `${errGutter}Validation failed`]);
 	assert.deepEqual(render({ status: "future" }, "Saved result"), []);
 	assert.deepEqual(visible(render({ status: "future" }, "Saved result", true)), [gap, `${gutter}Saved result`]);
 });
@@ -821,9 +824,9 @@ test("background launches use the shell layout and distinguish starting a job fr
 		const prefix = fullscreen ? gutter : "  │ ";
 		const call = view.call(args, testTheme, ctx).render(100);
 		assert.deepEqual(visible(call), [
-			`${prefix}◆ Start in background · 后台测试`, `${prefix}$ npm test --silent`,
+			`${prefix}▸ Start in background · 后台测试`, `${prefix}$ npm test --silent`,
 		]);
-		assertStyle(call[0], "◆", { fg: stylesAt(call[0], fullscreen ? "┃" : "│")[0].fg });
+		assertStyle(call[0], "▸", { fg: stylesAt(call[0], "│")[0].fg });
 		assertStyle(call[1], "npm", { fg: testTheme.getFgAnsi("syntaxFunction") });
 		const expanded = context({ args, expanded: true });
 		const expandedCall = plain(view.call(args, testTheme, expanded).render(100));
@@ -837,15 +840,15 @@ test("background launches use the shell layout and distinguish starting a job fr
 		assert.deepEqual(render(result, false, false, true), [...gapRows, prefix + message]);
 		assert.deepEqual(render(result, true), [...gapRows, prefix + message]);
 		assert.deepEqual(render({ content: [text(message)], details: undefined }, false, false, true), [...gapRows, prefix + message]);
-		assert.deepEqual(render({ ...result, content: [text("Could not start job")] }, false, true), [...gapRows, `${prefix}Could not start job`]);
+		assert.deepEqual(render({ ...result, content: [text("Could not start job")] }, false, true), [...(fullscreen ? [errGap] : []), `${fullscreen ? errGutter : "  │ "}Could not start job`]);
 	}
 });
 
 test("background status folds when settled, keeps latest log lines while running/expanded, and stop names its target", () => {
 	const view = renderer("bg_status");
-	assert.deepEqual(visible(view.call({}, testTheme, context()).render(80)), [`${indent}◆ List background jobs`]);
+	assert.deepEqual(visible(view.call({}, testTheme, context()).render(80)), [`${indent}✓ List background jobs`]);
 	const args = { id: "bg7", lines: 9 };
-	assert.deepEqual(visible(view.call(args, testTheme, context()).render(80)), [`${indent}◆ Check background job bg7 · last 9 lines`]);
+	assert.deepEqual(visible(view.call(args, testTheme, context()).render(80)), [`${indent}✓ Check background job bg7 · last 9 lines`]);
 	const output = ["bg7 running", ...Array.from({ length: 9 }, (_, index) => `log ${index + 1}`)];
 	const result = { content: [text(output.join("\n"))], details: {} };
 	assert.deepEqual(view.result(result, { expanded: false, isPartial: false }, testTheme, context({ args })).render(50), []);
@@ -854,8 +857,8 @@ test("background status folds when settled, keeps latest log lines while running
 	const expanded = view.result(result, { expanded: true, isPartial: false }, testTheme, context({ args, expanded: true }));
 	assert.deepEqual(visible(expanded.render(50)), [gap, ...output.map(line => gutter + line)]);
 	const stop = renderer("bg_kill").call({ id: "bg7" }, testTheme, context({ isError: true })).render(50);
-	assert.deepEqual(visible(stop), [`${gutter}◆ Stop background job bg7`]);
-	assertStyle(stop[0], "◆", { fg: testTheme.getFgAnsi("error") });
+	assert.deepEqual(visible(stop), [`${errGutter}✗ Stop background job bg7`]);
+	assertStyle(stop[0], "✗", { fg: testTheme.getFgAnsi("error") });
 });
 
 test("the three background tools override the extension's text-only renderers", () => {
@@ -895,19 +898,20 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 			const shell = renderer(name, () => fullscreen);
 			const args = { command: `${command}${unsafe}`, description };
 			const foldedCall = shell.call(args, testTheme, context()).render(120);
-			assert.deepEqual(visible(foldedCall), [`${fullscreen ? indent : "  "}◆ Ran ${description}`]);
-			assertStyle(foldedCall[0], `◆ Ran ${description}`, { fg: testTheme.getFgAnsi("muted") });
+			assert.deepEqual(visible(foldedCall), [`${fullscreen ? indent : "  "}✓ Ran ${description}`]);
+			assertStyle(foldedCall[0], `Ran ${description}`, { fg: testTheme.getFgAnsi("muted") });
 			assertDefaultBackground(foldedCall);
 
 			for (const [state, glyph, action, color] of [
-				[{ expanded: true }, "◆", "Ran", "success"],
-				[{ isError: true }, "◆", "Ran", "error"],
-				[{ isPartial: true }, "◆", "Running", "syntaxKeyword"],
+				[{ expanded: true }, "✓", "Ran", "borderMuted"],
+				[{ isError: true }, "✗", "Ran", "error"],
+				[{ isPartial: true }, "▸", "Running", "accent"],
 			] as const) {
 				const call = shell.call(args, testTheme, context(state)).render(120);
 				const [title, invocation] = call;
 				const animated = action === "Running";
-				const commandPrefix = fullscreen ? gutter : "  │ ";
+				const railChar = color === "error" ? "┃" : "│";
+				const commandPrefix = fullscreen ? (color === "error" ? errGutter : gutter) : "  │ ";
 				assert.deepEqual(visible(call), [
 					`${fullscreen || animated ? commandPrefix : "  "}${glyph} ${action} ${description}`,
 					`${commandPrefix}$ ${command}`,
@@ -917,11 +921,11 @@ test("shell commands retain their text and syntax styles in Bash and PowerShell"
 					assertStyle(invocation, "$", { bg: testTheme.getBgAnsi("toolPendingBg") });
 				} else assertDefaultBackground(call);
 				assert.doesNotMatch(invocation, /hidden-command|\x1b\[31m|\x1b\]/);
-				assertStyle(title, glyph, { fg: animated ? stylesAt(title, fullscreen ? "┃" : "│")[0].fg : testTheme.getFgAnsi(color) });
+				assertStyle(title, glyph, { fg: animated ? stylesAt(title, "│")[0].fg : testTheme.getFgAnsi(color === "borderMuted" ? "accent" : color) });
 				assertStyle(title, action, { bold: true });
 				assertStyle(title, description, { bold: false });
-				if (fullscreen && !animated) assertStyle(title, "┃", { fg: testTheme.getFgAnsi(color) });
-				if (action !== "Running") assertStyle(invocation, fullscreen ? "┃" : "│", { fg: testTheme.getFgAnsi(color) });
+				if (fullscreen && !animated) assertStyle(title, railChar, { fg: testTheme.getFgAnsi(color) });
+				if (action !== "Running") assertStyle(invocation, fullscreen ? railChar : "│", { fg: testTheme.getFgAnsi(color) });
 				for (const [token, styleToken] of tokens) {
 					assertStyle(invocation, token, { fg: testTheme.getFgAnsi(styleToken) });
 				}
@@ -963,11 +967,11 @@ test("shell previews keep head-2/tail-3 lines while running, fold on success, an
 	const [errorGap, errorHint] = rowsErr;
 	const errorOuts = rowsErr.slice(2, -2);
 	const [sepGap, exitLine] = rowsErr.slice(-2);
-	assert.equal(visible([errorGap])[0], gap);
+	assert.equal(visible([errorGap])[0], errGap);
 	assert.match(plain([errorHint]), /… more · ctrl\+o/);
-	assertPanel(errorOuts, 70, neutral);
+	assertPanel(errorOuts, 70, neutral, "err panel", true, true, "┃");
 	assertDefaultBackground([errorGap, errorHint, exitLine]);
-	assert.equal(visible([sepGap])[0], gap);
+	assert.equal(visible([sepGap])[0], errGap);
 	for (const line of rowsErr) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("error"), bg: "" });
 	assertStyle(exitLine, "Command exited with code 1", { fg: toolBackgroundTheme.getFgAnsi("error"), bg: "" });
 
@@ -982,7 +986,7 @@ test("shell previews keep head-2/tail-3 lines while running, fold on success, an
 	const expandedSuccess = bash.result({ content: [text("completed")], details: {} }, { expanded: true, isPartial: false },
 		toolBackgroundTheme, context({ expanded: true })).render(70);
 	assertPanel(expandedSuccess.slice(1), 70, neutral);
-	for (const line of expandedSuccess) assertStyle(line, "┃", { fg: toolBackgroundTheme.getFgAnsi("success"), bg: "" });
+	for (const line of expandedSuccess) assertStyle(line, "│", { fg: toolBackgroundTheme.getFgAnsi("borderMuted"), bg: "" });
 
 	const progress = bash.result({ content: [text(`${"setup\n".repeat(1500)}Progress at 98%`)], details: {} },
 		{ expanded: false, isPartial: true }, toolBackgroundTheme, context({ isPartial: true }));
@@ -992,7 +996,7 @@ test("shell previews keep head-2/tail-3 lines while running, fold on success, an
 	assertPanel([head1, head2, tail1, tail2, tail3], 70, neutral);
 	assert.match(plain([hint]), /… more · ctrl\+o/);
 	assertDefaultBackground([runningGap, hint]);
-	assert.ok(new Set(progress.render(70).map(line => stylesAt(line, "┃")[0].fg)).size > 1, "adjacent rows sample different phases");
+	assert.ok(new Set(progress.render(70).map(line => stylesAt(line, "│")[0].fg)).size > 1, "adjacent rows sample different phases");
 });
 
 test("step titles prefer an explicit intent and retain the exact command on expansion", () => {
@@ -1001,10 +1005,10 @@ test("step titles prefer an explicit intent and retain the exact command on expa
 		const shell = renderer(name).call;
 		const view = (args: object, overrides: Partial<Parameters<typeof context>[0]> = {}) =>
 			visible(shell(args, testTheme, context(overrides)).render(80));
-		assert.deepEqual(view({ command: cmd }), [`${indent}◆ Ran 检查工作区状态`]);
-		assert.deepEqual(view({ command: cmd }, { isPartial: true }), [`${gutter}◆ Running 检查工作区状态`, `${gutter}$ git status --short`]);
+		assert.deepEqual(view({ command: cmd }), [`${indent}✓ Ran 检查工作区状态`]);
+		assert.deepEqual(view({ command: cmd }, { isPartial: true }), [`${gutter}▸ Running 检查工作区状态`, `${gutter}$ git status --short`]);
 		assert.deepEqual(view({ command: cmd, description: "Inspect local changes" }, { expanded: true }), [
-			`${gutter}◆ Ran Inspect local changes`, `${gutter}$ # Summary: 检查工作区状态`, `${gutter}git status --short`,
+			`${gutter}✓ Ran Inspect local changes`, `${gutter}$ # Summary: 检查工作区状态`, `${gutter}git status --short`,
 		]);
 	}
 	const custom = renderer("mcp__demo__lookup").call;
@@ -1014,7 +1018,7 @@ test("step titles prefer an explicit intent and retain the exact command on expa
 test("Codemode summarizes annotated scripts and nested tool arguments from saved previews", () => {
 	const code = renderer("codemode");
 	const script = '// @options: {"timeout_ms": 30000}\n// Summary: 核对发布文件\nawait tools.read({path: "notes.md"})';
-	assert.equal(visible(code.call({ code: script }, testTheme, context()).render(80))[0], `${indent}◆ Code Mode · 核对发布文件`);
+	assert.equal(visible(code.call({ code: script }, testTheme, context()).render(80))[0], `${indent}✓ Code Mode · 核对发布文件`);
 	const expandedCall = code.call({ code: script }, testTheme, context({ expanded: true })).render(80);
 	assert.match(plain(expandedCall), /await tools\.read/);
 	assertDefaultBackground(expandedCall);
@@ -1141,7 +1145,7 @@ test("image placeholder warnings survive the collapsed read view", () => {
 	const expanded = read.result({ content, details: { imageUnsupportedByModel: "Text-only model" } },
 		{ expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
 	const [spacing, placeholder, warning] = expanded.render(70);
-	assert.deepEqual(visible([spacing, placeholder, warning]), ["", `${indent}[image placeholder]`, `${indent}Text-only model received an image placeholder`]);
+	assert.deepEqual(visible([spacing, placeholder, warning]), [gap, `${indent}[image placeholder]`, `${indent}Text-only model received an image placeholder`]);
 	assertDefaultBackground([spacing, placeholder, warning]);
 	const image = read.result({ content: [{ type: "image", data: "", mimeType: "image/png" }], details: {} },
 		{ expanded: false, isPartial: false }, testTheme, context()).render(70);
@@ -1165,7 +1169,7 @@ test("an expanded live Codemode call is bounded and reveals earlier calls upon c
 });
 
 test("live theme Proxy switches theme name and colorMode without explicit invalidate()", () => {
-	let active = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	let active = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const proxyTheme = new Proxy({}, {
 		get(_t, prop) {
 			const val = Reflect.get(active, prop, active);
@@ -1177,16 +1181,16 @@ test("live theme Proxy switches theme name and colorMode without explicit invali
 	const value = { content: [text("line1\nline2")], details: {} };
 	const ctx = context({ expanded: true });
 	const comp = bash.result(value, { expanded: true, isPartial: false }, proxyTheme, ctx);
-	const nightLines = comp.render(80);
-	assert.ok(nightLines[1].includes(active.getBgAnsi("toolPendingBg")));
+	const darkLines = comp.render(80);
+	assert.ok(darkLines[1].includes(active.getBgAnsi("toolPendingBg")));
 
-	// Switch the underlying theme behind the singleton Proxy (day theme has different bg + fg)
-	active = grokTheme({ appearance: "light", getColorMode: () => "256color" });
+	// Switch the underlying theme behind the singleton Proxy (light theme has different bg + fg)
+	active = slateTheme({ appearance: "light", getColorMode: () => "256color" });
 	ctx.lastComponent = comp;
 	const comp2 = bash.result(value, { expanded: true, isPartial: false }, proxyTheme, ctx);
-	const dayLines = comp2.render(80);
-	assert.notEqual(dayLines[1], nightLines[1]);
-	assert.ok(dayLines[1].includes(active.getBgAnsi("toolPendingBg")));
+	const lightLines = comp2.render(80);
+	assert.notEqual(lightLines[1], darkLines[1]);
+	assert.ok(lightLines[1].includes(active.getBgAnsi("toolPendingBg")));
 });
 
 test("multi-chunk head-tail clipping preserves surrogate pairs and fits all widths", () => {
@@ -1275,7 +1279,7 @@ test("Codemode reuses blocks across cloned live snapshots and bounds retained ca
 });
 
 test("same-name theme hot-reload with invalidate() updates Codemode child colors", () => {
-	let active = new Theme(night.colors, night.colors, "truecolor", { name: "custom", appearance: "dark" });
+	let active = new Theme(dark.colors, dark.colors, "truecolor", { name: "custom", appearance: "dark" });
 	const proxyTheme = new Proxy({}, {
 		get(_t, prop) {
 			const val = Reflect.get(active, prop, active);
@@ -1289,7 +1293,7 @@ test("same-name theme hot-reload with invalidate() updates Codemode child colors
 	const before = comp.render(80);
 	assert.ok(!before.some((l) => l.includes("17;255;34")));
 
-	const hotReloaded = { ...night.colors, toolOutput: "#11FF22" };
+	const hotReloaded = { ...dark.colors, toolOutput: "#11FF22" };
 	active = new Theme(hotReloaded, hotReloaded, "truecolor", { name: "custom", appearance: "dark" });
 	comp.invalidate();
 	ctx.lastComponent = comp;
@@ -1357,7 +1361,7 @@ test("collapsed long Bash output strips OSC 8 hyperlinks across head and tail tr
 	const forward = `\x1b]8;;https://example.org?token=${"x".repeat(4100)}\x07label\x1b]8;;\x07${"\nOK".repeat(1500)}`;
 	const fCollapsed = visible(bash.result({ content: [text(forward)], details: {} }, { expanded: false, isPartial: true }, testTheme, context({ isPartial: true })).render(80));
 	const fExpanded = visible(bash.result({ content: [text(forward)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true })).render(80));
-	assert.equal(fCollapsed[1], "  ┃  label");
+	assert.equal(fCollapsed[1], `${gutter}label`);
 	assert.equal(fCollapsed[1], fExpanded[1]);
 	assert.ok(!fCollapsed.join("\n").includes("]8;;"));
 	assert.ok(!fCollapsed.join("\n").includes("example.org"));
@@ -1378,7 +1382,7 @@ test("expanded read handles 50 KB Unicode single-line output accurately", () => 
 	const comp = read.result({ content: [text(longLine)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true }));
 	const rendered = visible(comp.render(100));
 	assert.equal(rendered.length, 2);
-	assert.ok(visibleWidth(rendered[1]) <= 96 && visibleWidth(rendered[1]) >= 94);
+	assert.ok(visibleWidth(rendered[1]) <= 98 && visibleWidth(rendered[1]) >= 96);
 	assert.ok(rendered[1].endsWith("…"));
 });
 
@@ -1390,7 +1394,7 @@ test("collapsed fullscreen Bash output keeps full ZWJ emoji rows without mid-clu
 	const expanded = visible(bash.result({ content: [text(output)], details: {} }, { expanded: true, isPartial: false }, testTheme, context({ expanded: true })).render(80));
 	assert.equal(collapsed[1], expanded[1]);
 	assert.equal(collapsed[2], expanded[2]);
-	assert.equal(visibleWidth(collapsed[2].slice(5)), 70);
+	assert.equal(visibleWidth(collapsed[2].slice(4)), 74);
 });
 
 test("regular-mode wrapping matches pi-tui for CJK punctuation, halfwidth katakana, and standalone NFKD marks", () => {
@@ -1550,7 +1554,7 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 			const folded = edit.render(100);
 			assert.equal(folded.length, 2); // leading Spacer(1) + header
 			const header = folded[1];
-			assert.equal(visible([header])[0], `${indent}◆ Edit src/app.ts${badge ? ` ${badge}` : ""}`);
+			assert.equal(visible([header])[0], `${indent}✓ Edit src/app.ts${badge ? ` ${badge}` : ""}`);
 			assertStyle(header, "Edit src/app.ts", { fg: testTheme.getFgAnsi("muted") });
 			for (const [token, styleKey] of colors) {
 				assertStyle(header, token, { fg: testTheme.getFgAnsi(styleKey) });
@@ -1560,7 +1564,7 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 			edit.setExpanded(true);
 			const expanded = edit.render(100);
 			assert.ok(expanded.length > 2);
-			assertStyle(expanded[1], "src/app.ts", { fg: "\x1b[38;2;255;158;100m" });
+			assertStyle(expanded[1], "src/app.ts", { fg: testTheme.getFgAnsi("mdCode") });
 			assert.match(plain(expanded), /Applied|added|removed|unchanged|new1|old/);
 
 			edit.setExpanded(false);
@@ -1578,7 +1582,7 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 			isError: false,
 		}, true);
 		const liveRows = visible(code.render(100));
-		assert.ok(liveRows.some(r => r.includes("◆ Code Mode · 核对状态")));
+		assert.ok(liveRows.some(r => r.includes("▸ Code Mode · 核对状态")));
 		assert.ok(liveRows.some(r => r.includes("… Read a.ts")));
 
 		code.updateResult({
@@ -1594,14 +1598,14 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 		}, false);
 		const foldedCode = code.render(100);
 		assert.equal(foldedCode.length, 2);
-		assert.equal(visible([foldedCode[1]])[0], `${indent}◆ Code Mode · 核对状态 · 2 calls · 1 failed · 1.2s`);
-		assertStyle(foldedCode[1], "2 calls", { fg: testTheme.getFgAnsi("muted") });
+		assert.equal(visible([foldedCode[1]])[0], `${indent}✓ Code Mode · 核对状态 · 2 calls · 1 failed · 1.2s`);
+		assertStyle(foldedCode[1], "2 calls", { fg: testTheme.getFgAnsi("dim") });
 		assertStyle(foldedCode[1], "1 failed", { fg: testTheme.getFgAnsi("warning") });
 		assertDefaultBackground([foldedCode[1]]);
 
 		code.setExpanded(true);
 		const expandedCode = visible(code.render(100)).join("\n");
-		assert.match(expandedCode, /┃  ◆ Code Mode · 核对状态 · 2 calls · 1 failed · 1\.2s/);
+		assert.match(expandedCode, /│ ✓ Code Mode · 核对状态 · 2 calls · 1 failed · 1\.2s/);
 		assert.match(expandedCode, /await tools\.read/);
 		assert.match(expandedCode, /✓ Read a\.ts/);
 		assert.match(expandedCode, /× Shell · false/);
@@ -1615,7 +1619,7 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 			isError: false,
 			durationMs: 400,
 		}, false);
-		assert.deepEqual(visible(singleCode.render(100)), ["", `${indent}◆ Code Mode · 单次 · 1 call · 400ms`]);
+		assert.deepEqual(visible(singleCode.render(100)), ["", `${indent}✓ Code Mode · 单次 · 1 call · 400ms`]);
 
 		// Codemode error keeps rail, child calls, and error output visible while collapsed
 		const errCode = new ToolExecutionComponent("codemode", "code-3", { code: "// Summary: 失败\n1" }, { outputPad: 2 }, makeDef("codemode"), tui, "/workspace");
@@ -1626,7 +1630,7 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 			durationMs: 500,
 		}, false);
 		const errCodeText = visible(errCode.render(100)).join("\n");
-		assert.match(errCodeText, /┃  ◆ Code Mode · 失败 · 1 call · 500ms/);
+		assert.match(errCodeText, /┃ ✗ Code Mode · 失败 · 1 call · 500ms/);
 		assert.match(errCodeText, /× Read/);
 		assert.match(errCodeText, /threw error/);
 
@@ -1637,37 +1641,37 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 		assert.ok(visible(bash.render(100)).some(r => r.includes("$ echo hi")));
 		assert.ok(visible(bash.render(100)).some(r => r.includes("hi")));
 		bash.updateResult({ content: [text("hi\nthere")], details: {}, isError: false, durationMs: 1500 }, false);
-		assert.deepEqual(visible(bash.render(100)), ["", `${indent}◆ Ran 检查 · 1.5s`]);
+		assert.deepEqual(visible(bash.render(100)), ["", `${indent}✓ Ran 检查 · 1.5s`]);
 		bash.setExpanded(true);
 		const expandedBash = visible(bash.render(100)).join("\n");
-		assert.match(expandedBash, /┃  ◆ Ran 检查 · 1\.5s/);
+		assert.match(expandedBash, /│ ✓ Ran 检查 · 1\.5s/);
 		assert.match(expandedBash, /\$ # Summary: 检查/);
 		assert.match(expandedBash, /hi\n.*there/);
 
 		// 4. bg_run & Agent badges when folded, and Agent status: "error" stays expanded
 		const bg = new ToolExecutionComponent("bg_run", "bg-1", { command: "npm test" }, { outputPad: 2 }, makeDef("bg_run"), tui, "/workspace");
 		bg.updateResult({ content: [text("Started bg9")], details: { id: "bg9" }, isError: false }, false);
-		assert.deepEqual(visible(bg.render(100)), ["", `${indent}◆ Start in background · npm test · bg9`]);
+		assert.deepEqual(visible(bg.render(100)), ["", `${indent}✓ Start in background · npm test · bg9`]);
 
 		const agentOk = new ToolExecutionComponent("Agent", "ag-1", { subagent_type: "research", description: "Survey" }, { outputPad: 2 }, makeDef("Agent"), tui, "/workspace");
 		agentOk.updateResult({ content: [text("Done")], details: { status: "completed" }, isError: false }, false);
-		assert.deepEqual(visible(agentOk.render(100)), ["", `${indent}◆ Agent · research · Survey`]);
+		assert.deepEqual(visible(agentOk.render(100)), ["", `${indent}✓ Agent · research · Survey`]);
 
 		const agentBg = new ToolExecutionComponent("Agent", "ag-2", { subagent_type: "research", description: "Survey" }, { outputPad: 2 }, makeDef("Agent"), tui, "/workspace");
 		agentBg.updateResult({ content: [text("log")], details: { status: "background", agentId: "a2", modelName: "sonnet" }, isError: false }, false);
-		assert.deepEqual(visible(agentBg.render(100)), ["", `${indent}◆ Agent · research · Survey · Background agent · a2 · sonnet`]);
+		assert.deepEqual(visible(agentBg.render(100)), ["", `${indent}✓ Agent · research · Survey · Background agent · a2 · sonnet`]);
 
 		const agentWarn = new ToolExecutionComponent("Agent", "ag-3", { subagent_type: "research", description: "Survey" }, { outputPad: 2 }, makeDef("Agent"), tui, "/workspace");
 		agentWarn.updateResult({ content: [text("partial")], details: { status: "aborted", agentId: "a3" }, isError: false }, false);
 		const warnRow = agentWarn.render(100)[1];
-		assert.equal(visible([warnRow])[0], `${indent}◆ Agent · research · Survey · Aborted at turn limit · a3`);
+		assert.equal(visible([warnRow])[0], `${indent}✓ Agent · research · Survey · Aborted at turn limit · a3`);
 		assertStyle(warnRow, "Aborted at turn limit · a3", { fg: testTheme.getFgAnsi("warning") });
 
 		const agentErr = new ToolExecutionComponent("Agent", "ag-4", { subagent_type: "research", description: "Survey" }, { outputPad: 2 }, makeDef("Agent"), tui, "/workspace");
 		agentErr.updateResult({ content: [text("partial")], details: { status: "error", error: "Boom" }, isError: false }, false);
 		const errAgentLines = agentErr.render(100);
-		assert.match(visible(errAgentLines).join("\n"), /  ┃  ◆ Agent · research · Survey\n  ┃\n  ┃  Failed · Boom\n  ┃  partial/);
-		assertStyle(errAgentLines[1], "◆", { fg: testTheme.getFgAnsi("error") });
+		assert.match(visible(errAgentLines).join("\n"), /  ┃ ✗ Agent · research · Survey\n  ┃\n  ┃ Failed · Boom\n  ┃ partial/);
+		assertStyle(errAgentLines[1], "✗", { fg: testTheme.getFgAnsi("error") });
 
 		// 5. Custom plugin native components stay visible when collapsed
 		const pluginDef = resolveToolRenderer("custom_widget", () => ({
@@ -1681,7 +1685,7 @@ test("ToolExecutionComponent folds settled tools to a single summary row and exp
 			renderResult: pluginDef.renderResult,
 		} as unknown as ToolDefinition, tui, "/workspace");
 		plugin.updateResult({ content: [text("raw")], details: {}, isError: false }, false);
-		assert.deepEqual(visible(plugin.render(100)), ["", `${indent}◆ Call custom_widget`, `${indent}widget call`, "", `${indent}widget result`]);
+		assert.deepEqual(visible(plugin.render(100)), ["", `${indent}✓ Call custom_widget`, `${indent}widget call`, gap, `${indent}widget result`]);
 	} finally {
 		(globalThis as Record<symbol, unknown>)[themeKey] = prevTheme;
 	}

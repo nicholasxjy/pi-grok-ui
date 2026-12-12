@@ -106,7 +106,7 @@ test("an idle template keeps its literal command live and restores by the actual
 	assert.equal(display.get(id), command);
 	assert.equal(display.get(oldId), undefined);
 	assert.deepEqual(customEntries().map(({ customType, data }) => ({ customType, data })), [
-		{ customType: "pi-grok-ui:prompt-template", data: { id, command } },
+		{ customType: "pi-slate-ui:prompt-template", data: { id, command } },
 	]);
 	settle();
 
@@ -261,7 +261,7 @@ test("aborted settlement saves only a template with an actual persisted user ent
 	assert.deepEqual(customEntries().map((entry) => entry.data), [{ id, command }]);
 });
 
-const fileEntry = "pi-grok-ui:prompt-file";
+const fileEntry = "pi-slate-ui:prompt-file";
 const fileBody = "Notes\n</file>\nMore notes";
 const image: ImageContent = {
 	type: "image", mimeType: "image/png",
@@ -269,7 +269,7 @@ const image: ImageContent = {
 };
 
 function startupFile(t: TestContext, name: string, contents: string | Buffer) {
-	const cwd = mkdtempSync(join(tmpdir(), "grok-prompt-display-"));
+	const cwd = mkdtempSync(join(tmpdir(), "slate-prompt-display-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const path = join(cwd, name);
 	writeFileSync(path, contents);

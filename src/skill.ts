@@ -41,7 +41,7 @@ export function decorateSkill(
 	const attachments = options.attachments && [
 		{ type: "text" as const, text }, ...options.attachments.filter(part => part.type === "image"),
 	];
-	// Grok echoes slash invocations on a timestamped user band in both terminal modes.
+	// Echo slash invocations on a timestamped user bar in both terminal modes.
 	const restorePrompt = decorateUserPrompt(prompt, theme, () => true, { ...options, invocation, attachments }, component);
 	const argumentsRows = skillArgumentRows(chat.children, index);
 	const restoreArguments = argumentsRows?.map(row => {

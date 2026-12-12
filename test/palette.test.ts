@@ -1,28 +1,28 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { AssistantMessageComponent, BashExecutionComponent, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { GrokEditor } from "../src/editor.ts";
+import { AssistantMessageComponent, BashExecutionComponent, type ContextUsage, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type ReadonlyFooterDataProvider, Theme } from "@earendil-works/pi-coding-agent";
+import { SlateEditor } from "../src/editor.ts";
 import { SessionHeader } from "../src/header.ts";
-import { resolveThemeAlias } from "../src/appearance.ts";
-import grokUI from "../src/index.ts";
-import { canvasBgAnsi, grokExtra, installCanvasBackground, paintFrameBackground } from "../src/palette.ts";
+import { footer, formatContextGauge, formatStatuslineTelemetry, resolveThemeAlias, slateTheme } from "../src/appearance.ts";
+import slateUI from "../src/index.ts";
+import { fgAnsiFor, hasBg, paintBgPreservingResets } from "../src/palette.ts";
 import { ThinkingTranscript } from "../src/thinking.ts";
 import { resolveToolRenderer } from "../src/tools.ts";
 import { type AutocompleteItem, Container, type EditorTheme, type MarkdownTheme, type TUI, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { context } from "./fixtures.ts";
-import day from "../themes/grok-ui-day.json" with { type: "json" };
-import night from "../themes/grok-ui-night.json" with { type: "json" };
+import light from "../themes/slate-light.json" with { type: "json" };
+import dark from "../themes/slate-dark.json" with { type: "json" };
 
-test("theme JSON files satisfy Pi theme schema and match exact Grok 1.0.104 colors", () => {
+test("theme JSON files satisfy Pi theme schema and define Slate Dark/Light tokens", () => {
 	const schemaPath = new URL("../node_modules/@earendil-works/pi-coding-agent/schemas/theme.schema.json", import.meta.url);
 	const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
 		properties: { colors: { required: string[]; properties: Record<string, unknown>; additionalProperties: boolean } };
 	};
 	const allowedKeys = new Set(Object.keys(schema.properties.colors.properties));
-	for (const theme of [night, day]) {
+	for (const theme of [dark, light]) {
 		assert.ok(["dark", "light"].includes(theme.appearance));
-		assert.match(theme.name, /^[^/]+$/);
+		assert.match(theme.name, /^slate-(dark|light)$/);
 		for (const required of schema.properties.colors.required) {
 			assert.ok(required in theme.colors, `${theme.name} missing ${required}`);
 		}
@@ -31,167 +31,106 @@ test("theme JSON files satisfy Pi theme schema and match exact Grok 1.0.104 colo
 			assert.match(value, /^$|#[0-9A-Fa-f]{6}$/, `${theme.name}.${key}=${value}`);
 		}
 	}
-
-	assert.equal(night.colors.muted, "#6C6C6C");
-	assert.equal(night.colors.dim, "#585858");
-	assert.equal(night.colors.scrollbarTrack, "#1C1C1C");
-	assert.equal(night.colors.toolOutput, "#B2B2B2");
-	assert.equal(night.colors.mdCodeBlock, "#B2B2B2");
-	assert.equal(night.colors.syntaxComment, "#51597D");
-
-	assert.equal(day.colors.muted, "#767676");
-	assert.equal(day.colors.dim, "#A5A5A5");
-	assert.equal(day.colors.scrollbarTrack, "#E4E4E4");
-	assert.equal(day.colors.toolOutput, "#444444");
-	assert.equal(day.colors.syntaxComment, "#909090");
+	assert.equal(dark.colors.text, "#E2E5E9");
+	assert.equal(light.colors.text, "#1B2025");
 });
 
-test("resolveThemeAlias supports auto, groknight, grokday, and legacy aliases", () => {
-	for (const alias of ["auto", "system", "GROKAUTO", "grok-auto", "grok-ui-auto"]) {
+test("resolveThemeAlias supports auto, dark, light, and system aliases without Grok legacy aliases", () => {
+	for (const alias of ["auto", "system", "SLATE-AUTO"]) {
 		assert.equal(resolveThemeAlias(alias), "auto", alias);
 	}
-	for (const alias of ["night", "groknight", "GROK-NIGHT", "dark", "grok-ui-night"]) {
-		assert.equal(resolveThemeAlias(alias), "night", alias);
+	for (const alias of ["dark", "night", "SLATE-DARK"]) {
+		assert.equal(resolveThemeAlias(alias), "dark", alias);
 	}
-	for (const alias of ["day", "grokday", "Grok-Day", "light", "grok-ui-day"]) {
-		assert.equal(resolveThemeAlias(alias), "day", alias);
+	for (const alias of ["light", "day", "SLATE-LIGHT"]) {
+		assert.equal(resolveThemeAlias(alias), "light", alias);
 	}
-	assert.equal(resolveThemeAlias("tokyonight"), undefined);
-	assert.equal(resolveThemeAlias(""), undefined);
+	for (const rejected of ["groknight", "grokday", "grok-ui-night", "tokyonight", ""]) {
+		assert.equal(resolveThemeAlias(rejected), undefined, rejected);
+	}
 });
 
-test("grokExtra and canvasBgAnsi stay strictly scoped to Grok themes", () => {
-	const nightTheme = new Theme(night.colors, night.colors, "truecolor", { name: "grok-ui-night", appearance: "dark" });
-	const dayTheme = new Theme(day.colors, day.colors, "truecolor", { name: "grok-ui-day", appearance: "light" });
-	const systemDark = new Theme(night.colors, night.colors, "truecolor", { name: "system", appearance: "dark" });
-	const systemLight = new Theme(day.colors, day.colors, "truecolor", { name: "system", appearance: "light" });
-	const thirdParty = new Theme(night.colors, night.colors, "truecolor", { name: "dark", appearance: "dark" });
-	const unnamed = new Theme(night.colors, night.colors, "truecolor");
-
-	assert.equal(grokExtra(nightTheme)?.bgBase, "#141414");
-	assert.equal(grokExtra(nightTheme)?.unfocusedPlaceholder, "#4E4E4E");
-	assert.equal(grokExtra(dayTheme)?.bgBase, "#EEEEEE");
-	assert.equal(grokExtra(dayTheme)?.unfocusedPlaceholder, "#9F9F9F");
-	assert.equal("dimSuccess" in grokExtra(nightTheme)!, false);
-	assert.equal("dimError" in grokExtra(nightTheme)!, false);
-	assert.equal(canvasBgAnsi(nightTheme), "\x1b[48;2;20;20;20m");
-	assert.equal(canvasBgAnsi(dayTheme), "\x1b[48;2;238;238;238m");
-
-	assert.equal(grokExtra(systemDark), undefined);
-	assert.equal(grokExtra(systemLight), undefined);
-	assert.equal(grokExtra(thirdParty), undefined);
-	assert.equal(grokExtra(unnamed), undefined);
-	assert.equal(canvasBgAnsi(systemDark), "");
-	assert.equal(canvasBgAnsi(systemLight), "");
-	assert.equal(canvasBgAnsi(thirdParty), "");
-	assert.equal(canvasBgAnsi(unnamed), "");
+test("palette helpers operate purely on Pi Theme tokens", () => {
+	const darkTheme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	assert.equal(hasBg(darkTheme, "selectedBg"), true);
+	assert.equal(hasBg(darkTheme, "customMessageBg"), false);
+	assert.equal(paintBgPreservingResets(darkTheme, "customMessageBg", "plain"), "plain");
+	const painted = paintBgPreservingResets(darkTheme, "selectedBg", "a\x1b[49mb");
+	const selBg = darkTheme.getBgAnsi("selectedBg");
+	assert.equal(painted, `${selBg}a${selBg}b\x1b[49m`);
+	assert.ok(!fgAnsiFor(darkTheme, "dim").endsWith("\x1b[2m"));
 });
 
-test("paintFrameBackground paints canvas cells without corrupting RGB parameters or OSC/APC payloads", () => {
-	const bg = "\x1b[48;2;20;20;20m";
-	assert.equal(paintFrameBackground("plain write", bg), "plain write");
-	assert.equal(paintFrameBackground("\x1b[?2026hhello\x1b[?2026l", ""), "\x1b[?2026hhello\x1b[?2026l");
+test("formatContextGauge and formatStatuslineTelemetry degrade cleanly from 120 down to 38 cols", () => {
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	assert.deepEqual(formatContextGauge({ tokens: 68_000, contextWindow: 200_000, percent: 34 }, "full"), {
+		text: "34% ▓▓░░░░ 68k/200k",
+		tone: "muted",
+	});
+	assert.deepEqual(formatContextGauge({ tokens: 160_000, contextWindow: 200_000, percent: 80 }, "compact"), {
+		text: "80% ▓▓░",
+		tone: "warning",
+	});
+	assert.deepEqual(formatContextGauge({ tokens: 184_000, contextWindow: 200_000, percent: 92 }, "minimal"), {
+		text: "92%",
+		tone: "error",
+	});
+	assert.deepEqual(formatContextGauge({ tokens: null, contextWindow: 200_000, percent: null }, "full"), {
+		text: "— ░░░░░░ —/200k",
+		tone: "muted",
+	});
 
-	const frame = [
-		"\x1b[?2026h",
-		"\x1b[2J",
-		"\x1b[1;1H\x1b[2K",
-		"\x1b[38;2;0;128;0mgreen\x1b[39m",
-		"\x1b[38;5;0mblack\x1b[39m",
-		"\x1b[0;48;2;36;36;36mband\x1b[49m",
-		"\x1b[48;2;28;28;28mpanel\x1b[22;39;49m",
-		"\x1b[mreset",
-		"\x1b]8;;https://example.com\x07link\x1b]8;;\x07",
-		"\x1b_Ga=T,f=100;0m49m\x1b\\",
-		"\x1b[?2026l",
-	].join("");
-
-	const painted = paintFrameBackground(frame, bg);
-	assert.ok(painted.startsWith(`\x1b[?2026h${bg}`));
-	assert.ok(painted.includes(`${bg}\x1b[2J`));
-	assert.ok(painted.includes(`\x1b[1;1H${bg}\x1b[2K`));
-	// Must NOT insert bg after RGB/indexed fg parameters ending in `0m`
-	assert.ok(painted.includes("\x1b[38;2;0;128;0mgreen"));
-	assert.ok(painted.includes("\x1b[38;5;0mblack"));
-	// Combined reset + explicit bg keeps the explicit bg, and trailing 49m restores canvas bg
-	assert.ok(painted.includes(`\x1b[0;48;2;36;36;36mband\x1b[49m${bg}`));
-	assert.ok(painted.includes(`\x1b[48;2;28;28;28mpanel\x1b[22;39;49m${bg}`));
-	assert.ok(painted.includes(`\x1b[m${bg}reset`));
-	// OSC / APC preserved verbatim
-	assert.ok(painted.includes("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"));
-	assert.ok(painted.includes("\x1b_Ga=T,f=100;0m49m\x1b\\"));
-	// Clean reset right before end of synchronized frame
-	assert.ok(painted.endsWith("\x1b[0m\x1b[?2026l"));
+	const usage: ContextUsage = { tokens: 68_000, contextWindow: 200_000, percent: 34 };
+	const location = { directory: "~/Projects/pi-slate-ui", branch: "main", diff: "+42 −28" };
+	for (const width of [120, 100, 80, 60, 38, 24]) {
+		const row = formatStatuslineTelemetry({ location, model: "Claude Sonnet · anthropic (high)", usage, welcome: false }, width, theme);
+		assert.ok(visibleWidth(row) <= width, `overflow at ${width}: ${stripTerminalSequences(row)}`);
+		const plain = stripTerminalSequences(row);
+		assert.ok(plain.includes("34%"), `context missing at ${width}: ${plain}`);
+		if (width >= 100) assert.ok(plain.includes("~/Projects/pi-slate-ui") && plain.includes("main +42 −28"), plain);
+		if (width === 38) assert.ok(plain.includes("Claude Sonnet"), plain);
+	}
 });
 
-test("paintFrameBackground preserves colon SGR backgrounds, handles trailing semicolons, and skips exit-alt-screen frames", () => {
-	const bg = "\x1b[48;2;20;20;20m";
-	const frame = [
-		"\x1b[?2026h",
-		"\x1b[0;48:2::28:28:28mpanel\x1b[49m",
-		"\x1b[0;48:5:235midx\x1b[49m",
-		"\x1b[0;38:2::200:200:200mfg\x1b[39m",
-		"\x1b[48;2;1;2;3;mtrailing\x1b[49m",
-		"\x1b[?2026l",
-	].join("");
+test("footer renders adaptive 2-row statusline at normal height and collapses to 1 row when height < 18", () => {
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const footerData = { getExtensionStatuses: () => new Map<string, string>() } as unknown as ReadonlyFooterDataProvider;
+	const terminal = { rows: 40 };
+	const tui = { mode: "fullscreen", terminal } as unknown as TUI;
+	let hasDraft = false;
+	const f = footer(tui, theme, footerData, {
+		keys: () => ({
+			getKeys: (id: string) => [id === "tui.input.submit" ? "enter" : id === "tui.input.newLine" ? "shift+enter" : id === "app.thinking.toggle" ? "ctrl+t" : "ctrl+o"],
+		} as unknown as KeybindingsManager),
+		welcome: () => false,
+		working: () => false,
+		completing: () => false,
+		hasDraft: () => hasDraft,
+		location: () => ({ directory: "~/repo", branch: "main", diff: "+1 −0" }),
+		usage: () => ({ tokens: 10_000, contextWindow: 100_000, percent: 10 }),
+		model: () => "Slate · provider",
+		syncPalette() {},
+	});
 
-	const painted = paintFrameBackground(frame, bg);
-	assert.ok(painted.includes(`\x1b[0;48:2::28:28:28mpanel\x1b[49m${bg}`));
-	assert.ok(painted.includes(`\x1b[0;48:5:235midx\x1b[49m${bg}`));
-	assert.ok(painted.includes(`\x1b[0;38:2::200:200:200m${bg}fg`));
-	assert.ok(painted.includes(`\x1b[48;2;1;2;3;m${bg}trailing`));
+	const idleRows = f.render(100);
+	assert.equal(idleRows.length, 2);
+	const idlePlain = idleRows.map(stripTerminalSequences);
+	assert.ok(idlePlain[0].includes("~/repo") && idlePlain[0].includes("main +1 −0") && idlePlain[0].includes("10%"));
+	assert.ok(!idlePlain[1].includes("send") && idlePlain[1].includes("Ctrl+O tools") && idlePlain[1].includes("/ui-theme theme"));
 
-	const exitAltScreen = "\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l";
-	assert.equal(paintFrameBackground(exitAltScreen, bg), exitAltScreen);
+	hasDraft = true;
+	const draftRows = f.render(100);
+	assert.equal(draftRows.length, 2);
+	assert.ok(stripTerminalSequences(draftRows[1]).includes("Enter send") && stripTerminalSequences(draftRows[1]).includes("Shift+Enter newline"));
+
+	terminal.rows = 14;
+	const compactRows = f.render(100);
+	assert.equal(compactRows.length, 1);
+	assert.ok(stripTerminalSequences(compactRows[0]).includes("Slate · provider"));
 });
 
-test("installCanvasBackground tracks regular/fullscreen mode transitions and restores terminal.write on dispose", () => {
-	const writes: string[] = [];
-	const originalWrite = (data: string) => { writes.push(data); };
-	const terminal = { write: originalWrite };
-	let renderCount = 0;
-	const tui = {
-		mode: "regular" as "regular" | "fullscreen",
-		terminal,
-		requestRender() { renderCount++; },
-	} as unknown as TUI;
-
-	const bg = "\x1b[48;2;20;20;20m";
-	const controller = installCanvasBackground(tui, () => bg);
-	const sampleFrame = "\x1b[?2026hhello\x1b[?2026l";
-
-	// In regular mode, synchronized frames are not painted.
-	terminal.write(sampleFrame);
-	assert.equal(writes.at(-1), sampleFrame);
-
-	// Switching to fullscreen activates canvas painting after sync().
-	(tui as { mode: "regular" | "fullscreen" }).mode = "fullscreen";
-	controller.sync();
-	assert.equal(renderCount, 1);
-	terminal.write(sampleFrame);
-	assert.equal(writes.at(-1), `\x1b[?2026h${bg}hello\x1b[0m\x1b[?2026l`);
-
-	// Switching back to regular stops painting immediately.
-	(tui as { mode: "regular" | "fullscreen" }).mode = "regular";
-	terminal.write(sampleFrame);
-	assert.equal(writes.at(-1), sampleFrame);
-
-	controller.dispose();
-	assert.equal(terminal.write, originalWrite);
-});
-
-test("paintFrameBackground preserves ST-terminated multi-chunk Kitty APC payloads followed by BEL-terminated OSC 8", () => {
-	const bg = "\x1b[48;2;20;20;20m";
-	const chunks = Array.from({ length: 16 }, (_, idx) => `\x1b_Gm=${idx < 15 ? 1 : 0};AAAA0m49m\x1b\\`).join("");
-	const frame = `\x1b[?2026h\x1b[1;1H${chunks}\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x1b[0m\x1b[?2026l`;
-	const painted = paintFrameBackground(frame, bg);
-	assert.ok(painted.includes(chunks), "multi-chunk Kitty APC payload must stay untouched");
-	assert.ok(painted.includes("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"), "trailing OSC 8 BEL link must stay untouched");
-	assert.ok(painted.includes(`\x1b[0m${bg}\x1b[0m\x1b[?2026l`));
-});
-
-test("non-Grok custom theme falls back cleanly to host theme tokens across all components without leaking Grok hex colors", () => {
-	const base = Object.fromEntries(Object.entries(night.colors).map(([k, v]) => [k, v ? "#123456" : ""])) as typeof night.colors;
+test("custom third-party theme falls back cleanly to host theme tokens without leaking Slate hex colors", () => {
+	const base = Object.fromEntries(Object.entries(dark.colors).map(([k, v]) => [k, v ? "#123456" : ""])) as typeof dark.colors;
 	base.text = "#ABCDEF";
 	base.accent = "#FEDCBA";
 	base.muted = "#654321";
@@ -206,7 +145,6 @@ test("non-Grok custom theme falls back cleanly to host theme tokens across all c
 	base.selectedBg = "#444444";
 	base.userMessageBg = "#222222";
 	const custom = new Theme(base, base, "truecolor", { name: "custom-fallback", appearance: "dark" });
-	assert.equal(grokExtra(custom), undefined);
 
 	const keys = {
 		getKeys: () => ["up"],
@@ -227,7 +165,6 @@ test("non-Grok custom theme falls back cleanly to host theme tokens across all c
 
 	const header = new SessionHeader(tui, custom, {
 		location: () => ({ branch: "main", directory: "~/repo", diff: "" }),
-		usage: () => "1k / 100k",
 		keys: () => keys,
 		model: () => "Custom · Host",
 		canNavigate: () => true,
@@ -248,7 +185,7 @@ test("non-Grok custom theme falls back cleanly to host theme tokens across all c
 			noMatch: (s) => custom.fg("muted", s),
 		},
 	};
-	const editor = new GrokEditor(tui, editorTheme, keys, () => custom, () => "Custom · Host", undefined, undefined, () => false, () => {});
+	const editor = new SlateEditor(tui, editorTheme, keys, () => custom, undefined, undefined, () => false, () => {});
 	editor.focused = true;
 	const mdTheme: MarkdownTheme = {
 		heading: (t) => custom.fg("mdHeading", t),
@@ -312,9 +249,9 @@ test("non-Grok custom theme falls back cleanly to host theme tokens across all c
 			...toolLines,
 		];
 		for (const line of allLines) {
-			assert.ok(visibleWidth(line) <= 90, `overflow in non-Grok fallback: ${JSON.stringify(stripTerminalSequences(line))}`);
-			for (const grokRgb of ["20;20;20m", "28;28;28m", "54;54;54m", "120;120;120m", "255;158;100m"]) {
-				assert.ok(!line.includes(grokRgb), `Grok-only RGB ${grokRgb} leaked into custom fallback theme: ${JSON.stringify(line)}`);
+			assert.ok(visibleWidth(line) <= 90, `overflow in fallback: ${JSON.stringify(stripTerminalSequences(line))}`);
+			for (const slateRgb of ["226;229;233m", "104;181;245m", "84;207;154m", "250;124;123m"]) {
+				assert.ok(!line.includes(slateRgb), `Slate-only RGB ${slateRgb} leaked into custom fallback theme: ${JSON.stringify(line)}`);
 			}
 		}
 	} finally {
@@ -323,7 +260,7 @@ test("non-Grok custom theme falls back cleanly to host theme tokens across all c
 	}
 });
 
-test("/grok-theme auto switches to Pi system theme, clears canvas painting, and survives session_start", async () => {
+test("/ui-theme switches between dark, light, and system without wrapping terminal.write", async () => {
 	const handlers = new Map<string, Array<(event: never, ctx: ExtensionContext) => unknown>>();
 	const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
 	let configuredTheme: string | undefined;
@@ -345,28 +282,28 @@ test("/grok-theme auto switches to Pi system theme, clears canvas painting, and 
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 
-	grokUI(pi);
+	slateUI(pi);
 
-	const grokThemeCommand = commands.get("grok-theme");
-	assert.ok(grokThemeCommand);
+	assert.equal(commands.get("grok-theme"), undefined, "legacy /grok-theme must not be registered");
+	const uiThemeCommand = commands.get("ui-theme");
+	assert.ok(uiThemeCommand);
 
-	const nightTheme = new Theme(night.colors, night.colors, "truecolor", { name: "grok-ui-night", appearance: "dark" });
-	const dayTheme = new Theme(day.colors, day.colors, "truecolor", { name: "grok-ui-day", appearance: "light" });
-	const systemTheme = new Theme(night.colors, night.colors, "truecolor", { name: "system", appearance: "dark" });
+	const darkTheme = new Theme(dark.colors, dark.colors, "truecolor", { name: "slate-dark", appearance: "dark" });
+	const lightTheme = new Theme(light.colors, light.colors, "truecolor", { name: "slate-light", appearance: "light" });
+	const systemTheme = new Theme(dark.colors, dark.colors, "truecolor", { name: "system", appearance: "dark" });
 	const themes = new Map<string, Theme>([
-		["grok-ui-night", nightTheme],
-		["grok-ui-day", dayTheme],
+		["slate-dark", darkTheme],
+		["slate-light", lightTheme],
 		["system", systemTheme],
 	]);
 
-	const writes: string[] = [];
-	const terminal = { rows: 32, columns: 90, write(data: string) { writes.push(data); } };
-	let renderCount = 0;
+	const originalWrite = (_data: string) => {};
+	const terminal = { rows: 32, columns: 90, write: originalWrite };
 	const tui = {
 		mode: "fullscreen",
 		terminal,
 		children: [new Container()],
-		requestRender() { renderCount++; },
+		requestRender() {},
 		getScreenLines: () => [],
 		startAnimation() {},
 		stopAnimation() {},
@@ -394,7 +331,7 @@ test("/grok-theme auto switches to Pi system theme, clears canvas painting, and 
 
 	const ctx = {
 		mode: "tui",
-		cwd: "/tmp/grok-ui-test",
+		cwd: "/tmp/slate-ui-test",
 		model: undefined,
 		sessionManager: { getBranch: () => [], getEntries: () => [], getEntry: () => undefined },
 		getContextUsage: () => undefined,
@@ -439,51 +376,34 @@ test("/grok-theme auto switches to Pi system theme, clears canvas painting, and 
 	};
 
 	try {
-		// Unset settings.theme still selects Grok Night on startup and installs canvas fill.
 		await emit("session_start");
-		assert.equal(activeTheme.name, "grok-ui-night");
-		const sampleFrame = "\x1b[?2026hhello\x1b[?2026l";
-		terminal.write(sampleFrame);
-		assert.equal(writes.at(-1), `\x1b[?2026h\x1b[48;2;20;20;20mhello\x1b[0m\x1b[?2026l`);
+		assert.equal(activeTheme.name, "slate-dark");
+		assert.equal(terminal.write, originalWrite, "terminal.write must remain untouched (inherit terminal background)");
 
-		// No-arg /grok-theme offers auto first and switches to system.
-		const rendersBefore = renderCount;
 		selectResult = "auto";
-		await grokThemeCommand.handler("", ctx as never);
-		assert.deepEqual(selectCalls, [{ title: "Grok UI palette", options: ["auto", "night", "day"] }]);
-		assert.equal(setThemeCalls.at(-1), "system");
-		assert.equal(activeTheme.name, "system");
-		assert.ok(renderCount > rendersBefore, "canvas.sync() should trigger redraw when clearing bgBase");
-		terminal.write(sampleFrame);
-		assert.equal(writes.at(-1), sampleFrame);
-
-		// /grok-theme day -> /grok-theme system switches back to system and clears canvas fill.
-		await grokThemeCommand.handler("day", ctx as never);
-		assert.equal(activeTheme.name, "grok-ui-day");
-		terminal.write(sampleFrame);
-		assert.equal(writes.at(-1), `\x1b[?2026h\x1b[48;2;238;238;238mhello\x1b[0m\x1b[?2026l`);
-
-		await grokThemeCommand.handler("system", ctx as never);
-		assert.equal(setThemeCalls.at(-1), "system");
-		assert.equal(activeTheme.name, "system");
-		terminal.write(sampleFrame);
-		assert.equal(writes.at(-1), sampleFrame);
-
-		// /grok-theme auto also works directly as an argument.
-		await grokThemeCommand.handler("night", ctx as never);
-		assert.equal(activeTheme.name, "grok-ui-night");
-		await grokThemeCommand.handler("auto", ctx as never);
+		await uiThemeCommand.handler("", ctx as never);
+		assert.deepEqual(selectCalls, [{ title: "Slate UI palette", options: ["auto", "dark", "light"] }]);
 		assert.equal(setThemeCalls.at(-1), "system");
 		assert.equal(activeTheme.name, "system");
 
-		// Invalid argument shows updated guidance.
-		await grokThemeCommand.handler("bogus", ctx as never);
+		await uiThemeCommand.handler("light", ctx as never);
+		assert.equal(activeTheme.name, "slate-light");
+
+		await uiThemeCommand.handler("system", ctx as never);
+		assert.equal(activeTheme.name, "system");
+
+		await uiThemeCommand.handler("dark", ctx as never);
+		assert.equal(activeTheme.name, "slate-dark");
+
+		await uiThemeCommand.handler("auto", ctx as never);
+		assert.equal(activeTheme.name, "system");
+
+		await uiThemeCommand.handler("bogus", ctx as never);
 		assert.deepEqual(notifications.at(-1), {
-			message: "Choose /grok-theme auto, night, day, system, groknight, or grokday",
+			message: "Choose /ui-theme auto, dark, light, or system",
 			level: "warning",
 		});
 
-		// Subsequent session_start preserves configured "system" theme instead of forcing Grok Night/Day.
 		const setCountBeforeRestart = setThemeCalls.length;
 		await emit("session_start");
 		assert.equal(setThemeCalls.length, setCountBeforeRestart);

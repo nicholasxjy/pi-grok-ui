@@ -39,7 +39,7 @@ class PluginOutput extends Container {
 	override render(width: number): readonly string[] {
 		if (width < 1) return [];
 		const full = this.fullscreen();
-		const layout = toolRowLayout(width, full, this.pad(), full ? "┃" : "");
+		const layout = toolRowLayout(width, full, this.pad(), full ? "│" : "");
 		const regularRail = !full && layout.bodyWidth > 2 ? 2 : 0;
 		const left = layout.prefix.length + regularRail;
 		const bodyWidth = layout.bodyWidth - regularRail;

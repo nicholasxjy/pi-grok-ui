@@ -1,15 +1,15 @@
 import type { AssistantMessage, AssistantMessageEvent, UserMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageComponent, BashExecutionComponent, keyText, SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, type Color, type DefaultTextStyle, foregroundAnsi, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, mixColors, parseColor, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, Markdown, type DefaultTextStyle, type MarkdownTheme, MouseRegion, Spacer, Text, matchesKey, sliceByColumn, stripTerminalSequences, type TerminalColorMode, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
-import { activityPalette, activityPhase, THINKING_RAIL, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
+import { activityPalette, activityPhase, toolActivityColor, ToolRailAnimation } from "./activity-rail.ts";
+import { hasBg } from "./palette.ts";
 import { PromptSources } from "./prompt-source.ts";
-import { decorateUserPrompt, localTime, type PromptOptions, setPromptExpanded } from "./user-prompt.ts";
+import { decorateUserPrompt, type PromptOptions, setPromptExpanded } from "./user-prompt.ts";
 import type { installSkillCommands } from "./skill-commands.ts";
 import { decorateSkill, skillArgumentRows } from "./skill.ts";
 import { alignNotice, alignPluginRecord, isPluginRecord } from "./plugin-output.ts";
-import { fgAnsiFor, fgSlot, grokExtra } from "./palette.ts";
 import { highlightCommand } from "./shell-highlight.ts";
 import { paintPendingToolLine, singleLine, terminalText, toolRowLayout } from "./tools.ts";
 
@@ -29,8 +29,8 @@ function mouseRegionChild(region: MouseRegion): Component | undefined {
 	return (region as unknown as { child?: Component }).child;
 }
 
-const TIMING_ENTRY = "pi-grok-ui:thinking-duration";
-const ASSISTANT_PAD_X = 5;
+const TIMING_ENTRY = "pi-slate-ui:thinking-duration";
+const ASSISTANT_PAD_X = 2;
 const THINKING_PREVIEW_LINES = 3;
 type Durations = Record<number, number>;
 
@@ -122,10 +122,7 @@ class ThinkingBlock implements Component {
 	}
 
 	private accent(glyph: string, phase: number, row = 0): string {
-		const extra = grokExtra(this.theme);
-		if (phase < 0) {
-			return this.open ? fgSlot(this.theme, extra?.accentTool, "muted", glyph) : this.theme.fg("muted", glyph);
-		}
+		if (phase < 0) return this.theme.fg("borderMuted", glyph);
 		const palette = activityPalette(this.theme, "thinking");
 		const step = (phase + 2 * row) % 32;
 		return `${palette[step]}${glyph}\x1b[39m`;
@@ -142,11 +139,11 @@ class ThinkingBlock implements Component {
 		const themeName = this.theme.name;
 		const colorMode = this.theme.getColorMode();
 		const themeColors = this.theme.colors;
-		const extra = grokExtra(this.theme);
 		const margin = !minimal && width >= 12 ? "  " : "";
-		const desiredRailWidth = minimal ? 2 : 3;
+		const desiredRailWidth = 2;
 		const railWidth = width > margin.length + 3 ? desiredRailWidth : 0;
-		const room = width - margin.length - railWidth - (margin ? 4 : 0);
+		const rightMargin = margin ? 2 : 0;
+		const room = Math.max(1, width - margin.length - (open ? railWidth : 0) - rightMargin);
 		if (this.cache && (this.cache.themeName !== themeName || this.cache.colorMode !== colorMode || this.cache.themeColors !== themeColors)) {
 			this.body?.invalidate();
 		}
@@ -169,38 +166,36 @@ class ThinkingBlock implements Component {
 		const labelText = this.active ? "Thinking…" : "Thought";
 		const label = minimal
 			? theme.style(labelText, { bold: true, dim: true })
-			: theme.style(labelText, { fg: selected ? "text" : "muted", bold: true });
-		const detail = !this.active && this.ms !== undefined ? ` for ${(this.ms / 1000).toFixed(1)}s` : "";
+			: theme.fg(selected ? "text" : open ? "thinkingText" : "muted", labelText);
+		const detail = !this.active && this.ms !== undefined ? ` · ${(this.ms / 1000).toFixed(1)}s` : "";
 		const diamond = minimal
-			? (this.active ? fgSlot(theme, extra && THINKING_RAIL, "dim", "◆") : "◆")
-			: this.accent("◆", phase);
-		const header = diamond + " " + label + (minimal ? theme.style(detail, { dim: true }) : theme.fg("muted", detail));
+			? theme.fg("dim", "◇")
+			: (phase >= 0 ? this.accent("◇", phase) : theme.fg("dim", "◇"));
+		const header = diamond + " " + label + (minimal ? theme.style(detail, { dim: true }) : theme.fg("dim", detail));
 		let lines = [header];
 		if (bodyLines?.length) {
 			let body = bodyLines;
-			if (!minimal) lines.push("");
 			if (this.active && !this.expanded && body.length > THINKING_PREVIEW_LINES) {
-				lines.push(theme.fg("muted", "…"));
+				lines.push(theme.fg("dim", "…"));
 				body = body.slice(-THINKING_PREVIEW_LINES);
 			}
 			lines = lines.concat(body.map(line => sliceByColumn(line, this.pad, room, true)));
 		}
-		const settledRail = fgSlot(theme, extra && THINKING_RAIL, "dim", "┃", { dim: minimal });
+		const settledRail = theme.fg("borderMuted", "│");
 		const rows = lines.map((line, index) => {
 			if (minimal) {
 				if (index === 0) return truncateToWidth(line, width);
-				// Bold and inline emphasis close SGR 2 and 3 inside nested Markdown spans.
 				const body = truncateToWidth(line, room).replace(/\x1b\[(0?|22|23)m/g, "$&\x1b[2;3m");
-				return (railWidth ? `${settledRail} ` : "") + theme.style(body, { dim: true, italic: true });
+				return (railWidth ? `${theme.fg("dim", "│")} ` : "") + theme.style(body, { dim: true, italic: true });
 			}
-			const rail = open ? (phase < 0 ? settledRail : this.accent("┃", phase, index)) + "  " : "   ";
-			const content = (railWidth ? rail : "") + truncateToWidth(line, room);
+			const rail = open && railWidth ? (phase < 0 ? settledRail : this.accent("│", phase, index)) + " " : "";
+			const content = rail + truncateToWidth(line, room);
 			if (!selected) return margin + content;
 			const side = theme.fg("border", "│");
-			return ` ${side}${content}${" ".repeat(width - 4 - visibleWidth(content))}${side}`;
+			return ` ${side}${content}${" ".repeat(Math.max(0, width - 4 - visibleWidth(content)))}${side}`;
 		});
 		if (selected) {
-			const gap = " ".repeat(width - 4);
+			const gap = " ".repeat(Math.max(0, width - 4));
 			rows.unshift(" " + theme.fg("border", `┌${gap}┐`));
 			rows.push(" " + theme.fg("border", `└${gap}┘`));
 		}
@@ -209,397 +204,48 @@ class ThinkingBlock implements Component {
 	}
 }
 
-// ANSI application commands survive Pi's Markdown wrapping without occupying cells.
-// Only codeBlockBorder emits these markers. Strip them before returning any rows to the TUI.
-const codeBorderStart = /\x1b_pi-grok-ui:code-border;([A-Za-z0-9+/=]*)\x1b\\/;
-const codeBorderEnd = "\x1b_pi-grok-ui:code-border-end\x1b\\";
-
 function createAssistantMarkdownTheme(base: MarkdownTheme, theme: Theme, minimalThinking?: () => boolean): MarkdownTheme {
 	return {
 		...base,
-		get codeBlockIndent() {
-			return grokExtra(theme) ? "" : (base.codeBlockIndent ?? "  ");
-		},
-		codeBlockBorder(text) {
-			const styled = base.codeBlockBorder(text);
-			if (!grokExtra(theme)) return styled;
-			const label = Buffer.from(text.slice(3).trim()).toString("base64");
-			return `\x1b_pi-grok-ui:code-border;${label}\x1b\\${styled}${codeBorderEnd}`;
-		},
 		heading(text) {
-			const extra = grokExtra(theme);
-			if (!extra) return base.heading(text);
-			const isH1 = text.includes("\x1b[4m");
 			const clean = text.replace(/\x1b\[(?:4|24)m/g, "");
-			return fgSlot(theme, isH1 ? extra.mdH1 : extra.mdH2, "mdHeading", clean, { bold: true });
+			return theme.style(clean, { fg: minimalThinking ? "thinkingText" : "mdHeading", bold: true });
 		},
 		link(text) {
-			const extra = grokExtra(theme);
-			if (!extra) return theme.style(text, { fg: "mdLink", underline: true });
-			const mdTextAnsi = fgAnsiFor(theme, extra.mdText, "text");
-			if (minimalThinking?.()) return `\x1b[34m${text.replaceAll(mdTextAnsi, "\x1b[34m")}\x1b[39m`;
-			const linkAnsi = theme.getFgAnsi("mdLink");
-			const recolored = mdTextAnsi && mdTextAnsi !== linkAnsi ? text.replaceAll(mdTextAnsi, linkAnsi) : text;
-			return theme.style(recolored, { fg: "mdLink", underline: true });
+			return theme.style(text, { fg: "mdLink", underline: true });
+		},
+		linkUrl(text) {
+			return theme.fg("mdLinkUrl", text);
 		},
 		code(text) {
-			if (minimalThinking && !grokExtra(theme)) return base.code(text);
-			if (minimalThinking?.()) return theme.bold(`\x1b[36m${text}\x1b[39m`);
-			return theme.style(text, { fg: "mdCode", bold: true });
+			return theme.style(text, { fg: "mdCode" });
+		},
+		codeBlock(text) {
+			return theme.fg("mdCodeBlock", text);
+		},
+		codeBlockBorder(text) {
+			return theme.fg("mdCodeBlockBorder", text);
 		},
 		quote(text) {
-			if (!grokExtra(theme)) return base.quote(text);
-			const clean = text.replace(/\x1b\[(?:3|23)m/g, "");
-			return theme.fg("mdQuote", clean);
+			return theme.fg("mdQuote", text.replace(/\x1b\[(?:3|23)m/g, ""));
 		},
-		quoteBorder: (text) => theme.style(text, { fg: "mdQuoteBorder", dim: true }),
-		hr: (text) => (grokExtra(theme) ? theme.fg("mdHr", "───") : base.hr(text)),
+		quoteBorder(text) {
+			return theme.fg("mdQuoteBorder", text);
+		},
+		hr() {
+			return theme.fg("mdHr", "───");
+		},
 		listBullet(text) {
-			if (!grokExtra(theme)) return base.listBullet(text);
 			return theme.fg("mdListBullet", text.replace(/^[-+*](?=\s)/, "•"));
 		},
 	};
 }
 
-// Grok renders the same Markdown in thoughts, with its foreground colors blended
-// 70% toward the Markdown ink from the canvas. Blend before terminal quantization.
-function thinkingInks(theme: Theme, minimal: boolean) {
-	const extra = grokExtra(theme)!;
-	const canvas = parseColor(extra.bgBase);
-	const mode = theme.getColorMode();
-	const replacements = new Map<string, string>();
-	const add = (color: Color) => {
-		const source = foregroundAnsi(color, mode);
-		const target = minimal ? "\x1b[39m" : foregroundAnsi(mixColors(canvas, color, 0.7, "srgb"), mode);
-		replacements.set(fgSgrPayload(source), fgSgrPayload(target));
-	};
-	for (const color of Object.values(theme.colors)) add(color);
-	for (const hex of [extra.mdH1, extra.mdH2, extra.mdH3, extra.mdText]) add(parseColor(hex));
-	// Section footers retain the UI's dim color. Minimal mode uses the terminal canvas.
-	if (minimal) replacements.set(fgSgrPayload(theme.getBgAnsi("toolPendingBg")), "49");
-	else replacements.delete(fgSgrPayload(theme.getFgAnsi("dim")));
-	return (line: string) => line.replace(/\x1b\[[\d;]*m/g, sgr =>
-		sgr.replace(/\b(?:38|48);(?:2;\d+;\d+;\d+|5;\d+)(?=[;m])/g, color => replacements.get(color) ?? color));
-}
-
-function fgSgrPayload(ansi: string): string {
-	const match = /^\x1b\[([\d;]*)m$/.exec(ansi);
-	return match ? match[1] : "";
-}
-
-function isRealH3HeadingStart(line: string, h2Sgr: string): boolean {
-	if (!h2Sgr) return false;
-	let fg = "";
-	let bold = false;
-	let i = 0;
-	const len = line.length;
-	while (i < len) {
-		if (line.charCodeAt(i) === 0x1b) {
-			const next = line.charCodeAt(i + 1);
-			if (next === 93 /* ] */ || next === 95 /* _ */) {
-				const bel = line.indexOf("\x07", i + 2);
-				const st = line.indexOf("\x1b\\", i + 2);
-				i = bel !== -1 && (st === -1 || bel < st) ? bel + 1 : st !== -1 ? st + 2 : len;
-				continue;
-			}
-			if (next === 91 /* [ */) {
-				let j = i + 2;
-				while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
-				if (j < len && line.charCodeAt(j) === 109 /* m */) {
-					const params = line.slice(i + 2, j);
-					if (params === "" || params === "0") {
-						fg = "";
-						bold = false;
-					} else {
-						const parts = params.split(";");
-						for (let p = 0; p < parts.length;) {
-							const code = Number.parseInt(parts[p], 10);
-							if (code === 38) {
-								if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
-									fg = `38;5;${parts[p + 2]}`;
-									p += 3;
-									continue;
-								}
-								if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
-									fg = `38;2;${parts[p + 2]};${parts[p + 3]};${parts[p + 4]}`;
-									p += 5;
-									continue;
-								}
-							} else if (code === 48) {
-								if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
-									p += 3;
-									continue;
-								}
-								if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
-									p += 5;
-									continue;
-								}
-							}
-							if (code === 0) {
-								fg = "";
-								bold = false;
-							} else if (code === 1) {
-								bold = true;
-							} else if (code === 21 || code === 22) {
-								bold = false;
-							} else if (code === 39) {
-								fg = "";
-							} else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
-								fg = String(code);
-							}
-							p++;
-						}
-					}
-				}
-				i = Math.min(len, j + 1);
-				continue;
-			}
-			i = Math.min(len, i + 2);
-			continue;
-		}
-		if (line.charCodeAt(i) === 32) {
-			i++;
-			continue;
-		}
-		return line.startsWith("###", i) && bold && fg === h2Sgr;
-	}
-	return false;
-}
-
-function recolorH3Heading(line: string, h2Sgr: string, h3Sgr: string): string {
-	let out = "";
-	let flushStart = 0;
-	let i = 0;
-	let inOsc8 = false;
-	let inUnderline = false;
-	let nextBel = -2;
-	let nextSt = -2;
-	const len = line.length;
-	while (i < len) {
-		const esc = line.indexOf("\x1b", i);
-		if (esc < 0) break;
-		const next = line.charCodeAt(esc + 1);
-		if (next === 93 /* ] */ || next === 95 /* _ */) {
-			if (nextBel !== -1 && nextBel < esc + 2) nextBel = line.indexOf("\x07", esc + 2);
-			if (nextSt !== -1 && nextSt < esc + 2) nextSt = line.indexOf("\x1b\\", esc + 2);
-			const belValid = nextBel !== -1;
-			const stValid = nextSt !== -1;
-			const useBel = belValid && (!stValid || nextBel < nextSt);
-			const end = useBel ? nextBel + 1 : stValid ? nextSt + 2 : len;
-			const termLen = useBel ? 1 : stValid ? 2 : 0;
-			if (next === 93 && line.startsWith("]8;", esc + 1)) {
-				const semi = line.indexOf(";", esc + 4);
-				if (semi !== -1 && semi < end) {
-					inOsc8 = end - termLen > semi + 1;
-				}
-			}
-			i = end;
-			continue;
-		}
-		if (next === 91 /* [ */) {
-			let j = esc + 2;
-			while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
-			if (j < len && line.charCodeAt(j) === 109 /* m */) {
-				const params = line.slice(esc + 2, j);
-				if (params === "" || params === "0") {
-					inUnderline = false;
-				} else {
-					const parts = params.split(";");
-					const tokens: string[] = [];
-					let matchedH2 = false;
-					for (let p = 0; p < parts.length;) {
-						const code = Number.parseInt(parts[p], 10);
-						if (code === 38) {
-							if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
-								const tok = `38;5;${parts[p + 2]}`;
-								if (tok === h2Sgr) matchedH2 = true;
-								tokens.push(tok);
-								p += 3;
-								continue;
-							}
-							if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
-								const tok = `38;2;${parts[p + 2]};${parts[p + 3]};${parts[p + 4]}`;
-								if (tok === h2Sgr) matchedH2 = true;
-								tokens.push(tok);
-								p += 5;
-								continue;
-							}
-						} else if (code === 48) {
-							if (parts[p + 1] === "5" && parts[p + 2] !== undefined) {
-								tokens.push(`48;5;${parts[p + 2]}`);
-								p += 3;
-								continue;
-							}
-							if (parts[p + 1] === "2" && parts[p + 4] !== undefined) {
-								tokens.push(`48;2;${parts[p + 2]};${parts[p + 3]};${parts[p + 4]}`);
-								p += 5;
-								continue;
-							}
-						}
-						if (code === 0 || Number.isNaN(code) && parts[p] === "") inUnderline = false;
-						else if (code === 4) inUnderline = true;
-						else if (code === 24) inUnderline = false;
-						if (parts[p] === h2Sgr) matchedH2 = true;
-						tokens.push(parts[p]);
-						p++;
-					}
-					if (matchedH2 && !inOsc8 && !inUnderline && !line.startsWith("\x1b[4m", j + 1)) {
-						const rebuilt = tokens.map((tok) => (tok === h2Sgr ? h3Sgr : tok)).join(";");
-						out += line.slice(flushStart, esc) + `\x1b[${rebuilt}m`;
-						flushStart = j + 1;
-					}
-				}
-			}
-			i = Math.min(len, j + 1);
-			continue;
-		}
-		i = Math.min(len, esc + 2);
-	}
-	if (flushStart === 0) return line;
-	return flushStart < len ? out + line.slice(flushStart) : out;
-}
-
-function stripH3Prefix(line: string): string {
-	let i = 0;
-	const len = line.length;
-	while (i < len) {
-		if (line.charCodeAt(i) === 0x1b) {
-			const next = line.charCodeAt(i + 1);
-			if (next === 93 || next === 95) {
-				const bel = line.indexOf("\x07", i + 2);
-				const st = line.indexOf("\x1b\\", i + 2);
-				i = bel !== -1 && (st === -1 || bel < st) ? bel + 1 : st !== -1 ? st + 2 : len;
-				continue;
-			}
-			if (next === 91) {
-				let j = i + 2;
-				while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
-				i = Math.min(len, j + 1);
-				continue;
-			}
-			i = Math.min(len, i + 2);
-			continue;
-		}
-		if (line.charCodeAt(i) === 32) {
-			i++;
-			continue;
-		}
-		if (line.startsWith("###", i)) {
-			let end = i + 3;
-			while (end < len && line.charCodeAt(end) === 35 /* # */) end++;
-			if (end < len && line.charCodeAt(end) === 32) end++;
-			return line.slice(0, i) + line.slice(end);
-		}
-		break;
-	}
-	return line;
-}
-
-function appendFirstLineClock(line: string, clock: string, width: number, rightPad: number, theme: Theme): string {
-	const rightEdge = width - rightPad;
-	if (!clock || rightEdge < 10) return line;
-	const stripped = line.includes("\x1b") ? stripTerminalSequences(line) : line;
-	const trimmedText = stripped.trimEnd();
-	if (!trimmedText || trimmedText.trimStart().startsWith("┌")) return line;
-	const contentWidth = visibleWidth(trimmedText);
-	if (contentWidth + 2 + clock.length > rightEdge) return line;
-	const trimmedLine = trimmedText.length === stripped.length ? line : sliceByColumn(line, 0, contentWidth, true);
-	const gap = " ".repeat(rightEdge - contentWidth - clock.length);
-	return `${trimmedLine}\x1b[22;23;24;39m${gap}${theme.fg("muted", clock)}`;
-}
-
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
-function collectBorderColumns(stripped: string): Set<number> {
-	const cols = new Set<number>();
-	let col = 0;
-	for (const { segment } of graphemes.segment(stripped)) {
-		if (segment === "┌" || segment === "┬" || segment === "┐") cols.add(col);
-		col += visibleWidth(segment);
-	}
-	return cols;
-}
-
-function styleTableCellBorders(line: string, borderCols: ReadonlySet<number>, styledBar: string): string {
-	const len = line.length;
-	let out = "";
-	let flushStart = 0;
-	let col = 0;
-	let i = 0;
-	let segments: Intl.Segments | undefined;
-	while (i < len) {
-		if (line.charCodeAt(i) === 0x1b) {
-			const next = line.charCodeAt(i + 1);
-			if (next === 91 /* [ */) {
-				let j = i + 2;
-				while (j < len && !(line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e)) j++;
-				i = Math.min(len, j + 1);
-				continue;
-			}
-			if (next === 93 /* ] */ || next === 95 /* _ */ || next === 80 /* P */) {
-				const bel = line.indexOf("\x07", i + 2);
-				const st = line.indexOf("\x1b\\", i + 2);
-				i = bel !== -1 && (st === -1 || bel < st) ? bel + 1 : st !== -1 ? st + 2 : len;
-				continue;
-			}
-			i = Math.min(len, i + 2);
-			continue;
-		}
-		const code = line.charCodeAt(i);
-		if (code === 0x2502 /* │ */ && borderCols.has(col)) {
-			out += line.slice(flushStart, i) + styledBar;
-			i += 1;
-			flushStart = i;
-			col += 1;
-			continue;
-		}
-		if (code >= 0x20 && code <= 0x7e) {
-			const next = i + 1 < len ? line.charCodeAt(i + 1) : 0x20;
-			if ((next >= 0x20 && next <= 0x7e) || next === 0x1b) {
-				col += 1;
-				i += 1;
-				continue;
-			}
-		}
-		segments ??= graphemes.segment(line);
-		const seg = segments.containing(i);
-		const g = seg?.segment ?? line[i];
-		const gEnd = seg ? seg.index + g.length : i + g.length;
-		col += visibleWidth(g);
-		i = gEnd;
-	}
-	if (flushStart === 0) return line;
-	return flushStart < len ? out + line.slice(flushStart) : out;
-}
-
-function paintCodeLine(line: string, leftPad: number, width: number, bgAnsi: string, textFg = "", codeBlockFg = "", fitContent = false): string {
-	const rightPad = !fitContent && width >= leftPad + 12 ? 4 : 0;
-	const boxEnd = fitContent ? visibleWidth(stripTerminalSequences(line).trimEnd()) : width - rightPad;
-	if (boxEnd <= leftPad) return line;
-	const plainLen = visibleWidth(line);
-	if (plainLen <= leftPad) return line;
-	const prefix = sliceByColumn(line, 0, leftPad, true);
-	const body = sliceByColumn(line, leftPad, Math.max(0, boxEnd - leftPad), true);
-	const bodyWidth = visibleWidth(body);
-	const fill = " ".repeat(Math.max(0, boxEnd - leftPad - bodyWidth));
-	let paintedBody = body;
-	if (paintedBody.includes("\x1b")) {
-		if (textFg && codeBlockFg && textFg !== codeBlockFg && paintedBody.includes(textFg)) {
-			paintedBody = paintedBody.replaceAll(textFg, codeBlockFg);
-		}
-		if (paintedBody.includes("\x1b[49m")) paintedBody = paintedBody.replaceAll("\x1b[49m", `\x1b[49m${bgAnsi}`);
-		if (paintedBody.includes("\x1b[0m")) paintedBody = paintedBody.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
-		if (paintedBody.includes("\x1b[m")) paintedBody = paintedBody.replaceAll("\x1b[m", `\x1b[m${bgAnsi}`);
-	}
-	return `${prefix}${bgAnsi}${paintedBody}${fill}\x1b[49m${" ".repeat(rightPad)}`;
-}
-
 function styleAssistantMarkdown(
 	mdComponent: Markdown,
 	theme: Theme,
-	grokMdTheme: MarkdownTheme,
+	mdTheme: MarkdownTheme,
 	padX: number,
-	getClock?: () => string,
 	minimalThinking?: () => boolean,
 ): () => void {
 	const md = mdInternals(mdComponent);
@@ -611,31 +257,26 @@ function styleAssistantMarkdown(
 	let cached: {
 		source: readonly string[];
 		width: number;
-		clock: string;
 		themeName: string | undefined;
 		colorMode: TerminalColorMode;
 		themeColors: unknown;
 		lines: readonly string[];
 	} | undefined;
-	let recolor: ReturnType<typeof thinkingInks> | undefined;
 	let lastMinimal = minimalThinking?.();
-	md.theme = grokMdTheme;
+	md.theme = mdTheme;
 	md.defaultTextStyle = {
-		color: (text: string) => fgSlot(theme, grokExtra(theme)?.mdText, minimalThinking ? "thinkingText" : "text", text),
+		color: (text: string) => theme.fg(minimalThinking ? "thinkingText" : "text", text),
 	};
 	md.paddingX = padX;
 	originalInvalidate();
 	md.invalidate = () => {
 		cached = undefined;
-		recolor = undefined;
 		originalInvalidate();
 	};
 	md.render = (width: number): readonly string[] => {
-		const extra = grokExtra(theme);
 		const themeName = theme.name;
 		const colorMode = theme.getColorMode();
 		const themeColors = theme.colors;
-		const clock = getClock?.() ?? "";
 		const minimal = minimalThinking?.();
 		const nextPad = width >= 16 ? padX : Math.min(padX, originalPadX, 1);
 		if (
@@ -644,7 +285,6 @@ function styleAssistantMarkdown(
 		) {
 			lastMinimal = minimal;
 			md.paddingX = nextPad;
-			recolor = undefined;
 			cached = undefined;
 			originalInvalidate();
 		}
@@ -653,161 +293,14 @@ function styleAssistantMarkdown(
 			cached &&
 			cached.source === lines &&
 			cached.width === width &&
-			cached.clock === clock &&
 			cached.themeName === themeName &&
 			cached.colorMode === colorMode &&
 			cached.themeColors === themeColors
 		) {
 			return cached.lines;
 		}
-		if (!extra) {
-			cached = { source: lines, width, clock, themeName, colorMode, themeColors, lines };
-			return lines;
-		}
-		const h2Ansi = fgAnsiFor(theme, extra.mdH2, "mdHeading");
-		const h3Ansi = fgAnsiFor(theme, extra.mdH3, "mdHeading");
-		const h2Sgr = fgSgrPayload(h2Ansi);
-		const h3Sgr = fgSgrPayload(h3Ansi);
-		const codeBgAnsi = theme.getBgAnsi("toolPendingBg");
-		const hasCodeBg = codeBgAnsi !== "\x1b[49m";
-		const textFg = theme.getFgAnsi("text");
-		const codeBlockFg = theme.getFgAnsi("mdCodeBlock");
-		const styledQuoteGlyph = theme.style("│", { fg: "mdQuoteBorder", dim: true });
-		const quoteBorderPrefix = styledQuoteGlyph.slice(0, styledQuoteGlyph.indexOf("│") + 1);
-		const tableBorderStyle = (s: string, horizontal = false) => theme.style(s, { fg: minimalThinking && horizontal ? "text" : "muted", dim: true });
-		const styledTableBar = tableBorderStyle("│");
-		let inNativeCode = false;
-		let skippingBorder = false;
-		let inCode = false;
-		let codeLang = "";
-		let firstLineIsCode = false;
-		let inH3 = false;
-		let inQuote = false;
-		let tableCols: Set<number> | undefined;
-		let changed = false;
-		const out: string[] = [];
-		for (let i = 0; i < lines.length; i++) {
-			let line = lines[i];
-			const border = codeBorderStart.exec(line);
-			const borderEnds = line.includes(codeBorderEnd);
-			const closing = inNativeCode;
-			if (borderEnds) inNativeCode = !inNativeCode;
-			if (border && !closing && !stripTerminalSequences(line.slice(0, border.index)).trim()) {
-				if (inQuote) {
-					inQuote = false;
-					out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇ quote"));
-				}
-				tableCols = undefined;
-				inCode = true;
-				codeLang = singleLine(terminalText(Buffer.from(border[1], "base64").toString()));
-				if (i === 0) firstLineIsCode = true;
-				inH3 = false;
-			}
-			if (border && inCode) skippingBorder = true;
-			if (skippingBorder) {
-				changed = true;
-				if (borderEnds) {
-					skippingBorder = false;
-					if (closing) {
-						inCode = false;
-						const label = truncateToWidth(`◇ ${codeLang || "code"}`, width - md.paddingX);
-						out.push(" ".repeat(md.paddingX) + theme.fg("dim", label));
-					}
-				}
-				continue;
-			}
-			// Quoted and list-prefixed fences keep Pi's layout, including their visible borders.
-			if (border || borderEnds) {
-				changed = true;
-				line = line.replace(codeBorderStart, "").replaceAll(codeBorderEnd, "");
-			}
-			const raw = line.includes("\x1b") ? stripTerminalSequences(line) : line;
-			const trimmed = raw.trim();
-			if (inCode) {
-				if (hasCodeBg) {
-					changed = true;
-					out.push(paintCodeLine(line, md.paddingX, width, codeBgAnsi, textFg, codeBlockFg, !!minimalThinking));
-				} else {
-					out.push(line);
-				}
-				continue;
-			}
-			const isQuoteLine = !tableCols && (trimmed === "│" || trimmed.startsWith("│ ")) && line.includes(quoteBorderPrefix);
-			if (inQuote && !isQuoteLine) {
-				inQuote = false;
-				changed = true;
-				out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇ quote"));
-			}
-			if (isQuoteLine) {
-				inQuote = true;
-				inH3 = false;
-				out.push(line);
-				continue;
-			}
-			if (!tableCols && /^┌─[─┬]*─┐$/.test(trimmed)) {
-				inH3 = false;
-				tableCols = collectBorderColumns(raw);
-				changed = true;
-				out.push(" ".repeat(md.paddingX) + tableBorderStyle(trimmed, true));
-				continue;
-			}
-			if (tableCols) {
-				if (/^├─[─┼]*─┤$/.test(trimmed)) {
-					changed = true;
-					out.push(" ".repeat(md.paddingX) + tableBorderStyle(trimmed, true));
-					continue;
-				}
-				if (/^└─[─┴]*─┘$/.test(trimmed)) {
-					changed = true;
-					out.push(
-						" ".repeat(md.paddingX) + tableBorderStyle(trimmed, true),
-						" ".repeat(md.paddingX) + theme.fg("dim", "◇ table"),
-					);
-					tableCols = undefined;
-					continue;
-				}
-				if (trimmed.startsWith("│") && trimmed.endsWith("│")) {
-					changed = true;
-					out.push(styleTableCellBorders(line, tableCols, styledTableBar));
-					continue;
-				}
-				tableCols = undefined;
-			}
-			if (trimmed === "") {
-				inH3 = false;
-				out.push(line);
-			} else if (h2Sgr && h2Sgr !== h3Sgr && /^###+\s/.test(trimmed) && isRealH3HeadingStart(line, h2Sgr)) {
-				inH3 = true;
-				const next = stripH3Prefix(recolorH3Heading(line, h2Sgr, h3Sgr));
-				if (next !== line) changed = true;
-				out.push(next);
-			} else if (inH3 && h2Sgr && h2Sgr !== h3Sgr) {
-				const next = recolorH3Heading(line, h2Sgr, h3Sgr);
-				if (next !== line) changed = true;
-				out.push(next);
-			} else {
-				inH3 = false;
-				out.push(line);
-			}
-		}
-		if (inQuote) {
-			changed = true;
-			out.push(" ".repeat(md.paddingX) + theme.fg("dim", "◇ quote"));
-		}
-		if (clock && out.length > 0 && !firstLineIsCode) {
-			const stamped = appendFirstLineClock(out[0], clock, width, 4, theme);
-			if (stamped !== out[0]) {
-				out[0] = stamped;
-				changed = true;
-			}
-		}
-		let result = changed ? out : lines;
-		if (minimal !== undefined) {
-			const tint = recolor ??= thinkingInks(theme, minimal);
-			result = result.map(tint);
-		}
-		cached = { source: lines, width, clock, themeName, colorMode, themeColors, lines: result };
-		return result;
+		cached = { source: lines, width, themeName, colorMode, themeColors, lines };
+		return lines;
 	};
 	return () => {
 		md.theme = originalTheme;
@@ -865,7 +358,6 @@ export class ThinkingTranscript {
 	}
 
 	private promptOptions(component: Component): PromptOptions {
-		// SAFETY: Pi sets these fields on restored user and skill components. Live rows have no ID.
 		const { messageId, timestamp } = component as { messageId?: string; timestamp?: string };
 		const entry = messageId ? this.manager?.getEntry(messageId) : undefined;
 		const message = this.promptSource.get(component, messageId) ?? (entry?.type === "message" && entry.message.role === "user" ? entry.message : undefined);
@@ -892,7 +384,6 @@ export class ThinkingTranscript {
 		this.currentMessage = message;
 		this.durations.set(message, this.current);
 		if (event === "message_end") {
-			// An interrupted stream may never emit the matching thinking_end.
 			for (const index of this.thinkingStarts.keys()) this.finishThinking(index);
 		} else if (event.type === "thinking_end") {
 			this.finishThinking(event.contentIndex);
@@ -951,8 +442,6 @@ export class ThinkingTranscript {
 	}
 
 	prepare(header: Component | undefined) {
-		// In both modes Pi's document contains the header, loaded resources, then the chat.
-		// Locate it by our mounted header even when the very first chat row is a plugin notice.
 		if (!this.chat && header) {
 			const document = this.tui.children.find(root => root instanceof Container &&
 				root.children[0] instanceof Container && root.children[0].children.includes(header));
@@ -996,7 +485,6 @@ export class ThinkingTranscript {
 		this.last = children.at(-1);
 	}
 
-
 	private decorate(component: AssistantMessageComponent) {
 		const content = component.children[0];
 		if (!(content instanceof Container)) return;
@@ -1037,13 +525,12 @@ export class ThinkingTranscript {
 				const body = run.hasText ? content.children[nativeSlot + inserted] : undefined;
 				const inner = body instanceof MouseRegion ? mouseRegionChild(body) : undefined;
 				if (inner instanceof Markdown && !markdownRestores.has(inner)) {
-					markdownRestores.set(inner, styleAssistantMarkdown(inner, this.theme, getThinkingTheme(), 0, undefined, minimalThinking));
+					markdownRestores.set(inner, styleAssistantMarkdown(inner, this.theme, getThinkingTheme(), 0, minimalThinking));
 				}
 				const block: ThinkingBlock = blocks.get(run.start) ?? new ThinkingBlock(this.theme, this.tui, hidden, () => this.selected === block);
 				blocks.set(run.start, block);
 				block.update(body, inner instanceof Markdown ? 0 : pad, run.active, run.ms);
 				if (!body) {
-					// Pi omits empty thinking runs. Keep their measured duration in transcript order.
 					const afterPrevious = (slots[run.visibleBlocks - 1] ?? -1) + 1 + inserted;
 					const next = content.children[afterPrevious];
 					const rows = [new Spacer(1), block];
@@ -1067,7 +554,6 @@ export class ThinkingTranscript {
 				content.children[nativeSlot + inserted] = region;
 			}
 			if (fullscreen && framed.size) {
-				// The selection corners occupy the host's existing blank separator rows.
 				for (const [i, child] of content.children.entries()) {
 					if (!(child instanceof Spacer)) continue;
 					const above = framed.get(content.children[i - 1]);
@@ -1079,20 +565,9 @@ export class ThinkingTranscript {
 				}
 			}
 			if (fullscreen) {
-				let firstText = true;
 				for (const child of content.children) {
-					if (child instanceof Markdown) {
-						const clockFn = firstText
-							? () => {
-								const ts = (component as unknown as { lastMessage?: AssistantMessage; timestamp?: string }).lastMessage?.timestamp
-									?? (component as unknown as { timestamp?: string }).timestamp;
-								return localTime(ts);
-							}
-							: undefined;
-						firstText = false;
-						if (!markdownRestores.has(child)) {
-							markdownRestores.set(child, styleAssistantMarkdown(child, this.theme, getAssistantTheme(), ASSISTANT_PAD_X, clockFn));
-						}
+					if (child instanceof Markdown && !markdownRestores.has(child)) {
+						markdownRestores.set(child, styleAssistantMarkdown(child, this.theme, getAssistantTheme(), ASSISTANT_PAD_X));
 					}
 				}
 			}
@@ -1116,7 +591,6 @@ export class ThinkingTranscript {
 				setHidden.call(component, hidden);
 			}
 		});
-		// Keep Pi's full Markdown component available. The Grok row controls when it is rendered.
 		setHidden.call(component, false);
 	}
 }
@@ -1136,6 +610,8 @@ interface BashExecutionInternals {
 	truncationResult?: { truncated?: boolean };
 	fullOutputPath?: string;
 }
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 // Hard-wrap shell output while preserving whitespace and grapheme boundaries.
 function* wrapShellOutput(text: string, width: number): Iterable<string> {
@@ -1192,6 +668,7 @@ function decorateBashExecution(
 		const host = component as unknown as BashExecutionInternals;
 		const full = fullscreen();
 		const running = host.status === "running";
+		const failed = host.status === "error";
 		const themeName = theme.name;
 		const colorMode = theme.getColorMode();
 		const themeColors = theme.colors;
@@ -1216,25 +693,26 @@ function decorateBashExecution(
 			return cache.rows;
 		}
 		animation = running ? (animation ?? new ToolRailAnimation()) : undefined;
-		const statusColor = host.status === "error"
+		const statusColor = failed
 			? "error"
 			: host.status === "cancelled"
 				? "warning"
-				: host.status === "running"
+				: running
 					? "accent"
-					: "success";
-		const frame = running ? (full ? "┃" : "│") : full ? theme.fg(statusColor, "┃") : "";
+					: "borderMuted";
+		const frame = running ? "│" : full ? theme.fg(statusColor, failed ? "┃" : "│") : "";
 		let layout = toolRowLayout(width, full, host.outputPad, frame);
 		if (layout.bodyWidth < 2 && width >= 2) layout = toolRowLayout(width, false, 0, "");
 		railColumn = layout.railColumn;
 		const prefix = layout.prefix;
 		const prefixWidth = visibleWidth(prefix);
 		const room = layout.bodyWidth;
-		const glyph = running && railColumn >= 0 ? "◆ " : theme.fg(running ? toolActivityColor(theme) : statusColor, "◆ ");
-		const verb = host.status === "running" ? "Running" : "Ran";
+		const glyphChar = running ? "▸ " : failed ? "✗ " : "✓ ";
+		const glyph = running && railColumn >= 0 ? glyphChar : theme.fg(running ? toolActivityColor(theme) : failed ? "error" : "dim", glyphChar);
+		const verb = running ? "Running" : "Ran";
 		const cmdText = terminalText(host.command);
 		const noCtx = host.colorKey === "dim" ? " · no context" : "";
-		const title = `${glyph}${theme.style(`${verb} `, { fg: "toolTitle", bold: true })}${theme.fg("muted", "(user) ")}${theme.fg("toolTitle", singleLine(cmdText))}${noCtx ? theme.fg("muted", noCtx) : ""}`;
+		const title = `${glyph}${theme.style(`${verb} `, { fg: failed ? "error" : "toolTitle", bold: true })}${theme.fg("muted", "(user) ")}${theme.fg("toolTitle", singleLine(cmdText))}${noCtx ? theme.fg("muted", noCtx) : ""}`;
 		const callLine = (line: string) => {
 			const fitted = truncateToWidth(line, room);
 			return prefix + (running ? paintPendingToolLine(fitted, room, theme) : fitted);
@@ -1246,18 +724,16 @@ function decorateBashExecution(
 		];
 		const outputCount = lastLine === "" ? lineCount - 1 : lineCount;
 		if (outputCount > 0) {
-			const panelBg = full || running ? theme.getBgAnsi("toolPendingBg") : "\x1b[49m";
-			const hasPanelBg = panelBg !== "\x1b[49m";
+			const hasPanelBg = (full || running) && hasBg(theme, "toolPendingBg");
+			const panelBg = hasPanelBg ? theme.getBgAnsi("toolPendingBg") : "\x1b[49m";
 			const paintLine = (text: string) => {
 				const cells = visibleWidth(text);
-				// Give a grapheme the whole row if it needs the space reserved for margins.
 				const gutter = cells + prefixWidth <= width ? prefix : "";
-				const ink = theme.fg("text", cells <= width ? text : truncateToWidth(text, width));
+				const ink = theme.fg("toolOutput", cells <= width ? text : truncateToWidth(text, width));
 				if (!hasPanelBg) return gutter + ink;
 				const fill = " ".repeat(Math.max(0, room - cells));
 				return `${gutter}${panelBg}${ink}${fill}\x1b[49m`;
 			};
-			if (full) rows.push(layout.separator);
 			if (host.expanded) {
 				for (let i = 0; i < outputCount; i++) {
 					for (const line of wrapShellOutput(terminalText(host.outputLines[i]), room)) rows.push(paintLine(line));
@@ -1294,11 +770,9 @@ function decorateBashExecution(
 				}
 			}
 		}
-		if (host.status === "error" && host.exitCode !== undefined) {
-			if (full) rows.push(layout.separator);
+		if (failed && host.exitCode !== undefined) {
 			rows.push(prefix + theme.fg("error", truncateToWidth(`exit code ${host.exitCode}`, room)));
 		} else if (host.status === "cancelled") {
-			if (full) rows.push(layout.separator);
 			rows.push(prefix + theme.fg("warning", truncateToWidth("Cancelled", room)));
 		}
 		if (host.truncationResult?.truncated && host.fullOutputPath) {
@@ -1315,7 +789,6 @@ function decorateBashExecution(
 		const rows = layoutBash(width);
 		if (!animation || railColumn < 0 || !rows.length) return rows;
 		requestFrame?.();
-		// BashExecutionComponent reserves the first row for a spacer.
 		return animation.render(rows, theme, activityPhase(), railColumn, 1);
 	};
 	const invalidateBash = () => {

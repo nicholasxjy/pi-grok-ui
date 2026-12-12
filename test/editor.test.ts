@@ -7,10 +7,10 @@ import {
 	getKeybindings, type KeybindingsConfig, KeybindingsManager as TuiKeybindingsManager, renderFakeCursor,
 	setKeybindings, stripTerminalSequences, type TUI, TUI_KEYBINDINGS, type TuiMode, visibleWidth,
 } from "@earendil-works/pi-tui";
-import { grokTheme } from "../src/appearance.ts";
-import { GrokEditor } from "../src/editor.ts";
+import { slateTheme } from "../src/appearance.ts";
+import { SlateEditor } from "../src/editor.ts";
 
-const commandFg = "\x1b[38;2;122;162;247m";
+const commandFg = "\x1b[38;2;155;157;246m";
 const [fakeCursorStart, fakeCursorEnd] = renderFakeCursor(" ").split(" ");
 
 function makeEditor(theme: Theme, { mode = "fullscreen", rows = 40, getSkillTokens, getSkillHint, keybindings }: {
@@ -44,7 +44,7 @@ function makeEditor(theme: Theme, { mode = "fullscreen", rows = 40, getSkillToke
 			: ["escape"],
 		matches: () => false,
 	} as unknown as KeybindingsManager;
-	const editor = new GrokEditor(tui, editorTheme, (keybindings ?? keys) as KeybindingsManager, () => theme, () => "model · provider",
+	const editor = new SlateEditor(tui, editorTheme, (keybindings ?? keys) as KeybindingsManager, () => theme,
 		undefined, undefined, undefined, undefined, getSkillTokens, getSkillHint);
 	editor.focused = true;
 	return editor;
@@ -54,7 +54,7 @@ function highlightedText(lines: readonly string[]): string[] {
 	return lines.flatMap((line) => line.split(commandFg).slice(1).map((span) => stripTerminalSequences(span.split("\x1b[39m")[0])));
 }
 
-function clickEditor(editor: GrokEditor, lines: readonly string[], width: number, x: number, y: number): void {
+function clickEditor(editor: SlateEditor, lines: readonly string[], width: number, x: number, y: number): void {
 	assert.equal(editor.handleMouse({
 		type: "click", button: "left", x, y, screenX: x, screenY: y, width, height: lines.length,
 		shift: false, alt: false, ctrl: false,
@@ -72,7 +72,7 @@ function assertCursor(lines: readonly string[], row: number, column: number, cel
 }
 
 test("leading slash styling preserves OSC sequences, CJK and emoji in the rendered draft", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	const command = "/中文👩‍💻\x1b]8;;https://example.com\x07cmd\x1b]8;;\x07";
 	editor.setText(`${command} arg`);
@@ -84,7 +84,7 @@ test("leading slash styling preserves OSC sequences, CJK and emoji in the render
 
 for (const mode of ["fullscreen", "regular"] as const) {
 	test(`${mode} composer colors exact, whitespace-separated skill tokens`, () => {
-		const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+		const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 		const unicodeSkill = "/x\u0301中👩‍💻";
 		let tokens: ReadonlySet<string> = new Set(["/review", unicodeSkill, "bare"]);
 		const editor = makeEditor(theme, { mode, getSkillTokens: () => tokens });
@@ -127,7 +127,7 @@ async function withEditorKeybindings(config: KeybindingsConfig, run: (keys: TuiK
 }
 
 function makeSkillEditor(mode: TuiMode, keybindings: TuiKeybindingsManager, getSkillHint?: (token: string) => string | undefined) {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme, { mode, keybindings, getSkillTokens: () => new Set([probeSkill]), getSkillHint });
 	editor.setPaddingX(1);
 	editor.setAutocompleteProvider(new CombinedAutocompleteProvider([
@@ -140,7 +140,7 @@ function makeSkillEditor(mode: TuiMode, keybindings: TuiKeybindingsManager, getS
 	return { editor, submitted, theme };
 }
 
-async function openAutocomplete(editor: GrokEditor, text: string): Promise<void> {
+async function openAutocomplete(editor: SlateEditor, text: string): Promise<void> {
 	for (const char of text) editor.handleInput(char);
 	// Slash and argument suggestions settle without Pi's attachment debounce.
 	await setImmediate();
@@ -149,7 +149,7 @@ async function openAutocomplete(editor: GrokEditor, text: string): Promise<void>
 
 function assertSelectedCommand(lines: readonly string[], command: string): void {
 	const menu = lines.filter((line) => !line.includes(CURSOR_MARKER)).map(stripTerminalSequences);
-	assert.ok(menu.some((line) => line.trimStart().startsWith(`❯ ${command} `)), menu.join("\n"));
+	assert.ok(menu.some((line) => line.trimStart().startsWith(`▸ ${command} `)), menu.join("\n"));
 }
 
 const skillAcceptanceKeys: { label: string; input: string; config: KeybindingsConfig }[] = [
@@ -161,7 +161,7 @@ const skillAcceptanceKeys: { label: string; input: string; config: KeybindingsCo
 
 for (const mode of ["fullscreen", "regular"] as const) {
 	const bodyRow = mode === "fullscreen" ? 1 : 0;
-	const draftColumn = (mode === "fullscreen" ? 6 : 2) + 1;
+	const draftColumn = (mode === "fullscreen" ? 4 : 2) + 1;
 	const width = 48;
 	const completed = `${probeSkill} `;
 
@@ -252,7 +252,7 @@ for (const mode of ["fullscreen", "regular"] as const) {
 			await openAutocomplete(editor, " ");
 			assert.equal(editor.getText(), completed);
 			const lines = editor.render(width);
-			assert.ok(lines.some((line) => stripTerminalSequences(line).includes("❯ topic")));
+			assert.ok(lines.some((line) => stripTerminalSequences(line).includes("▸ topic")));
 			assert.ok(lines.every((line) => !line.includes(probeHint)));
 
 			editor.handleInput(escape);
@@ -365,14 +365,14 @@ for (const mode of ["fullscreen", "regular"] as const) {
 }
 
 test("padded skill styling preserves cursor markers inside Unicode and at the token boundary", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const skill = "/x\u0301中👩‍💻";
 	const editor = makeEditor(theme, { getSkillTokens: () => new Set([skill]) });
 	const width = 46;
 	editor.setPaddingX(2);
 	editor.setText(`note ${skill} tail`);
 	let lines = editor.render(width);
-	const skillColumn = 6 + 2 + visibleWidth("note ");
+	const skillColumn = 4 + 2 + visibleWidth("note ");
 	const emojiColumn = skillColumn + visibleWidth("/x\u0301中");
 	clickEditor(editor, lines, width, emojiColumn + 1, 1);
 	lines = editor.render(width);
@@ -397,11 +397,11 @@ test("padded skill styling preserves cursor markers inside Unicode and at the to
 });
 
 test("wrapped skill highlights track the native viewport after scrolling", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const chunks = ["/abcdefghi中", "jklmnopqrs👩‍💻", "1234567890中", "abcdefghijkl", "mnopqrstuvwx", "yz0123456789"];
 	const skill = chunks.join("");
 	const draft = `intro\n${skill}\ntail`;
-	const width = 23;
+	const width = 20;
 	const getSkillTokens = () => new Set([skill]);
 	const editor = makeEditor(theme, { getSkillTokens });
 	editor.setPaddingX(1);
@@ -410,23 +410,23 @@ test("wrapped skill highlights track the native viewport after scrolling", () =>
 	assert.deepEqual(highlightedText(wrapped), chunks);
 	assert.ok(wrapped.every((line) => visibleWidth(line) === width));
 
-	const shortEditor = makeEditor(theme, { rows: 14, getSkillTokens });
+	const shortEditor = makeEditor(theme, { rows: 13, getSkillTokens });
 	shortEditor.setPaddingX(1);
 	shortEditor.setText(draft);
 	const scrolled = shortEditor.render(width);
 	assert.deepEqual(highlightedText(scrolled), chunks.slice(2));
 	assert.ok(scrolled.every((line) => visibleWidth(line) === width));
 	assert.ok(scrolled.every((line) => !line.includes("intro")));
-	assertCursor(scrolled, 5, 7 + visibleWidth("tail"), " ");
+	assertCursor(scrolled, 5, 5 + visibleWidth("tail"), " ");
 
-	clickEditor(shortEditor, scrolled, width, 7, 1);
+	clickEditor(shortEditor, scrolled, width, 5, 1);
 	const atWrapBoundary = shortEditor.render(width);
-	assertCursor(atWrapBoundary, 1, 7, "1");
+	assertCursor(atWrapBoundary, 1, 5, "1");
 	assert.deepEqual(highlightedText(atWrapBoundary), chunks.slice(2));
 });
 
 test("withCommandSuffix handles wide chars and narrow padding without RangeError or overflow", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	editor.setText("/hi");
 	const rendered = editor.render(16);
@@ -437,7 +437,7 @@ test("withCommandSuffix handles wide chars and narrow padding without RangeError
 });
 
 test("renderCommandMenu handles missing selection arrow without negative firstIndex", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	const items: AutocompleteItem[] = Array.from({ length: 10 }, (_, i) => ({
 		value: `cmd${i}`,
@@ -462,7 +462,7 @@ test("renderCommandMenu handles missing selection arrow without negative firstIn
 });
 
 test("renderCommandMenu recomputes width when autocomplete items array is mutated in place", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	const items: AutocompleteItem[] = [{ value: "a", label: "a", description: "short" }];
 	const renderMenu = (editor as unknown as {
@@ -480,27 +480,27 @@ test("renderCommandMenu recomputes width when autocomplete items array is mutate
 });
 
 test("leading slash styling stops before arguments when command contains combining accents", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	editor.setText("/x\u0301中x\u0301中 arg");
 	const lines = editor.render(80);
 	const bodyLine = lines.find((l) => l.includes("arg"));
 	assert.ok(bodyLine, "rendered editor line should exist");
-	assert.match(bodyLine, /\/x\u0301中x\u0301中\x1b\[39m\x1b\[38;2;225;225;225m arg/);
+	assert.match(bodyLine, /\/x\u0301中x\u0301中\x1b\[39m\x1b\[38;2;226;229;233m arg/);
 });
 
 test("leading slash styling treats DCS sequences consistently with visibleWidth so args remain unstyled", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	editor.setText("/foo\x1bPabc\x1b\\bar args");
 	const lines = editor.render(80);
 	const bodyLine = lines.find((l) => l.includes("args"));
 	assert.ok(bodyLine, "rendered editor line should exist");
-	assert.match(bodyLine, /bar\x1b\[39m\x1b\[38;2;225;225;225m args/);
+	assert.match(bodyLine, /bar\x1b\[39m\x1b\[38;2;226;229;233m args/);
 });
 
-test("unified popup styles @ file items, highlights matched query in blue, and omits duplicate description", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+test("unified popup styles @ file items, highlights matched query in accent, and omits duplicate description", () => {
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	const items: AutocompleteItem[] = [
 		{ value: "src/editor.ts", label: "src/editor.ts", description: "src/editor.ts" },
@@ -514,12 +514,12 @@ test("unified popup styles @ file items, highlights matched query in blue, and o
 	const firstPlain = stripTerminalSequences(result.rows[1].text);
 	assert.ok(!firstPlain.includes("/src/editor.ts"), `file item must not prepend slash: ${firstPlain}`);
 	assert.equal(firstPlain.match(/src\/editor\.ts/g)?.length, 1, `duplicate description must be omitted: ${firstPlain}`);
-	assert.ok(result.rows[1].text.includes("\x1b[38;2;122;162;247m"), "matched query must use command blue highlight");
+	assert.ok(result.rows[1].text.includes(theme.getFgAnsi("accent")), "matched query must use accent highlight");
 	assert.ok(stripTerminalSequences(result.rows[2].text).includes("Header module"), "non-duplicate description stays visible");
 });
 
-test("welcome-selected editor shows dimmed border, unfocused chevron, Type a message… placeholder, and ! bash mode", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+test("welcome-selected editor shows dimmed border, unfocused chevron, Ask anything… placeholder, and ! bash mode", () => {
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	let welcomeSelected = true;
 	const tui = {
 		mode: "fullscreen",
@@ -538,34 +538,33 @@ test("welcome-selected editor shows dimmed border, unfocused chevron, Type a mes
 		},
 	};
 	const keys = { getKeys: () => ["up"], matches: () => false } as unknown as KeybindingsManager;
-	const editor = new GrokEditor(tui, editorTheme, keys, () => theme, () => "Model · Provider", undefined, undefined, () => welcomeSelected, () => { welcomeSelected = false; });
+	const editor = new SlateEditor(tui, editorTheme, keys, () => theme, undefined, undefined, () => welcomeSelected, () => { welcomeSelected = false; });
 	editor.focused = true;
 	const unfocused = editor.render(60);
-	assert.ok(unfocused.some((l) => stripTerminalSequences(l).includes("❯ Type a message…")));
-	assert.ok(unfocused.some((l) => l.includes("\x1b[38;2;50;50;55m╭───")), "welcome-selected border must dim to borderMuted");
-	assert.ok(unfocused.some((l) => l.includes("\x1b[38;2;78;78;78mType a message…")), "placeholder must use #4E4E4E");
+	assert.ok(unfocused.some((l) => stripTerminalSequences(l).includes("❯ Ask anything…")));
+	assert.ok(unfocused.some((l) => l.includes(theme.getFgAnsi("borderMuted"))), "welcome-selected hairline must dim to borderMuted");
+	assert.ok(unfocused.some((l) => l.includes(theme.fg("dim", "Ask anything…"))), "placeholder must use dim");
 
 	welcomeSelected = false;
 	editor.setText("!ls -la");
 	const bashLines = editor.render(60);
 	const bashPlain = bashLines.map(stripTerminalSequences);
 	assert.ok(bashLines.every((l) => visibleWidth(l) === 60), "bash mode rows must fit exact width 60");
-	assert.match(bashPlain[1], /^  │ !ls -la/);
-	assert.match(bashPlain[2].trimEnd(), /Run shell command ─╯$/);
-	assert.ok(bashLines[1].includes("\x1b[38;2;224;175;104m!\x1b[39m\x1b[38;2;225;225;225mls -la"), "single ! uses bashMode amber followed by text fg");
+	assert.match(bashPlain[1], /^  ▎ !ls -la/);
+	assert.match(bashPlain[2].trimEnd(), /shell ──$/);
+	assert.ok(bashLines[1].includes(`${theme.getFgAnsi("bashMode")}!\x1b[39m${theme.getFgAnsi("text")}ls -la`), "single ! uses bashMode amber followed by text fg");
 
 	editor.setText("!!pwd");
 	const noCtxLines = editor.render(60);
 	assert.ok(noCtxLines.every((l) => visibleWidth(l) === 60), "no-context bash mode rows must fit exact width 60");
-	assert.match(stripTerminalSequences(noCtxLines[2]).trimEnd(), /Run shell command \(no context\) ─╯$/);
+	assert.match(stripTerminalSequences(noCtxLines[2]).trimEnd(), /shell · no context ──$/);
 });
 
-test("composer paints explicit text fg across multiline lines, colors unfocused day placeholder #9F9F9F, and paints uniform model label", () => {
-	for (const [appearance, textHex, phHex, modelFocused, modelUnfocused] of [
-		["dark", "\x1b[38;2;225;225;225m", "\x1b[38;2;78;78;78m", "\x1b[38;2;128;128;128m", "\x1b[38;2;92;92;92m"],
-		["light", "\x1b[38;2;38;38;38m", "\x1b[38;2;159;159;159m", "\x1b[38;2;136;136;136m", "\x1b[38;2;170;170;170m"],
-	] as const) {
-		const theme = grokTheme({ appearance, getColorMode: () => "truecolor" });
+test("composer paints explicit text fg across multiline lines and uses open hairline borders without model label", () => {
+	for (const appearance of ["dark", "light"] as const) {
+		const theme = slateTheme({ appearance, getColorMode: () => "truecolor" });
+		const textHex = theme.getFgAnsi("text");
+		const dimHex = theme.getFgAnsi("dim");
 		let welcomeSelected = false;
 		const tui = { mode: "fullscreen", terminal: { rows: 40, columns: 100 }, requestRender() {}, getScreenLines: () => [] } as unknown as TUI;
 		const editorTheme: EditorTheme = {
@@ -579,7 +578,7 @@ test("composer paints explicit text fg across multiline lines, colors unfocused 
 			},
 		};
 		const keys = { getKeys: () => ["up"], matches: () => false } as unknown as KeybindingsManager;
-		const editor = new GrokEditor(tui, editorTheme, keys, () => theme, () => "Mock Model · Local (low)", undefined, undefined, () => welcomeSelected, () => {});
+		const editor = new SlateEditor(tui, editorTheme, keys, () => theme, undefined, undefined, () => welcomeSelected, () => {});
 		editor.focused = true;
 		editor.setText("line1\nline2\nline3");
 		const multi = editor.render(80);
@@ -588,19 +587,17 @@ test("composer paints explicit text fg across multiline lines, colors unfocused 
 			const row = multi.find((l) => l.includes(needle))!;
 			assert.ok(row.includes(textHex), `${appearance} ${needle} must carry explicit text fg ${row}`);
 		}
-		const botFocused = multi.at(-1)!;
-		assert.ok(botFocused.includes(`${modelFocused}Mock Model · Local (low)\x1b[39m`), "focused model label must be uniformly colored");
+		assert.equal(stripTerminalSequences(multi.at(-1)!).trim(), "─".repeat(76));
 
 		editor.setText("");
 		welcomeSelected = true;
 		const unfocused = editor.render(80);
-		assert.ok(unfocused[1].includes(`${phHex}Type a message…`), `${appearance} placeholder uses ${phHex}`);
-		assert.ok(unfocused[2].includes(`${modelUnfocused}Mock Model · Local (low)\x1b[39m`), "unfocused model label uses grayBrightUnfocused");
+		assert.ok(unfocused[1].includes(`${dimHex}Ask anything…`), `${appearance} placeholder uses dim`);
 	}
 });
 
 test("popup extends selection to col width-2 without scrollbar, unbolds padding spaces, styles <arg>, shows file shown/total, and wraps descriptions", () => {
-	const theme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+	const theme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 	const editor = makeEditor(theme);
 	const internals = editor as unknown as {
 		framed: boolean;
@@ -615,7 +612,6 @@ test("popup extends selection to col width-2 without scrollbar, unbolds padding 
 	};
 	internals.framed = true;
 
-	// 1. Without scrollbar: selection extends cleanly to col width - 2, padding spaces are not bold, <theme> is muted non-bold
 	const cmdItems: AutocompleteItem[] = [
 		{ value: "theme", label: "theme <theme>", description: "Switch theme with a very long description that wraps neatly across multiple lines in the popup" },
 		{ value: "help", label: "help", description: "Show help" },
@@ -623,19 +619,14 @@ test("popup extends selection to col width-2 without scrollbar, unbolds padding 
 	const cmdMenu = [{ text: "→ theme <theme>", nativeRow: 2 }, { text: "  help", nativeRow: 3 }];
 	const cmdRes = internals.renderCommandMenu(cmdMenu, cmdItems, 70, "command", "th");
 	assert.ok(cmdRes.rows.every((r) => visibleWidth(r.text) === 70));
-	// Total candidate visual rows (excluding top/bottom rules) must be <= 8 and carry nativeRow on continuation lines
 	const bodyRows = cmdRes.rows.slice(1, -1);
 	assert.ok(bodyRows.length <= 8 && bodyRows.length > 2, `expected wrapped rows <= 8, got ${bodyRows.length}`);
 	assert.equal(bodyRows[0].nativeRow, 2);
 	assert.equal(bodyRows[1].nativeRow, 2, "wrapped continuation row preserves nativeRow for mouse click");
-	// Selection bg (#363636 = 48;2;54;54;54) reaches trailing padding before 2-col outer margin; no trailing #242424 gap (48;2;36;36;36) before margin!
-	assert.ok(!cmdRes.rows[1].text.endsWith("\x1b[48;2;36;36;36m \x1b[49m  "), "no right gap in userMessageBg when no scrollbar");
-	// <theme> is muted (#6C6C6C) and non-bold
-	assert.ok(cmdRes.rows[1].text.includes("\x1b[38;2;108;108;108m\x1b[48;2;54;54;54m <theme>"), "<theme> placeholder must be muted non-bold");
-	// Command padding gap after <theme> must not have bold SGR around pure spaces
+	assert.ok(!cmdRes.rows[1].text.endsWith(`${theme.getBgAnsi("userMessageBg")} \x1b[49m  `), "no right gap in userMessageBg when no scrollbar");
+	assert.ok(cmdRes.rows[1].text.includes(`${theme.getFgAnsi("muted")}${theme.getBgAnsi("selectedBg")} <theme>`), "<theme> placeholder must be muted non-bold");
 	assert.ok(!cmdRes.rows[1].text.includes("\x1b[1mtheme <theme>   "), "trailing command padding spaces must not be bold");
 
-	// 2. @ file popup displays shown/total
 	internals.fileTotal = 5;
 	const fileItems: AutocompleteItem[] = [
 		{ value: "nested.txt", label: "nested.txt", description: "nested.txt" },

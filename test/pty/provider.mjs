@@ -50,7 +50,7 @@ const calls = [
 ];
 
 const transcriptPrompt = "PTY exercise plugin transcript";
-const parity106Prompt = "PTY grok 106 parity";
+const errorTurnPrompt = "PTY exercise edit and error";
 const shellWaveFixtures = [0, 7].map((exitCode) => {
   const outcome = exitCode === 0 ? "ok" : "error";
   const id = `model-${outcome}`;
@@ -61,21 +61,21 @@ const shellWaveFixtures = [0, 7].map((exitCode) => {
     arguments: { command: `sh pty-shell-wave.sh ${id} ${exitCode}`, timeout: 15 },
   }]];
 });
-const parity106Calls = [
+const errorTurnCalls = [
   {
     type: "toolCall",
-    id: "pty-106-edit",
+    id: "pty-err-edit",
     name: "edit",
     arguments: { path: "sample.txt", oldText: "beta", newText: "beta-edited\ndelta" },
   },
   {
     type: "toolCall",
-    id: "pty-106-bash-err",
+    id: "pty-err-bash",
     name: "bash",
     arguments: { command: "# Summary: Fail fixture command\necho oops >&2; exit 2" },
   },
 ];
-const parity106Markdown = [
+const errorTurnMarkdown = [
   "# Heading One",
   "",
   "## Heading Two",
@@ -297,7 +297,7 @@ export default function (pi) {
       if (inlineUsers.includes(inlineSkillPrompt)) appendFileSync("skill-input.jsonl", JSON.stringify(inlineUsers) + "\n");
       const fixtureCalls = [
         [transcriptPrompt, transcriptCalls],
-        [parity106Prompt, parity106Calls],
+        [errorTurnPrompt, errorTurnCalls],
         ...shellWaveFixtures,
         [dialPrompt, dialSuccessCalls],
         [dialFailurePrompt, dialFailureCalls],
@@ -307,7 +307,7 @@ export default function (pi) {
         input === userText || toolCalls.some(({ id }) => id === last?.toolCallId)
       )) ?? [prompt, calls];
       const index = activeCalls.findIndex((call) => call.id === last?.toolCallId);
-      const expectedError = ["pty-dial-failure", "pty-106-bash-err", "pty-wave-model-error"].includes(activeCalls[index]?.id);
+      const expectedError = ["pty-dial-failure", "pty-err-bash", "pty-wave-model-error"].includes(activeCalls[index]?.id);
       const validResult = last?.role === "toolResult" && index !== -1 && Boolean(last.isError) === expectedError;
       const call = inlineSkill ? skillRead : last?.role === "user" && userText === fixturePrompt
         ? activeCalls[0]
@@ -332,8 +332,8 @@ export default function (pi) {
           ? Array.from({ length: 55 }, (_, i) => `sticky-${stickyMatch}-line-${String(i + 1).padStart(2, "0")}`).join("\n\n")
           : skillReply
             ? skillReply
-            : finished && activeCalls === parity106Calls
-              ? parity106Markdown
+            : finished && activeCalls === errorTurnCalls
+              ? errorTurnMarkdown
               : finished
                 ? "PTY fixture finished"
                 : `Unexpected fixture input: ${userText}`;

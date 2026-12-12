@@ -12,7 +12,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { bgSlot, fgSlot, grokExtra } from "./palette.ts";
+import { paintBgPreservingResets } from "./palette.ts";
 
 const scopes = { project: "Project", user: "User", temporary: "Temporary" } as const;
 const filters = ["All", "Enabled", "Disabled"] as const;
@@ -212,7 +212,6 @@ class SkillBrowser implements Component, Focusable {
 
 	private renderRow(row: Row, width: number, selected: boolean): string[] {
 		const { theme } = this;
-		const extra = grokExtra(theme);
 		const query = this.input.getValue();
 		let prefix = "";
 		let expanded: boolean;
@@ -254,11 +253,11 @@ class SkillBrowser implements Component, Focusable {
 			return wrapTextWithAnsi(content, room - field.length).map((line, index) => {
 				const lead = " ".repeat(indent) + (index === 0 ? field : " ".repeat(field.length));
 				const clipped = truncateToWidth(line, room - field.length, "");
-				return theme.fg("muted", lead) + (path ? fgSlot(theme, extra?.accentTool, "toolOutput", clipped) : theme.fg("muted", clipped));
+				return theme.fg("muted", lead) + (path ? theme.fg("toolOutput", clipped) : theme.fg("muted", clipped));
 			});
 		});
 		if (!selected) return [heading, ...lines];
-		return [heading, ...lines].map(line => bgSlot(theme, extra?.bgHighlight, "selectedBg", truncateToWidth(line, width, "", true)));
+		return [heading, ...lines].map(line => paintBgPreservingResets(theme, "selectedBg", truncateToWidth(line, width, "", true)));
 	}
 
 	private renderList(width: number, height: number) {
@@ -332,9 +331,8 @@ class SkillBrowser implements Component, Focusable {
 		const padding = width >= 16 ? 2 : 0;
 		const innerWidth = width - (border ? 2 + 2 * padding : 0);
 		const { theme } = this;
-		const base = grokExtra(theme)?.bgBase;
 		const frame = (text: string) => theme.fg("dim", text);
-		const fill = (text: string) => bgSlot(theme, base, "customMessageBg", text);
+		const fill = (text: string) => paintBgPreservingResets(theme, "customMessageBg", text);
 		const text = (value: string) => truncateToWidth(value, innerWidth, "…", true);
 		const side = (value: string, thumb = false) => {
 			const line = text(value);

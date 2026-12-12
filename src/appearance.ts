@@ -1,47 +1,43 @@
 import { homedir } from "node:os";
-import { sep } from "node:path";
+import { basename, sep } from "node:path";
 import { Theme, VERSION } from "@earendil-works/pi-coding-agent";
 import type { ContextUsage, KeybindingsManager, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TerminalColorMode, TUI } from "@earendil-works/pi-tui";
-import day from "../themes/grok-ui-day.json" with { type: "json" };
-import night from "../themes/grok-ui-night.json" with { type: "json" };
+import dark from "../themes/slate-dark.json" with { type: "json" };
+import light from "../themes/slate-light.json" with { type: "json" };
 import { singleLine } from "./tools.ts";
-import { aligned, statusInset } from "./header.ts";
 
-export const themeNames = [night.name, day.name];
+export const themeNames = [dark.name, light.name] as const;
 
-export type GrokThemeChoice = "auto" | "night" | "day";
+export type ThemeChoice = "auto" | "dark" | "light";
 
-export function resolveThemeAlias(input: string): GrokThemeChoice | undefined {
+/** Resolve user-facing theme names/aliases for `/ui-theme`. */
+export function resolveThemeAlias(input: string): ThemeChoice | undefined {
 	switch (input.trim().toLowerCase()) {
 		case "auto":
 		case "system":
-		case "grokauto":
-		case "grok-auto":
-		case "grok-ui-auto":
+		case "slate-auto":
 			return "auto";
-		case "night":
-		case "groknight":
-		case "grok-night":
 		case "dark":
-		case "grok-ui-night":
-			return "night";
-		case "day":
-		case "grokday":
-		case "grok-day":
+		case "night":
+		case "slate-dark":
+			return "dark";
 		case "light":
-		case "grok-ui-day":
-			return "day";
+		case "day":
+		case "slate-light":
+			return "light";
 		default:
 			return undefined;
 	}
 }
 
-export function grokTheme(
-	active: Pick<Theme, "appearance" | "getColorMode">, appearance = active.appearance,
+/** Build an in-memory Slate Theme matching the host color mode and appearance. */
+export function slateTheme(
+	active: Pick<Theme, "appearance" | "getColorMode">,
+	appearance = active.appearance,
 ): Theme {
-	const palette = appearance === "light" ? day : night;
+	const palette = appearance === "light" ? light : dark;
 	const {
 		selectedBg, userMessageBg, customMessageBg, toolPendingBg, toolSuccessBg, toolErrorBg,
 		searchMatchBg, ...foreground
@@ -50,6 +46,19 @@ export function grokTheme(
 		selectedBg, userMessageBg, customMessageBg, toolPendingBg, toolSuccessBg, toolErrorBg,
 		searchMatchBg,
 	}, active.getColorMode(), { name: palette.name, appearance });
+}
+
+export function aligned(left: string, right: string, width: number): string {
+	if (width < 1) return "";
+	const end = truncateToWidth(right, width, "");
+	const leftWidth = width - visibleWidth(end);
+	const start = truncateToWidth(left, Math.max(0, leftWidth - (end ? 1 : 0)), "…");
+	return start + " ".repeat(Math.max(0, leftWidth - visibleWidth(start))) + end;
+}
+
+export function statusInset(width: number): number {
+	if (width >= 40) return 2;
+	return width >= 12 ? 1 : 0;
 }
 
 export function workspacePath(cwd: string): string {
@@ -66,10 +75,191 @@ function formatTokens(tokens: number): string {
 	return tokens < 1000 ? String(tokens) : `${Number((tokens / 1000).toFixed(1))}k`;
 }
 
-export function formatUsage(usage: ContextUsage | undefined): string {
-	if (!usage) return "";
+export interface ContextGauge {
+	text: string;
+	tone: "muted" | "warning" | "error";
+}
+
+/** Format context window usage as an `agy`-style Unicode gauge at the requested density. */
+export function formatContextGauge(
+	usage: ContextUsage | undefined,
+	level: "full" | "compact" | "minimal",
+): ContextGauge | undefined {
+	if (!usage) return undefined;
+	const pct = usage.percent !== null && Number.isFinite(usage.percent)
+		? Math.max(0, Math.min(100, Math.round(usage.percent)))
+		: (usage.tokens !== null && usage.contextWindow > 0
+			? Math.max(0, Math.min(100, Math.round((usage.tokens / usage.contextWindow) * 100)))
+			: null);
+	const tone: ContextGauge["tone"] = pct === null ? "muted" : pct >= 90 ? "error" : pct >= 75 ? "warning" : "muted";
 	const used = usage.tokens === null ? "—" : formatTokens(usage.tokens);
-	return `${used} / ${formatTokens(usage.contextWindow)}`;
+	const win = formatTokens(usage.contextWindow);
+	const pctLabel = pct === null ? "—" : `${pct}%`;
+
+	if (level === "minimal") return { text: pctLabel, tone };
+
+	const barCells = level === "full" ? 6 : 3;
+	const filled = pct === null ? 0 : Math.max(0, Math.min(barCells, Math.round((pct / 100) * barCells)));
+	const bar = "▓".repeat(filled) + "░".repeat(barCells - filled);
+	if (level === "compact") {
+		return { text: pct === null ? `${used}/${win}` : `${pctLabel} ${bar}`, tone };
+	}
+	return { text: `${pctLabel} ${bar} ${used}/${win}`, tone };
+}
+
+export interface StatusLocation {
+	directory: string;
+	branch: string;
+	diff: string;
+}
+
+export interface StatusTelemetryInput {
+	location: StatusLocation;
+	model: string;
+	usage?: ContextUsage;
+	statuses?: string;
+	welcome?: boolean;
+}
+
+function compactModelLabel(model: string, level: 0 | 1 | 2): string {
+	if (level === 0) return model;
+	const effortMatch = /\s(\([^()]+\))$/.exec(model);
+	const effort = effortMatch?.[1] ?? "";
+	const base = effort ? model.slice(0, effortMatch!.index) : model;
+	const withoutProvider = base.split(" · ")[0] ?? base;
+	if (level === 1) return effort ? `${withoutProvider} ${effort}` : withoutProvider;
+	return withoutProvider;
+}
+
+function styleDiffCounts(diff: string, theme: Theme): string {
+	return diff.replace(/\+\d+|−\d+/g, count =>
+		theme.fg(count.startsWith("+") ? "toolDiffAdded" : "toolDiffRemoved", count),
+	);
+}
+
+/**
+ * Render the declarative `agy`-style telemetry row with deterministic
+ * priority-based shrinking (`dir` -> `git` -> `context` -> `model`).
+ */
+export function formatStatuslineTelemetry(
+	input: StatusTelemetryInput,
+	width: number,
+	theme: Theme,
+): string {
+	if (width < 1) return "";
+	const { location, model, usage, statuses, welcome } = input;
+	const dirName = location.directory ? (basename(location.directory) || location.directory) : "";
+	const sepPlain = " │ ";
+	const sepStyled = theme.fg("borderMuted", sepPlain);
+
+	let rightPlain = statuses ?? "";
+	let rightStyled = statuses ? theme.fg("muted", statuses) : "";
+	if (welcome) {
+		const verPlain = `Pi ${VERSION}`;
+		const verStyled = theme.style("Pi ", { fg: "text", bold: true }) + theme.fg("muted", VERSION);
+		rightPlain = rightPlain ? `${rightPlain}${sepPlain}${verPlain}` : verPlain;
+		rightStyled = rightStyled ? `${rightStyled}${sepStyled}${verStyled}` : verStyled;
+	}
+
+	type SegKey = "dir" | "git" | "model" | "ctx";
+	const levels: Record<SegKey, 0 | 1 | 2 | 3> = {
+		dir: location.directory ? 0 : 3,
+		git: location.branch ? 0 : 3,
+		model: model ? 0 : 3,
+		ctx: usage ? 0 : 3,
+	};
+
+	const renderSegments = (styled: boolean): string => {
+		const parts: string[] = [];
+		if (levels.dir < 2 && location.directory) {
+			const text = levels.dir === 0 ? location.directory : dirName;
+			parts.push(styled ? theme.fg("muted", text) : text);
+		}
+		if (levels.git < 2 && location.branch) {
+			if (levels.git === 0) {
+				const diffPart = location.diff ? ` ${styled ? styleDiffCounts(location.diff, theme) : location.diff}` : "";
+				parts.push((styled ? theme.fg("toolTitle", location.branch) : location.branch) + diffPart);
+			} else {
+				const dirty = location.diff ? "*" : "";
+				const text = `${location.branch}${dirty}`;
+				parts.push(styled ? theme.fg("toolTitle", text) : text);
+			}
+		}
+		if (levels.model < 3 && model) {
+			const text = compactModelLabel(model, levels.model as 0 | 1 | 2);
+			parts.push(styled ? theme.fg("accent", text) : text);
+		}
+		if (levels.ctx < 3 && usage) {
+			const gauge = formatContextGauge(usage, levels.ctx === 0 ? "full" : levels.ctx === 1 ? "compact" : "minimal");
+			if (gauge) parts.push(styled ? theme.fg(gauge.tone, gauge.text) : gauge.text);
+		}
+		return parts.join(styled ? sepStyled : sepPlain);
+	};
+
+	const fits = (allowRight: boolean): boolean => {
+		const lw = visibleWidth(renderSegments(false));
+		if (!allowRight || !rightPlain) return lw <= width;
+		const rw = visibleWidth(rightPlain);
+		return lw + (lw > 0 ? 2 : 0) + rw <= width;
+	};
+
+	// Shrink low-priority segments to compact form while keeping right side if room exists.
+	const shrinkOrder: SegKey[] = ["dir", "git", "ctx", "model"];
+	for (const key of shrinkOrder) {
+		if (fits(true)) break;
+		if (levels[key] === 0) levels[key] = 1;
+	}
+	// If still tight, hide right-side status/version before dropping left telemetry.
+	const includeRight = rightPlain.length > 0 && fits(true);
+	if (!includeRight) {
+		// Re-try full/compact without right-hand text if it fits cleanly now.
+		levels.dir = location.directory ? 0 : 3;
+		levels.git = location.branch ? 0 : 3;
+		levels.model = model ? 0 : 3;
+		levels.ctx = usage ? 0 : 3;
+		for (const key of shrinkOrder) {
+			if (fits(false)) break;
+			if (levels[key] === 0) levels[key] = 1;
+		}
+	}
+	if (!fits(includeRight)) {
+		if (levels.dir < 3) levels.dir = 3;
+	}
+	if (!fits(includeRight)) {
+		if (levels.git < 3) levels.git = 3;
+	}
+	if (!fits(includeRight)) {
+		if (levels.ctx < 2) levels.ctx = 2;
+	}
+	if (!fits(includeRight)) {
+		if (levels.model < 2) levels.model = 2;
+	}
+
+	const leftStyled = renderSegments(true);
+	if (!includeRight) return truncateToWidth(leftStyled, width, "…");
+	return aligned(leftStyled, rightStyled, width);
+}
+
+function formatKeyLabel(key: string): string {
+	return key.replace(/(^|\+)([a-z])/g, (_, prefix: string, letter: string) => prefix + letter.toUpperCase());
+}
+
+function renderHintRow(
+	hints: ReadonlyArray<readonly [string | undefined, string]>,
+	width: number,
+	theme: Theme,
+): string {
+	const sep = theme.fg("borderMuted", "  ·  ");
+	let out = "";
+	for (const [key, action] of hints) {
+		if (!key) continue;
+		const keyText = formatKeyLabel(key);
+		const item = theme.fg("muted", keyText) + theme.fg("dim", ` ${action}`);
+		const next = out ? `${out}${sep}${item}` : item;
+		if (visibleWidth(next) > width) break;
+		out = next;
+	}
+	return out;
 }
 
 interface FooterState {
@@ -78,7 +268,8 @@ interface FooterState {
 	working(): boolean;
 	completing(): boolean;
 	hasDraft?(): boolean;
-	usage(): string;
+	location(): StatusLocation;
+	usage(): ContextUsage | undefined;
 	model(): string;
 	syncPalette(): void;
 }
@@ -89,17 +280,24 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 		colorMode: TerminalColorMode;
 		themeColors: unknown;
 		width: number;
+		compact: boolean;
 		mode: TUI["mode"];
 		welcome: boolean;
 		working: boolean;
+		completing: boolean;
 		hasDraft: boolean;
-		compact: boolean;
 		submit: string | undefined;
 		newline: string | undefined;
 		expand: string | undefined;
+		thinking: string | undefined;
 		interrupt: string | undefined;
 		statuses: string;
-		context: string;
+		dir: string;
+		branch: string;
+		diff: string;
+		tokens: number | null | undefined;
+		contextWindow: number | undefined;
+		percent: number | null | undefined;
 		model: string;
 	} | undefined;
 	let lines: string[] = [];
@@ -112,17 +310,24 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 			const submit = keys?.getKeys("tui.input.submit")[0];
 			const newline = keys?.getKeys("tui.input.newLine")[0];
 			const expand = keys?.getKeys("app.tools.expand")[0];
+			const thinking = keys?.getKeys("app.thinking.toggle")[0];
 			const interrupt = keys?.getKeys("app.interrupt")[0];
 			const statusMap = data.getExtensionStatuses();
 			const statuses = statusMap.size === 0 ? "" : Array.from(statusMap.values(), singleLine).filter(Boolean).join("  ·  ");
 			const mode = tui.mode;
 			const welcome = state.welcome();
 			const working = state.working();
+			const completing = state.completing();
 			const hasDraft = state.hasDraft?.() ?? true;
-			const compact = tui.terminal.rows < 14;
-			const context = mode === "regular" ? state.usage() : "";
+			const compact = tui.terminal.rows < 18;
+			const location = state.location();
+			const usage = state.usage();
 			const model = state.model();
-			if (mode === "regular" && state.completing()) return statuses ? [theme.fg("muted", truncateToWidth(statuses, width))] : [];
+
+			if (mode === "regular" && completing) {
+				return statuses ? [theme.fg("muted", truncateToWidth(statuses, width, "…"))] : [];
+			}
+
 			const themeName = theme.name;
 			const colorMode = theme.getColorMode();
 			const themeColors = theme.colors;
@@ -132,55 +337,60 @@ export function footer(tui: TUI, theme: Theme, data: ReadonlyFooterDataProvider,
 				cached.colorMode === colorMode &&
 				cached.themeColors === themeColors &&
 				cached.width === width &&
+				cached.compact === compact &&
 				cached.mode === mode &&
 				cached.welcome === welcome &&
 				cached.working === working &&
+				cached.completing === completing &&
 				cached.hasDraft === hasDraft &&
-				cached.compact === compact &&
 				cached.submit === submit &&
 				cached.newline === newline &&
 				cached.expand === expand &&
+				cached.thinking === thinking &&
 				cached.interrupt === interrupt &&
 				cached.statuses === statuses &&
-				cached.context === context &&
+				cached.dir === location.directory &&
+				cached.branch === location.branch &&
+				cached.diff === location.diff &&
+				cached.tokens === usage?.tokens &&
+				cached.contextWindow === usage?.contextWindow &&
+				cached.percent === usage?.percent &&
 				cached.model === model
 			) {
 				return lines;
 			}
 			cached = {
-				themeName, colorMode, themeColors, width, mode, welcome, working, hasDraft, compact,
-				submit, newline, expand, interrupt, statuses, context, model,
+				themeName, colorMode, themeColors, width, compact, mode, welcome, working, completing, hasDraft,
+				submit, newline, expand, thinking, interrupt, statuses,
+				dir: location.directory, branch: location.branch, diff: location.diff,
+				tokens: usage?.tokens, contextWindow: usage?.contextWindow, percent: usage?.percent,
+				model,
 			};
+
 			if (mode === "regular") {
-				const details = [model, context, expand && `${expand} tools`, statuses].filter(Boolean).join(" · ");
-				lines = [theme.fg("muted", truncateToWidth(details, width))];
+				const gauge = formatContextGauge(usage, "compact");
+				const details = [model, gauge?.text, expand && `${expand} tools`, statuses].filter(Boolean).join(" · ");
+				lines = [theme.fg("muted", truncateToWidth(details, width, "…"))];
 				return lines;
 			}
+
 			const inset = statusInset(width);
-			const room = width - 2 * inset;
-			let right = statuses ? theme.fg("muted", statuses) : "";
-			if (welcome) {
-				const version = theme.style("Pi  ", { fg: "text", bold: true }) + theme.fg("muted", VERSION);
-				right = right ? right + theme.style("  │  ", { fg: "muted", dim: true }) + version : version;
+			const room = Math.max(1, width - 2 * inset);
+			const pad = " ".repeat(inset);
+			const row1 = pad + formatStatuslineTelemetry({ location, model, usage, statuses, welcome }, room, theme);
+
+			if (compact || completing) {
+				lines = [row1];
+				return lines;
 			}
-			const hints = working
-				? [[interrupt, "cancel"], [expand, "tools"]]
+
+			const hints: ReadonlyArray<readonly [string | undefined, string]> = working
+				? [[interrupt, "cancel"], [expand, "tools"], [thinking, "think"]]
 				: hasDraft
-					? [[submit, "send"], [newline, "newline"], [expand, "tools"], ["/hotkeys", "shortcuts"]]
-					: [[expand, "tools"], ["/hotkeys", "shortcuts"]];
-			let left = "";
-			if (!welcome) {
-				const sepBar = theme.style("  │  ", { fg: "muted", dim: true });
-				for (const [key, action] of hints) {
-					if (!key) continue;
-					const text = key.replace(/(^|\+)([a-z])/g, (_, prefix: string, letter: string) => prefix + letter.toUpperCase());
-					const next = left + (left ? sepBar : "") + theme.style(text, { fg: "accent", bold: true }) + theme.fg("muted", `:${action}`);
-					if (visibleWidth(next) + visibleWidth(right) + (right ? 1 : 0) > room) break;
-					left = next;
-				}
-			}
-			const row = " ".repeat(inset) + aligned(left, right, room);
-			lines = compact ? [row] : ["", row, ""];
+					? [[submit, "send"], [newline, "newline"], [expand, "tools"], [thinking, "think"]]
+					: [[expand, "tools"], [thinking, "think"], ["/skills", "skills"], ["/ui-theme", "theme"], ["/hotkeys", "keys"]];
+			const hintText = renderHintRow(hints, room, theme);
+			lines = hintText ? [row1, pad + hintText] : [row1];
 			return lines;
 		},
 	};

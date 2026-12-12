@@ -1,9 +1,9 @@
 import type { ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { grokTheme } from "../src/appearance.ts";
+import { slateTheme } from "../src/appearance.ts";
 
 export type RenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
 
-export const testTheme = grokTheme({ appearance: "dark", getColorMode: () => "truecolor" });
+export const testTheme = slateTheme({ appearance: "dark", getColorMode: () => "truecolor" });
 
 export function context(overrides: Partial<RenderContext> = {}): RenderContext {
 	return {

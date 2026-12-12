@@ -1,7 +1,7 @@
 import type { Theme, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Markdown, type Component, type TerminalColorMode, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { PromptAttachmentPart } from "./prompt-attachments.ts";
-import { fgAnsiFor, grokExtra } from "./palette.ts";
+import { fgAnsiFor, hasBg } from "./palette.ts";
 import { terminalText } from "./tools.ts";
 
 // Pi 1.8 builds each user message from one Markdown child. Reuse its source and
@@ -44,8 +44,8 @@ export function localTime(timestamp: PromptOptions["timestamp"]): string {
 }
 
 function promptContent(source: PromptSource, options: PromptOptions, theme: Theme, full: boolean, room: number) {
-	const normal = full || !grokExtra(theme) ? theme.getFgAnsi("userMessageText") : "\x1b[39m";
-	const skillColor = fgAnsiFor(theme, grokExtra(theme)?.command, "customMessageLabel");
+	const normal = theme.getFgAnsi("userMessageText");
+	const skillColor = fgAnsiFor(theme, "customMessageLabel");
 	const textPart = (value: string) => {
 		const plain = terminalText(source.options?.transform?.(value, room) ?? value);
 		const styled = plain.replace(slashToken, (token, offset: number) =>
@@ -72,17 +72,16 @@ function promptContent(source: PromptSource, options: PromptOptions, theme: Them
 
 function renderPrompt(source: PromptSource, options: PromptOptions, theme: Theme, width: number, full: boolean, clock: string) {
 	const margin = full && width >= 12 ? 2 : 0;
-	const pad = margin ? 3 : Math.min(full ? source.paddingX : 0, Math.max(0, Math.floor((width - 2) / 2)));
-	const right = margin ? 2 : pad;
-	const bandWidth = width - 2 * margin;
-	const markerWidth = bandWidth - pad - right >= 4 ? 2 : 0;
-	const available = bandWidth - pad - right - markerWidth;
-	const time = full && clock && available >= 12 ? `  ${clock}` : "";
-	const room = available - (time ? 10 : 0);
+	const rightPad = margin ? 1 : 0;
+	const bandWidth = Math.max(1, width - 2 * margin);
+	const markerWidth = bandWidth >= 6 ? 2 : 0;
+	const available = Math.max(1, bandWidth - markerWidth - rightPad);
+	const time = full && clock && available >= 14 ? `  ${clock}` : "";
+	const room = Math.max(1, available - (time ? time.length + 1 : 0));
 	const { styled, plain } = promptContent(source, options, theme, full, room);
 	const wrapped = wrapTextWithAnsi(styled.replace(/\n$/, ""), room);
 	if (!full) {
-		const pointer = grokExtra(theme) ? "\x1b[36m❯ " : theme.fg("accent", "❯ ");
+		const pointer = theme.fg("accent", "❯ ");
 		const all = wrapped.map((line, i) => {
 			const marker = markerWidth ? (i === 0 ? pointer : "  ") : "";
 			return "\x1b[1m" + marker + truncateToWidth(line, room, "") + "\x1b[0m";
@@ -90,28 +89,29 @@ function renderPrompt(source: PromptSource, options: PromptOptions, theme: Theme
 		return { all, preview: all };
 	}
 	const marginText = " ".repeat(margin);
-	const band = (body: string) => marginText + theme.bg("userMessageBg", body + " ".repeat(bandWidth - visibleWidth(body))) + marginText;
-	const blank = band("");
-	const left = " ".repeat(pad);
+	const tinted = hasBg(theme, "userMessageBg");
+	const band = (body: string) => {
+		const pad = " ".repeat(Math.max(0, bandWidth - visibleWidth(body)));
+		return marginText + (tinted ? theme.bg("userMessageBg", body + pad) : body) + marginText;
+	};
 	function row(line: string, index: number) {
-		const marker = markerWidth ? theme.fg("accent", index === 0 ? "❯ " : "  ") : "";
+		const bar = markerWidth ? theme.fg("accent", "▎ ") : "";
 		const fitted = truncateToWidth(line, room, "");
-		const tail = index === 0 && time ? " ".repeat(available - time.length - visibleWidth(fitted)) + theme.fg("muted", time) : "";
-		return band(left + marker + fitted + "\x1b[39m" + tail);
+		const gap = index === 0 && time ? " ".repeat(Math.max(0, available - time.length - visibleWidth(fitted))) : "";
+		const tail = index === 0 && time ? gap + theme.fg("dim", time) : "";
+		return band(bar + fitted + "\x1b[39m" + tail);
 	}
-	const all = [blank, ...wrapped.map(row), blank];
-	// Grok estimates the default disclosure state at 60 cells, even in a narrow window.
+	const all = wrapped.map(row);
 	const estimatedRows = plain.replace(/\n$/, "").split("\n").reduce((sum, line) => sum + Math.max(1, Math.ceil(visibleWidth(line) / 60)), 0);
 	if (wrapped.length <= 3 || estimatedRows <= 3) return { all, preview: all };
 	const suffix = room > 1 ? " …" : "…";
 	const reduced = room - suffix.length;
 	const end = reduced ? wrapTextWithAnsi(wrapped[2].trimEnd(), reduced)[0] : "";
-	return { all, preview: [blank, all[1], all[2], row(end + theme.fg("userMessageText", suffix), 2), blank] };
+	return { all, preview: [all[0], all[1], row(end + theme.fg("dim", suffix), 2)] };
 }
 
 function promptView(component: Component, source: PromptSource, theme: Theme, fullscreen: () => boolean, options: PromptOptions): Component {
 	const clock = localTime(options.timestamp);
-	// Keep the token colors of this submitted message when the active skills change.
 	const aliases = options.skills;
 	const skills = new Set(aliases?.size
 		? (options.displayText ?? source.text).match(slashToken)?.filter(token => aliases.has(token)) : undefined);
@@ -152,10 +152,8 @@ export function decorateUserPrompt(component: UserMessageComponent, theme: Theme
 	let view: Component | undefined;
 	function render(width: number) {
 		const child = component.children[0];
-		// setOutputPad rebuilds this child. Let Pi keep its own prompt zones and container cache.
 		if (child instanceof Markdown) {
 			native = child;
-			// SAFETY: Pi 1.8 initializes these private Markdown fields in its constructor.
 			view = promptView(owner, child as unknown as PromptSource, theme, fullscreen, options);
 			component.children[0] = view;
 		}

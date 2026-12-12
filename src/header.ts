@@ -2,17 +2,12 @@ import { open } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, decodePrintableKey, isViewportTUI, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
-import type { Component, TerminalColorMode, TUI, TuiMainScreenRenderState, TuiMouseEvent, ViewportTUI } from "@earendil-works/pi-tui";
-import { bgSlot, fgSlot, grokExtra } from "./palette.ts";
+import { decodePrintableKey, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { Component, TerminalColorMode, TUI, TuiMainScreenRenderState, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { aligned, statusInset, type StatusLocation } from "./appearance.ts";
+import { hasBg, paintBgPreservingResets } from "./palette.ts";
 import { singleLine } from "./tools.ts";
 
-// Braille silhouettes as displayed by the full and compact Grok welcome screens.
-const LOGO = [
-	"⠀⠀⠀⠀⠀⠀⣀⣀⡀⠀⠀⠀⢀⠄", "⠀⠀⠀⣠⣾⠿⠛⠛⠛⠛⢀⡴⠁⠀", "⠀⠀⣼⡟⠁⠀⠀⠀⢀⡴⠻⣿⡀⠀", "⠀⠀⣿⡇⠀⠀⠀⠔⠁⠀⠀⣿⡇⠀",
-	"⠀⠀⢹⣷⠀⠀⠀⠀⠀⢀⣴⡿⠀⠀", "⠀⢀⠞⠁⠠⢶⣶⣶⣶⠿⠋⠀⠀⠀", "⠐⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
-];
-const SMALL_LOGO = ["⠀⠀⠀⣀⣤⣤⣀⠀⠀⡠", "⠀⢀⡾⠋⠁⠀⢁⢴⡎⠀", "⠀⢸⡇⠀⠀⠐⠁⢀⣿⠀", "⠀⢈⠗⢀⣀⣀⣠⡾⠃⠀", "⠐⠁⠀⠈⠉⠉⠉⠀⠀⠀"];
 const ACTIONS = [
 	{ label: "Resume session", command: "/resume", binding: "app.session.resume" },
 	{ label: "Select model", command: "/model", binding: "app.model.select" },
@@ -20,9 +15,13 @@ const ACTIONS = [
 	{ label: "Quit", command: "/quit", binding: "app.exit" },
 ] as const;
 
-const TIPS = ["Type / to browse commands", "Type @ to find a file", "Use /hotkeys to see all shortcuts"];
+const TIPS = [
+	"Type / to browse commands and skills",
+	"Type @ to reference files in your prompt",
+	"Use /ui-theme to switch dark, light, or system",
+];
 
-// Some packaged Pi builds omit release notes. Keep the card useful in those builds.
+// Some packaged Pi builds omit release notes. Keep the welcome card useful in those builds.
 async function releaseNotes(): Promise<string[]> {
 	try {
 		const file = await open(join(getPackageDir(), "CHANGELOG.md"));
@@ -38,8 +37,12 @@ async function releaseNotes(): Promise<string[]> {
 				if (notes.length === 3) break;
 			}
 			return notes;
-		} finally { await file.close(); }
-	} catch { return []; }
+		} finally {
+			await file.close();
+		}
+	} catch {
+		return [];
+	}
 }
 
 let loadedNotes: Promise<string[]> | undefined;
@@ -47,26 +50,7 @@ let loadedNotes: Promise<string[]> | undefined;
 type Action = (typeof ACTIONS)[number];
 type Hit = { x: number; y: number; width: number; action: Action };
 
-export function aligned(left: string, right: string, width: number): string {
-	if (width < 1) return "";
-	const end = truncateToWidth(right, width);
-	const leftWidth = width - visibleWidth(end);
-	const start = truncateToWidth(left, Math.max(0, leftWidth - (end ? 1 : 0)));
-	return start + " ".repeat(leftWidth - visibleWidth(start)) + end;
-}
-
-export function statusInset(width: number): number {
-	if (width >= 40) return 2;
-	return width >= 12 ? 1 : 0;
-}
-
-interface HeaderLocation {
-	directory: string;
-	branch: string;
-	diff: string;
-}
-
-function formatLocation({ directory, branch, diff }: HeaderLocation, width: number) {
+function formatLocation({ directory, branch, diff }: StatusLocation, width: number) {
 	const leaf = basename(directory) || directory;
 	let git = branch ? ` · ${branch}` : "";
 	if (visibleWidth(leaf + git) > width) git = "";
@@ -84,8 +68,7 @@ interface HeaderData {
 	beforeRender?(): void;
 	onInvalidate?(): void;
 	dispose?(): void;
-	location(): HeaderLocation;
-	usage?(): string;
+	location(): StatusLocation;
 	model(): string;
 	keys(): Pick<KeybindingsManager, "getKeys" | "matches"> | undefined;
 	canNavigate(): boolean;
@@ -215,165 +198,100 @@ export class SessionHeader implements Component {
 		const { tui } = this;
 		if (tui.mode !== "regular" || !this.regularLocationRow) return true;
 		if (!("captureRenderState" in tui) || typeof tui.captureRenderState !== "function") return false;
-		// Pi 1.8 exposes the last frame on the regular renderer. Its snapshot API copies
-		// the entire scrollback, so use it only if the live frame is unavailable.
 		const live = tui as unknown as Partial<TuiMainScreenRenderState>;
 		const frame = Array.isArray(live.previousLines) && typeof live.previousViewportTop === "number" && typeof live.previousHeight === "number"
 			? live as TuiMainScreenRenderState : tui.captureRenderState() as TuiMainScreenRenderState;
 		const top = Math.max(0, frame.previousViewportTop + frame.previousHeight - tui.terminal.rows);
-		// Rewriting a row above the viewport makes Pi clear the terminal's scrollback.
 		return top === 0 || frame.previousLines.slice(top, top + tui.terminal.rows)
 			.some(line => line.startsWith(this.regularLocationRow));
 	}
 
-	private get title(): string {
-		return this.theme.style("Pi · Grok UI", { fg: "text", bold: true }) + this.theme.fg("muted", `  ${VERSION}`);
-	}
-
-	private renderRegular(width: number, location: HeaderLocation, model: string) {
-		const boxed = this.regularCard && width >= 12;
-		const { label, counts } = formatLocation(location, boxed ? width - 3 : width);
-		const text = this.theme.fg("muted", label + counts);
-		if (!boxed) {
-			this.regularLocationRow = text;
-			this.rows.push(text);
+	private renderRegular(width: number, location: StatusLocation, model: string) {
+		const { label, counts } = formatLocation(location, width);
+		const coloredCounts = counts.replace(/\+\d+|−\d+/g, count =>
+			this.theme.fg(count.startsWith("+") ? "toolDiffAdded" : "toolDiffRemoved", count),
+		);
+		const locationText = this.theme.fg("muted", label) + coloredCounts;
+		this.regularLocationRow = locationText;
+		if (!this.regularCard) {
+			this.rows.push(locationText);
 			return;
 		}
-		const inside = width - 2;
-		const edge = this.theme.fg("borderMuted", "│");
-		const row = (s: string) => edge + truncateToWidth(s, inside, "…", true) + edge;
-		this.regularLocationRow = row(` ${text}`);
-		this.rows.push(this.theme.fg("borderMuted", `╭${"─".repeat(inside)}╮`), row(""));
-		for (const logo of SMALL_LOGO) {
-			const offset = Math.floor((inside - visibleWidth(logo)) / 2);
-			this.rows.push(row(" ".repeat(Math.max(0, offset)) + this.theme.fg("muted", logo)));
-		}
-		this.rows.push(row(""), row(` ${this.title}`), this.regularLocationRow,
-			row(` Model · ${model}`), row(" /hotkeys for shortcuts"), row(""),
-			this.theme.fg("borderMuted", `╰${"─".repeat(inside)}╯`));
+		const title = this.theme.style("Pi", { fg: "text", bold: true })
+			+ this.theme.fg("muted", ` ${VERSION}`)
+			+ this.theme.fg("dim", " · ")
+			+ this.theme.fg("accent", truncateToWidth(model, Math.max(8, width - 14), "…"));
+		this.rows.push(truncateToWidth(title, width, "…"));
+		this.rows.push(truncateToWidth(locationText, width, "…"));
+		this.rows.push(this.theme.fg("dim", truncateToWidth("/ui-theme · /skills · /hotkeys", width, "…")));
 	}
 
 	private menuRow(index: number, x: number, width: number, hint: string) {
 		const action = ACTIONS[index];
 		this.hits.push({ x, y: this.rows.length, width, action });
 		const selected = this.selected === index;
-		const useMarker = selected && this.theme.getBgAnsi("selectedBg") === "\x1b[49m";
-		const markerFits = useMarker && visibleWidth(action.label) + 2 <= width;
-		const text = markerFits ? `❯ ${action.label}` : action.label;
-		const label = this.theme.style(text, { fg: "text", bold: true, inverse: useMarker && !markerFits });
-		const keyHint = hint && visibleWidth(text) + 1 + visibleWidth(hint) <= width
-			? this.theme.style(hint, { fg: "accent", bold: true }) : "";
-		const content = aligned(label, keyHint, width);
-		return selected && !useMarker
-			? bgSlot(this.theme, grokExtra(this.theme)?.welcomeSelectedBg, "selectedBg", content)
-			: content;
+		const useBg = selected && hasBg(this.theme, "selectedBg");
+		const prefix = selected ? this.theme.fg("accent", "▸ ") : "  ";
+		const labelText = truncateToWidth(action.label, Math.max(1, width - 2), "…");
+		const label = selected
+			? this.theme.style(labelText, { fg: "text", bold: true })
+			: this.theme.fg("text", labelText);
+		const left = prefix + label;
+		const leftWidth = visibleWidth(left);
+		const keyHint = hint && leftWidth + 2 + visibleWidth(hint) <= width
+			? this.theme.fg(selected ? "accent" : "dim", hint)
+			: "";
+		const content = aligned(left, keyHint, width);
+		return useBg ? paintBgPreservingResets(this.theme, "selectedBg", content) : content;
 	}
 
-	private renderWide(width: number, height: number, hints: string[]) {
-		const extra = grokExtra(this.theme);
-		const boxWidth = Math.min(width - 6, 120);
-		const boxX = Math.floor((width - boxWidth) / 2);
-		const labelInset = 2 + visibleWidth(LOGO[0]) + 3;
-		const menuX = boxX + 1 + labelInset;
-		const menuWidth = boxWidth - labelInset - 4;
-		const margin = " ".repeat(boxX);
-		const edge = fgSlot(this.theme, extra?.welcomeBorder, "borderMuted", "│");
-		const row = (s: string) => margin + edge + truncateToWidth(s, boxWidth - 2, "…", true) + edge;
-		const border = (left: string, right: string) => margin + fgSlot(this.theme, extra?.welcomeBorder, "borderMuted", left + "─".repeat(boxWidth - 2) + right);
-		if (this.notes.length > 0 && height >= 26) {
-			for (let i = 0; i < Math.max(0, Math.floor((height - 24) / 3) - 1); i++) this.rows.push("");
-			this.rows.push(border("╭", "╮"), row(""));
-			const rightPane = [
-				this.title,
-				"",
-				fgSlot(this.theme, extra?.accentTool, "muted", "Changelog", { dim: true }),
-				"",
-				...this.notes.slice(0, 3).map((note) =>
-					fgSlot(this.theme, extra?.accentTool, "muted", truncateToWidth(` • ${note}`, menuWidth, "…")),
-				),
-			];
-			for (let i = 0; i < LOGO.length; i++) {
-				const logo = `  ${this.theme.fg("muted", LOGO[i])}   `;
-				this.rows.push(row(logo + truncateToWidth(rightPane[i] ?? "", menuWidth, "…")));
-			}
-			this.rows.push(row(""));
-			for (let i = 0; i < ACTIONS.length; i++) {
-				this.rows.push(row(" ".repeat(labelInset) + this.menuRow(i, menuX, menuWidth, hints[i])));
-			}
-			this.rows.push(row(""), border("╰", "╯"));
-			return;
-		}
-		for (let i = 0; i < Math.max(0, Math.floor((height - 19) / 3) - 1); i++) this.rows.push("");
-		this.rows.push(border("╭", "╮"), row(""));
-		const subtitle = this.theme.fg("muted", truncateToWidth(this.notes[0] ?? TIPS[0], menuWidth, "…"));
-		const rightPane = [this.title, subtitle, ""];
-		for (let i = 0; i < LOGO.length; i++) {
-			const logo = `  ${this.theme.fg("muted", LOGO[i])}   `;
-			if (i < rightPane.length) {
-				this.rows.push(row(logo + truncateToWidth(rightPane[i], menuWidth, "…")));
-			} else {
-				const actionIndex = i - rightPane.length;
-				this.rows.push(row(logo + this.menuRow(actionIndex, menuX, menuWidth, hints[actionIndex])));
-			}
-		}
-		this.rows.push(row(""), border("╰", "╯"));
-	}
-
-	private renderStacked(width: number, height: number, room: number, hints: string[], info: { text: string; header?: boolean }[]) {
-		const extra = grokExtra(this.theme);
-		const menuWidth = Math.min(room, 50);
-		const menuX = Math.floor((width - menuWidth) / 2);
-		const pad = " ".repeat(menuX);
-		let logo: readonly string[] = height >= 26 ? SMALL_LOGO : [];
-		if (height >= 32) logo = LOGO;
-		const showInfo = height >= 20;
-		const spare = height - 10 - logo.length - ACTIONS.length - (showInfo ? info.length + 1 : 0);
-		for (let i = 0; i < Math.max(0, Math.floor(spare / 3) - 1); i++) this.rows.push("");
-		for (const line of logo) this.rows.push(" ".repeat(Math.floor((width - visibleWidth(line)) / 2)) + this.theme.fg("muted", line));
-		this.rows.push("");
-		for (const [i, hint] of hints.entries()) this.rows.push(pad + this.menuRow(i, menuX, menuWidth, hint));
-		if (showInfo) {
-			this.rows.push("");
-			for (const item of info) {
-				if (!item.text) {
-					this.rows.push("");
-					continue;
-				}
-				const clipped = truncateToWidth(item.text, menuWidth, "…");
-				const styled = item.header
-					? fgSlot(this.theme, extra?.accentTool, "muted", clipped, { dim: true })
-					: fgSlot(this.theme, extra?.accentTool, "muted", clipped);
-				this.rows.push(pad + styled);
-			}
-		}
-	}
-
-	renderTopbar(width: number): string {
-		if (width < 1) return "";
+	private renderEditorialWelcome(width: number, height: number, location: StatusLocation, model: string, hints: string[]) {
 		const inset = statusInset(width);
-		const room = width - 2 * inset;
-		const usage = !this.welcome ? (this.data.usage?.() ?? "") : "";
-		let right = "";
-		if (usage && room - visibleWidth(usage) >= 10) {
-			right = this.theme.fg("text", usage);
-		}
-		const leftRoom = right ? room - visibleWidth(right) - 2 : room;
-		const { label, counts } = formatLocation(this.data.location(), leftRoom);
+		const room = Math.max(16, width - 2 * inset);
+		const colWidth = Math.min(room, 64);
+		const colX = Math.floor((width - colWidth) / 2);
+		const pad = " ".repeat(colX);
+
+		const notes = this.notes.length ? this.notes : TIPS;
+		const showNotes = height >= 20;
+		const contentRows = 4 + ACTIONS.length + (showNotes ? 2 + Math.min(3, notes.length) : 0);
+		const topBlank = Math.max(0, Math.floor((height - 6 - contentRows) / 3));
+		for (let i = 0; i < topBlank; i++) this.rows.push("");
+
+		// Header title + hairline rule
+		const titleLeft = this.theme.fg("accent", "▎ ") + this.theme.style("Pi", { fg: "text", bold: true }) + this.theme.fg("muted", `  ${VERSION}`);
+		const titleRight = this.theme.fg("dim", truncateToWidth(model, Math.max(8, Math.floor(colWidth * 0.55)), "…"));
+		this.rows.push(pad + aligned(titleLeft, titleRight, colWidth));
+
+		const { label, counts } = formatLocation(location, Math.max(8, colWidth - 2));
 		const coloredCounts = counts.replace(/\+\d+|−\d+/g, count =>
 			this.theme.fg(count.startsWith("+") ? "toolDiffAdded" : "toolDiffRemoved", count),
 		);
-		const left = this.theme.fg(this.welcome ? "dim" : "accent", label) + coloredCounts;
-		return right ? " ".repeat(inset) + aligned(left, right, room) : " ".repeat(inset) + left;
+		this.rows.push(pad + "  " + this.theme.fg("muted", label) + coloredCounts);
+		this.rows.push(pad + this.theme.fg("borderMuted", "─".repeat(colWidth)));
+		this.rows.push("");
+
+		for (let i = 0; i < ACTIONS.length; i++) {
+			this.rows.push(pad + this.menuRow(i, colX, colWidth, hints[i]));
+		}
+
+		if (showNotes) {
+			this.rows.push("");
+			this.rows.push(pad + "  " + this.theme.fg("dim", this.notes.length ? "Changelog" : "Shortcuts"));
+			for (const note of notes.slice(0, 3)) {
+				this.rows.push(pad + "  " + this.theme.fg("muted", truncateToWidth(`· ${note}`, Math.max(1, colWidth - 2), "…")));
+			}
+		}
 	}
 
 	render(width: number): string[] {
 		this.data.beforeRender?.();
 		const height = this.tui.terminal.rows;
 		const mode = this.tui.mode;
-		const location = mode === "regular" ? this.data.location() : undefined;
-		const dir = location?.directory ?? "";
-		const branch = location?.branch ?? "";
-		const diff = location?.diff ?? "";
+		const location = this.data.location();
+		const dir = location.directory;
+		const branch = location.branch;
+		const diff = location.diff;
 		const model = this.data.model();
 		const keys = this.data.keys();
 		const h0 = keys?.getKeys(ACTIONS[0].binding)[0] || ACTIONS[0].command;
@@ -414,77 +332,13 @@ export class SessionHeader implements Component {
 		this.rows = rows;
 		if (width < 1) return rows;
 		this.rendered = true;
-		const theme = this.theme;
-		if (location) {
+		if (mode === "regular") {
 			this.renderRegular(width, location, model);
 			return rows;
 		}
-		if (!this.welcome || height < 14 || width < 16) return rows;
+		if (!this.welcome || height < 12 || width < 20) return rows;
 
-		const hints = [h0, h1, h2, h3];
-		const items = this.notes.length ? this.notes : TIPS;
-		const info = [
-			{ text: this.notes.length ? "Changelog" : "Shortcuts", header: true },
-			{ text: "" },
-			...items.map(item => ({ text: `• ${item}` })),
-		];
-		if (width >= 90 && height >= 26) this.renderWide(width, height, hints);
-		else this.renderStacked(width, height, width - 2 * statusInset(width), hints, info);
+		this.renderEditorialWelcome(width, height, location, model, [h0, h1, h2, h3]);
 		return rows;
 	}
-}
-
-function mountedRoot(tui: ViewportTUI): Component | undefined {
-	// Pi exposes a layout setter. The fullscreen renderer's mounted roots identify the host layout.
-	const roots = (tui as ViewportTUI & { getMountedRoots?(): readonly Component[] }).getMountedRoots?.();
-	return roots?.length === 1 ? roots[0] : undefined;
-}
-
-function containsLayout(root: Component, layout: VStack): boolean {
-	return root === layout || (root instanceof Container && root.children.some(child => containsLayout(child, layout)));
-}
-
-class TopbarLayout extends VStack {
-	// Pi also renders without a viewport height for debug output and terminal handoff.
-	override render(width: number): string[] {
-		return this.children.flatMap(child => child.render(width));
-	}
-}
-
-export function installTopbar(tui: TUI, header: SessionHeader) {
-	const row: Component = {
-		render: width => (tui.terminal.rows >= 14 ? ["", header.renderTopbar(width), ""] : [header.renderTopbar(width)]),
-		invalidate() {},
-	};
-	let layout: { host: Component; fixed: VStack } | undefined;
-	let disposed = false;
-
-	function sync() {
-		if (disposed || !isViewportTUI(tui)) return;
-		const host = mountedRoot(tui);
-		if (!host || (layout && containsLayout(host, layout.fixed))) return;
-		if (host !== layout?.host) {
-			layout?.fixed.removeChild(row);
-			const fixed = new TopbarLayout([
-				{ component: row, basis: "auto", shrink: 0 },
-				{ component: host, basis: 0, grow: 1 },
-			]);
-			layout = { host, fixed };
-		}
-		tui.setLayoutRoot(layout.fixed);
-	}
-
-	function dispose() {
-		disposed = true;
-		if (!layout) return;
-		const { host, fixed } = layout;
-		layout = undefined;
-		fixed.removeChild(row);
-		if (!isViewportTUI(tui)) return;
-		if (mountedRoot(tui) === fixed) tui.setLayoutRoot(host);
-		else tui.requestRender();
-	}
-
-	sync();
-	return { sync, dispose };
 }
